@@ -101,6 +101,111 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(devcfg.cfg_version(a, cfg), devcfg.cfg_version(devcfg.render_system_cfg(cfg, None, "u", "h"), cfg))
 
 
+class SwitchFeatureTest(unittest.TestCase):
+    """Rendering verified against the firmware's own translator (ubntconf) on
+    a USW-Lite-8-PoE running 7.6.11; see tools/ubntconf_dryrun.py."""
+
+    def cfg(self, **kw):
+        c = devcfg.default_config(ConfigTest.INFORM)
+        c["vlans"]["20"] = {"name": "iot"}
+        c.update(kw)
+        return c
+
+    def render(self, c):
+        return devcfg.render_system_cfg(c, None, "u", "h").splitlines()
+
+    def test_defaults_are_dhcp_and_off(self):
+        out = self.render(self.cfg())
+        self.assertIn("dhcpc.1.status=enabled", out)
+        self.assertIn("switch.dot1x.status=disabled", out)
+        self.assertFalse([l for l in out if ".lag" in l or "mirror" in l or "switch.acl." in l])
+        self.assertIn("switch.port.2.opmode=switch", out)
+
+    def test_static_network(self):
+        out = self.render(self.cfg(network={"mode": "static", "ip": "10.0.0.5/24",
+                                            "gateway": "10.0.0.1", "dns": "10.0.0.1,9.9.9.9"}))
+        for line in ("netconf.1.ip=10.0.0.5", "netconf.1.netmask=255.255.255.0", "dhcpc.1.status=disabled",
+                     "route.1.gateway=10.0.0.1", "resolv.nameserver.2.ip=9.9.9.9"):
+            self.assertIn(line, out)
+        self.assertEqual(sum(l.startswith("dhcpc.status=") for l in out), 1)
+
+    def test_static_network_validation(self):
+        for net in ({"mode": "static", "ip": "10.0.0.5/24", "gateway": "10.1.0.1"},
+                    {"mode": "static", "ip": "10.0.0.5/24"},
+                    {"mode": "static", "ip": "10.0.0.0/24", "gateway": "10.0.0.1"},
+                    {"mode": "static", "ip": "10.0.0.5", "gateway": "10.0.0.1"},
+                    {"mode": "pppoe"}):
+            with self.assertRaises(devcfg.ConfigError, msg=net):
+                devcfg.validate(self.cfg(network=net))
+
+    def test_lag_and_mirror(self):
+        out = self.render(self.cfg(lags={"1": {"ports": [3, 2]}}, mirror={"source": 4, "destination": 6}))
+        for line in ("switch.port.2.opmode=aggregate", "switch.port.2.lag=1", "switch.port.3.lag=1",
+                     "switch.lag.1.lacp=active", "switch.port.6.opmode=mirror", "switch.port.6.mirror_port=4"):
+            self.assertIn(line, out)
+        bad = [{"lags": {"5": {"ports": [2, 3]}}}, {"lags": {"1": {"ports": [2]}}},
+               {"lags": {"1": {"ports": [2, 3]}, "2": {"ports": [3, 4]}}},
+               {"lags": {"1": {"ports": [2, 3]}}, "mirror": {"source": 2, "destination": 6}},
+               {"mirror": {"source": 6, "destination": 6}}, {"mirror": {"source": 1, "destination": 99}}]
+        for b in bad:
+            with self.assertRaises(devcfg.ConfigError, msg=b):
+                devcfg.validate(self.cfg(**b))
+        c = self.cfg(lags={"1": {"ports": [2, 3]}})
+        c["ports"]["3"]["native_vlan"] = 20
+        with self.assertRaises(devcfg.ConfigError):
+            devcfg.validate(c)
+
+    def test_dot1x_never_leaves_ports_on_firmware_default(self):
+        c = self.cfg(dot1x={"enabled": True, "radius": [{"ip": "10.0.0.2", "secret": "s"}], "guest_vlan": 20})
+        c["ports"]["5"]["dot1x"] = "mac_based"
+        out = self.render(c)
+        # the firmware treats a port without a mode as "auto", locking out the uplink
+        for p in c["ports"]:
+            self.assertTrue([l for l in out if l.startswith(f"switch.port.{p}.dot1x.mode=")], p)
+        self.assertIn("switch.port.1.dot1x.mode=force_authorized", out)
+        self.assertIn("switch.port.5.dot1x.mode=mac_based", out)
+        self.assertIn("switch.radius.auth.1.secret=s", out)
+        self.assertIn("switch.dot1x.guest_vlan=20", out)
+        with self.assertRaises(devcfg.ConfigError):
+            devcfg.validate(self.cfg(dot1x={"enabled": True}))
+        with self.assertRaises(devcfg.ConfigError):
+            devcfg.validate(self.cfg(dot1x={"enabled": True, "radius": [{"ip": "10.0.0.2", "secret": "a\nb"}]}))
+
+    def test_acl(self):
+        out = self.render(self.cfg(acl={
+            "ip": [{"action": "deny", "proto": "tcp", "dst": "10.0.0.0/24", "dst_port": "22"},
+                   {"action": "permit", "proto": "udp", "src_port": "1000-2000"},
+                   {"action": "deny", "src": "10.9.0.0/16"}],
+            "mac": [{"action": "deny", "src": "00-11-22-33-44-55", "ethertype": "0x86DD", "vlan": 20}]}))
+        for line in ("switch.acl.ip.1.name=rule1", "switch.acl.ip.1.dst.ip=10.0.0.0/24",
+                     # tcp/udp rules need both ports or ubntconf fails ("wrong port format")
+                     "switch.acl.ip.1.src.port_range=1-65535", "switch.acl.ip.1.dst.port=22",
+                     "switch.acl.ip.2.src.port_range=1000-2000", "switch.acl.ip.2.dst.port_range=1-65535",
+                     "switch.acl.ip.3.type=ip", "switch.acl.mac.1.src.mac=00:11:22:33:44:55",
+                     "switch.acl.mac.1.src.mask=ff:ff:ff:ff:ff:ff", "switch.acl.mac.1.ethertype=0x86dd"):
+            self.assertIn(line, out)
+        self.assertFalse([l for l in out if l.startswith("switch.acl.ip.3.") and "port" in l])
+        for bad in ({"ip": [{"action": "drop"}]}, {"ip": [{"action": "deny", "dst_port": "22"}]},
+                    {"ip": [{"action": "deny", "proto": "tcp", "dst_port": "70000"}]},
+                    {"ip": [{"action": "deny", "src": "10.0.0.300"}]},
+                    {"mac": [{"action": "deny", "src": "00:11"}]}):
+            with self.assertRaises(devcfg.ConfigError, msg=bad):
+                devcfg.validate(self.cfg(acl=bad))
+
+
+class CliTest(unittest.TestCase):
+    def test_no_subcommand_overrides_global_options(self):
+        # a subcommand argument with the same dest as a global option silently
+        # replaces it (this once sent "network ... static" to on-demand mode)
+        import argparse
+        from unifi_native.cli import build_parser
+        ap = build_parser()
+        glob = {a.dest for a in ap._actions} - {"help"}
+        sub = next(a for a in ap._actions if isinstance(a, argparse._SubParsersAction))
+        for name, sp in sub.choices.items():
+            self.assertFalse({a.dest for a in sp._actions} & glob, name)
+
+
 class CryptTest(unittest.TestCase):
     def test_known_hash(self):  # factory ubnt/ubnt hash from the device
         self.assertEqual(sha512_crypt("ubnt", "9f.islzc"),

@@ -21,6 +21,8 @@ from .store import Store
 log = logging.getLogger("unifi_native")
 
 PROVISION_RETRY = 90  # seconds before re-sending an unacknowledged setparam
+GUARD_LIFETIME = 600  # the on-device DHCP guard gives up after 15 min; re-arm before that
+GUARD_RETRY = 60
 PROVISION_QUIET = 180  # a provisioning device may not inform for this long
 
 
@@ -49,6 +51,7 @@ class Controller:
         self._force: set[str] = set()
         self._verifying: dict[str, str] = {}
         self._rejected: dict[str, str] = {}
+        self._guard: dict[str, tuple[str, float]] = {}  # mac -> (arming|armed|failed, since)
         self.listener: discovery.Listener | None = None
 
     # ------------------------------------------------------------------
@@ -244,11 +247,49 @@ class Controller:
         sent = self._provision_sent.get(mac)
         if sent and sent[0] == version and time.time() - sent[1] < PROVISION_RETRY:
             return self._noop()  # still applying
+        if self.store.get_setting(f"dhcp_guard:{mac}"):
+            # static -> DHCP: arm the on-device workaround first (see sshutil)
+            state, since = self._guard.get(mac, ("", 0.0))
+            age = time.time() - since
+            if not (state == "armed" and age < GUARD_LIFETIME):
+                if state != "arming" and not (state == "failed" and age < GUARD_RETRY):
+                    self._guard[mac] = ("arming", time.time())
+                    threading.Thread(target=self._arm_guard, args=(mac, state == "failed"),
+                                     daemon=True).start()
+                return self._noop()
         self._force.discard(mac)
         self._provision_sent[mac] = (version, time.time())
         log.info("provisioning %s: %s -> %s", mac, payload.get("cfgversion"), version)
         mgmt = devcfg.render_mgmt_cfg(cfg, dev["authkey"], version, self.inform_url())
         return self._base("setparam", mgmt_cfg=mgmt, system_cfg=sys_cfg)
+
+    def _arm_guard(self, mac: str, retry: bool = False) -> None:
+        dev = self.store.get_device(mac) or {}
+        err = "no SSH credentials worked"
+        for u, p in self._ssh_candidates(dev):
+            try:
+                sshutil.arm_dhcp_guard(dev["ip"], u, p)
+                with self.lock:
+                    self._guard[mac] = ("armed", time.time())
+                    self.store.upsert_device(mac, provision_error=None)
+                    self.cond.notify_all()
+                log.info("%s: DHCP guard armed", mac)
+                return
+            except sshutil.SSHError as e:
+                err = str(e)
+            except Exception as e:  # noqa: BLE001
+                err = str(e)
+                break
+        with self.lock:
+            if self._guard.get(mac, ("",))[0] == "arming":
+                self._guard[mac] = ("failed", time.time())
+                msg = ("change to DHCP held: the firmware needs an SSH-started workaround to switch "
+                       f"from a static address to DHCP, and SSH failed ({err}); retrying every "
+                       f"{GUARD_RETRY}s")
+                self.store.upsert_device(mac, provision_error=msg)
+                if not retry:
+                    self.store.event(mac, "provision_held", msg)
+                log.warning("%s: %s", mac, msg)
 
     def _verify(self, mac: str, version: str, sys_cfg: str) -> None:
         want = hashlib.md5(sys_cfg.encode()).hexdigest()
@@ -282,6 +323,8 @@ class Controller:
                 log.error("%s rejected configuration %s: %s", mac, version, detail)
             else:
                 self._rejected.pop(mac, None)
+                if self._guard.pop(mac, ("",))[0] == "armed":
+                    self.store.set_setting(f"dhcp_guard:{mac}", None)
                 self.store.upsert_device(mac, provisioned_at=time.time(), provision_error=None)
                 self.store.event(mac, "provisioned", f"configuration {version} applied"
                                  + ("" if result == "ok" else f" ({detail}; not verified)"))
@@ -440,10 +483,31 @@ class Controller:
         d = self.resolve(device)
         inf = self._inform(d)
         cfg = self._cfg(d) if d["state"] == "adopted" else None
+        if cfg:
+            try:
+                cfg = devcfg.validate(cfg)
+            except devcfg.ConfigError:
+                pass
+        lag_of = {m: int(lid) for lid, lag in ((cfg or {}).get("lags") or {}).items() for m in lag["ports"]}
+        mirror = (cfg or {}).get("mirror") or {}
+        dot1x_on = bool(((cfg or {}).get("dot1x") or {}).get("enabled"))
+        lacp_active = {}
+        for p in inf.get("port_table", []):
+            for st in p.get("lacp_state") or []:
+                lacp_active[st.get("member_port")] = bool(st.get("active"))
         out = []
         for p in inf.get("port_table", []):
             idx = p.get("port_idx")
             pc = (cfg or {}).get("ports", {}).get(str(idx), {})
+            roles = []
+            if idx in lag_of:
+                roles.append(f"lag{lag_of[idx]}" + ("" if lacp_active.get(idx) else " (inactive)"))
+            if mirror.get("destination") == idx:
+                roles.append(f"mirror<-{mirror['source']}")
+            if mirror.get("source") == idx:
+                roles.append(f"mirrored->{mirror['destination']}")
+            if dot1x_on and pc.get("dot1x", "force_authorized") != "force_authorized":
+                roles.append(f"802.1X {pc['dot1x']} ({p.get('dot1x_status', '?')})")
             vl = devcfg.port_vlan_membership(cfg, str(idx)) if cfg and str(idx) in cfg.get("ports", {}) else {}
             out.append({
                 "port": idx, "name": pc.get("name") or p.get("name") or f"Port {idx}",
@@ -456,6 +520,9 @@ class Controller:
                 "rx_bytes": p.get("rx_bytes"), "tx_bytes": p.get("tx_bytes"),
                 "rx_errors": p.get("rx_errors"), "tx_errors": p.get("tx_errors"),
                 "macs": p.get("mac_table_count", len(p.get("mac_table", []))),
+                "lag": lag_of.get(idx), "lacp_active": lacp_active.get(idx),
+                "dot1x_mode": pc.get("dot1x") if dot1x_on else None, "dot1x_status": p.get("dot1x_status"),
+                "role": ", ".join(roles),
             })
         return out
 
@@ -628,7 +695,16 @@ class Controller:
             cfg = devcfg.validate(config)
         except devcfg.ConfigError as e:
             raise APIError(str(e)) from None
+        try:
+            old = devcfg.validate(self._cfg(d))["network"]["mode"]
+        except devcfg.ConfigError:
+            old = "dhcp"
         with self.lock:
+            if old == "static" and cfg["network"]["mode"] == "dhcp":
+                self.store.set_setting(f"dhcp_guard:{d['mac']}", True)
+                self._guard.pop(d["mac"], None)
+            elif cfg["network"]["mode"] == "static":
+                self.store.set_setting(f"dhcp_guard:{d['mac']}", None)
             self.store.upsert_device(d["mac"], desired_cfg=json.dumps(cfg))
             if cfg.get("name"):
                 self.store.upsert_device(d["mac"], name=cfg["name"])
@@ -644,7 +720,7 @@ class Controller:
         if p is None:
             raise APIError(f"device has no port {port}")
         for k, v in changes.items():
-            if k not in ("name", "enabled", "poe", "native_vlan", "tagged", "isolation", "speed"):
+            if k not in ("name", "enabled", "poe", "native_vlan", "tagged", "isolation", "speed", "dot1x"):
                 raise APIError(f"unknown port setting {k}")
             if k == "poe" and p.get("poe") is None and v is not None:
                 raise APIError(f"port {port} is not PoE capable")
@@ -672,6 +748,26 @@ class Controller:
                 cfg["vlans"][key]["name"] = name
         return self.api_set_config(device, cfg)
 
+    SECTIONS = ("network", "lags", "mirror", "dot1x", "acl")
+
+    def api_set_section(self, device: str, section: str, value) -> dict:
+        """Replace one optional section (network, lags, mirror, dot1x, acl)."""
+        if section not in self.SECTIONS:
+            raise APIError(f"unknown section {section}; one of {', '.join(self.SECTIONS)}")
+        d = self.resolve(device)
+        cfg = self._cfg(d)
+        cfg[section] = value
+        return self.api_set_config(device, cfg)
+
+    def api_get_section(self, device: str, section: str):
+        if section not in self.SECTIONS:
+            raise APIError(f"unknown section {section}")
+        d = self.resolve(device)
+        try:
+            return devcfg.validate(self._cfg(d)).get(section)
+        except devcfg.ConfigError as e:
+            raise APIError(str(e)) from None
+
     def api_set(self, device: str, key: str, value) -> dict:
         """Set a top-level or dotted config key, e.g. stp.priority=4096."""
         d = self.resolve(device)
@@ -682,7 +778,7 @@ class Controller:
             if not isinstance(cur.get(part), dict):
                 raise APIError(f"no such setting: {key}")
             cur = cur[part]
-        if parts[-1] not in cur and parts[-1] not in ("syslog",):
+        if parts[-1] not in cur and parts[-1] not in ("syslog",) + self.SECTIONS:
             raise APIError(f"no such setting: {key}")
         cur[parts[-1]] = value
         return self.api_set_config(device, cfg)

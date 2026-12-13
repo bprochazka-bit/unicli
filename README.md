@@ -89,6 +89,25 @@ unifictl port usw 7 --native-vlan 20 --tagged none      # access port on VLAN 20
 unifictl port usw 8 --tagged 20,30                      # trunk: native 1 + 20,30 tagged
 unifictl port usw 3 --disable | --enable | --isolation on | --speed 100-full
 unifictl vlan add usw 20 --name iot ;  unifictl vlan list usw ;  unifictl vlan remove usw 20
+unifictl port usw 5 --dot1x auto                        # 802.1X mode for one port
+
+unifictl network usw                                     # show the management address
+unifictl network usw static 10.77.0.20/24 --gateway 10.77.0.1 --dns 10.77.0.1
+unifictl network usw dhcp
+
+unifictl lag add usw 1 --ports 2,3 ;  unifictl lag list usw ;  unifictl lag remove usw 1
+unifictl mirror usw 2 6                                  # copy port 2 (both ways) to port 6
+unifictl mirror usw --off
+
+unifictl dot1x usw --enable --radius 10.77.0.5,secret=S [--radius ...] [--guest-vlan 30] [--dynamic-vlan on]
+unifictl dot1x usw                                       # status and port modes
+unifictl dot1x usw --disable
+
+unifictl acl add usw ip --action deny --proto tcp --src 10.99.0.0/16 --dst 10.77.0.0/24 --dst-port 22
+unifictl acl add usw ip 1 --action permit --src 10.77.0.5     # insert as rule 1
+unifictl acl add usw mac --action deny --src 00:11:22:33:44:55 [--ethertype 0x86dd] [--vlan 20]
+unifictl acl list usw ;  unifictl acl remove usw ip 2 ;  unifictl acl clear usw
+
 unifictl config show usw > sw.json ; $EDITOR sw.json ; unifictl config load usw -f sw.json
 unifictl config set usw stp.priority=4096 syslog.host='"10.77.0.1"' led=false
 unifictl config provision usw           # force a re-push
@@ -109,6 +128,20 @@ are pushed as one `system_cfg`. Commands wait until the device has the
 change (`-t` sets the timeout, `--no-wait` returns at once in service mode).
 If a device cannot be reached in on-demand mode, the change stays queued
 and is delivered the next time the controller runs.
+
+802.1X port modes: `force_authorized` (the default: no authentication),
+`auto`, `multi_host`, `mac_based` (802.1X with MAC authentication
+fallback) and `force_unauthorized` (blocked). Every port is written with
+an explicit mode, because the firmware treats a port without one as
+`auto`, which would lock out the uplink as soon as 802.1X is switched on.
+
+ACLs are global, as on the stock controller: the rules are checked in
+order on every port, and anything that no rule matches is permitted.
+
+The full JSON format of every section is documented at the top of
+`unifi_native/devcfg.py`. `tools/ubntconf_dryrun.py` shows the switch
+commands a configuration would produce, using the device's own
+translator, without applying anything.
 
 On adoption the controller creates a random SSH password for the devices
 (`unifictl ssh-creds` shows it). After that the factory `ubnt/ubnt` login
@@ -174,6 +207,27 @@ disassembling `mcad`/`ubntconf` (MIPS16):
   does not mark it offline or resend during that window.
 * A factory-reset device on the management network informs the controller
   by itself (DHCP option 43 / DNS `unifi`) and can be adopted without SSH.
+* **Static → DHCP strands the device.** In fast-apply mode the firmware's
+  DHCP plugin only kills `udhcpc` and relies on `init` to respawn it, but
+  the earlier change to a static address deleted its `/etc/inittab`
+  entry. The device ends up with no IPv4 address (IPv6 link-local still
+  works) until it reboots. Before sending such a change, the controller
+  uses SSH to start a short-lived guard on the device. Once the new config
+  is running, the guard runs the plugin's non-fast start (which restores
+  the inittab entry) and `init -q`. If SSH fails, the change is held, and
+  an event says why.
+* ACL rules need a `.name` key or they are skipped. TCP/UDP rules need
+  **both** a source and a destination port (`port` or `port_range`; the
+  range `1-65535` means any), or `ubntconf` aborts the whole apply with
+  "wrong port format". All rules go into one global list
+  (`global_ip_acl` / `global_mac_acl`) applied to every port.
+  `switch.port.N.ipacl.in` is parsed but has no effect.
+* `switch.lag.N.lacp` accepts `active`, `passive` and `disabled`, but the
+  generator only ever emits `lag N mode active`. The LAG takes its VLAN
+  settings from its member ports.
+* Mirroring is one session; `mirror_port` takes a single source port.
+* With `switch.dot1x.status=enabled`, ports without
+  `switch.port.N.dot1x.mode` default to `auto` (authentication required).
 * After about 90 s without a controller, an adopted device moves to
   *Selfrun* and keeps working. A reboot takes a few minutes when the
   device has no internet, because it first tries `ping.ui.com` and a trace
@@ -184,10 +238,12 @@ disassembling `mcad`/`ubntconf` (MIPS16):
 * Switches only (tested on USW-Lite-8-PoE). Access points and gateways
   are adopted and monitored, but radio and routing settings are not
   rendered.
-* Device management IP comes from DHCP; static management IPs are not
-  rendered.
-* No link aggregation, port mirroring, 802.1X or ACL settings yet. The
-  firmware supports them (`switch.port.N.lag`, `switch.acl.*`, …).
+* Link aggregation always uses LACP active mode (the firmware's only
+  option). There is one mirror session with one source port.
+* 802.1X configuration was verified on the switch, but not with a real
+  supplicant and RADIUS server. ACLs were verified against real traffic.
+* Going from a static address back to DHCP needs working device SSH (see
+  above).
 * The control socket is local only; there is no web UI or remote API.
 * The inform listener is plain HTTP, as on the stock controller. Payloads
   are encrypted per device, but keep the management network private.
@@ -205,5 +261,6 @@ unifi_native/dhcp.py        dnsmasq for the management network
 unifi_native/store.py       SQLite state (/var/lib/unifi-native/state.db)
 unifi_native/sshutil.py     SSH helpers, SHA-512 crypt
 packaging/                  systemd units, example config
+tools/ubntconf_dryrun.py    preview the switch commands for a config change (no apply)
 tests/                      unit tests: python3 -m unittest discover -s tests
 ```

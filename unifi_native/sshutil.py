@@ -127,3 +127,38 @@ def read_default_cfg(host: str, username: str, password: str) -> str | None:
     with DeviceSSH(host, username, password) as s:
         rc, out = s.run("cat /tmp/default.cfg 2>/dev/null || cat /etc/default.cfg 2>/dev/null")
         return out if rc == 0 and "=" in out else None
+
+
+# Firmware 7.x fast-apply bug: switching the management address from static
+# back to DHCP restores /etc/sysinit/dhcpc.conf but never re-adds udhcpc to
+# /etc/inittab (the static change removed it), so the device is left with no
+# IPv4 address and cannot reach the controller again.  This guard, started on
+# the device before the change is sent, waits for the new config to be
+# running and then performs the non-fast dhcpc plugin start (which writes the
+# inittab entry) and reloads init.  It exits after 15 minutes regardless.
+DHCP_GUARD_SCRIPT = r"""
+i=0
+while [ $i -lt 180 ]; do
+  sleep 5; i=$((i+1))
+  grep -q '^dhcpc.1.status=enabled' /tmp/running.cfg 2>/dev/null || continue
+  if ! grep -q '/sbin/udhcpc -i' /etc/inittab; then
+    IS_UBNTCONF_FAST_APPLY= ; . /etc/sysinit/dhcpc.conf && plugin_start && init -q
+    logger -t unifi-native 'restored the DHCP client after a static->dhcp change'
+  fi
+  break
+done
+rm -f /tmp/unifi-native-dhcp-guard.sh
+"""
+
+
+def arm_dhcp_guard(host: str, username: str, password: str) -> None:
+    with DeviceSSH(host, username, password, timeout=8) as s:
+        ch = s.client.get_transport().open_session()
+        ch.exec_command("cat > /tmp/unifi-native-dhcp-guard.sh")
+        ch.sendall(DHCP_GUARD_SCRIPT.encode())
+        ch.shutdown_write()
+        ch.recv_exit_status()
+        rc, out = s.run("(setsid sh /tmp/unifi-native-dhcp-guard.sh </dev/null >/dev/null 2>&1 &); "
+                        "sleep 1; test -f /tmp/unifi-native-dhcp-guard.sh && echo armed")
+        if "armed" not in out:
+            raise SSHError(f"could not start the DHCP guard on {host}: {out.strip()}")

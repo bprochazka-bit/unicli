@@ -330,8 +330,8 @@ def cmd_ports(app: App):
                 poe += f" {float(p['poe_power']):.1f}W"
         rows.append([p["port"], p["name"], link + (" (uplink)" if p["uplink"] else ""), p["stp_state"], poe,
                      vl(p), p["macs"], fmt_bytes(p["rx_bytes"]), fmt_bytes(p["tx_bytes"]),
-                     (p["rx_errors"] or 0) + (p["tx_errors"] or 0)])
-    table(rows, ["PORT", "NAME", "LINK", "STP", "POE", "VLAN(nat/tag)", "MACS", "RX", "TX", "ERR"])
+                     (p["rx_errors"] or 0) + (p["tx_errors"] or 0), p.get("role") or ""])
+    table(rows, ["PORT", "NAME", "LINK", "STP", "POE", "VLAN(nat/tag)", "MACS", "RX", "TX", "ERR", "MODE"])
 
 
 def cmd_clients(app: App):
@@ -416,6 +416,8 @@ def cmd_port(app: App):
         ch["isolation"] = a.isolation
     if a.speed is not None:
         ch["speed"] = a.speed
+    if a.dot1x is not None:
+        ch["dot1x"] = a.dot1x
     if not ch:
         raise APIError("nothing to change (see unifictl port --help)")
     r = app.be.call("set_port", device=a.device, port=a.port, changes=ch)
@@ -445,6 +447,187 @@ def cmd_vlan(app: App):
         raise APIError("give a VLAN id")
     r = app.be.call("set_vlan", device=a.device, vlan=a.vid, name=a.name, remove=a.action == "remove")
     _apply(app, r, f"vlan {a.vid}")
+
+
+def _ports_list(v: str) -> list[int]:
+    out = []
+    for part in v.split(","):
+        lo, _, hi = part.partition("-")
+        out += list(range(int(lo), int(hi or lo) + 1))
+    return out
+
+
+def cmd_network(app: App):
+    a = app.a
+    if a.net_mode is None:
+        net = app.be.call("get_section", device=a.device, section="network")
+        if app.out(net):
+            return
+        if net["mode"] == "dhcp":
+            print("mode     dhcp")
+        else:
+            print(f"mode     static\naddress  {net['ip']}\ngateway  {net['gateway']}\n"
+                  f"dns      {', '.join(net.get('dns') or []) or '-'}")
+        return
+    if a.net_mode == "dhcp":
+        net = {"mode": "dhcp"}
+    else:
+        if not a.address or not a.gateway:
+            raise APIError("static needs ADDRESS/PREFIX and --gateway")
+        net = {"mode": "static", "ip": a.address, "gateway": a.gateway,
+               "dns": [d for d in (a.dns or "").split(",") if d]}
+    r = app.be.call("set_section", device=a.device, section="network", value=net)
+    if not app.a.json:
+        print("the device will move to " + (a.address.split("/")[0] if a.net_mode == "static"
+                                             else "a DHCP address") + "; it keeps informing this controller")
+    _apply(app, r, "network")
+
+
+def cmd_lag(app: App):
+    a = app.a
+    lags = app.be.call("get_section", device=a.device, section="lags") or {}
+    if a.action == "list":
+        if app.out(lags):
+            return
+        if not lags:
+            print("no link aggregation groups")
+            return
+        table([[lid, ",".join(map(str, lag["ports"])), "LACP active"] for lid, lag in sorted(lags.items())],
+              ["LAG", "PORTS", "MODE"])
+        return
+    if a.id is None:
+        raise APIError("give a LAG id (1-4)")
+    if a.action == "remove":
+        if str(a.id) not in lags:
+            raise APIError(f"lag {a.id} does not exist")
+        del lags[str(a.id)]
+    else:
+        if not a.ports:
+            raise APIError("give --ports, e.g. --ports 2,3")
+        lags[str(a.id)] = {"ports": _ports_list(a.ports)}
+    _apply(app, app.be.call("set_section", device=a.device, section="lags", value=lags), f"lag {a.id}")
+
+
+def cmd_mirror(app: App):
+    a = app.a
+    if a.off:
+        val = None
+    elif a.source is None:
+        m = app.be.call("get_section", device=a.device, section="mirror")
+        if not app.out(m):
+            print(f"port {m['source']} mirrored to port {m['destination']}" if m else "no port mirroring")
+        return
+    else:
+        if a.destination is None:
+            raise APIError("give SOURCE and DESTINATION ports")
+        val = {"source": a.source, "destination": a.destination}
+    _apply(app, app.be.call("set_section", device=a.device, section="mirror", value=val), "mirror")
+
+
+def cmd_dot1x(app: App):
+    a = app.a
+    cur = app.be.call("get_section", device=a.device, section="dot1x") or {}
+    changed = False
+    if a.enable is not None:
+        cur["enabled"], changed = a.enable, True
+    if a.radius:
+        servers = []
+        for spec in a.radius:
+            ip, _, rest = spec.partition(",")
+            kv = dict(x.split("=", 1) for x in rest.split(",") if x)
+            servers.append({"ip": ip, "secret": kv.get("secret", ""),
+                            "auth_port": int(kv.get("auth_port", 1812)),
+                            "acct_port": int(kv.get("acct_port", 1813))})
+        cur["radius"], changed = servers, True
+    if a.guest_vlan is not None:
+        cur["guest_vlan"], changed = (None if a.guest_vlan in ("none", "0") else int(a.guest_vlan)), True
+    if a.dynamic_vlan is not None:
+        cur["dynamic_vlan"], changed = a.dynamic_vlan, True
+    if not changed:
+        if app.out(cur):
+            return
+        print(f"enabled       {'yes' if cur.get('enabled') else 'no'}")
+        for r in cur.get("radius", []):
+            print(f"radius        {r['ip']} auth {r['auth_port']} acct {r['acct_port']} (secret set)")
+        print(f"guest vlan    {cur.get('guest_vlan') or '-'}")
+        print(f"dynamic vlan  {'yes' if cur.get('dynamic_vlan') else 'no'}")
+        cfg = app.be.call("get_config", device=a.device)
+        modes = {}
+        for pidx, p in sorted(cfg["ports"].items(), key=lambda kv: int(kv[0])):
+            modes.setdefault(p.get("dot1x") or "force_authorized", []).append(pidx)
+        for m, ps in modes.items():
+            print(f"{m:<20}ports {','.join(ps)}")
+        return
+    _apply(app, app.be.call("set_section", device=a.device, section="dot1x", value=cur), "dot1x")
+
+
+def _acl_rule_text(kind: str, r: dict) -> str:
+    if kind == "ip":
+        t = f"{r['action']:<6} {r['proto']:<3} {r['src']}"
+        if r["proto"] != "ip":
+            t += f" port {r['src_port']}"
+        t += f" -> {r['dst']}"
+        if r["proto"] != "ip":
+            t += f" port {r['dst_port']}"
+        return t
+    t = f"{r['action']:<6} {r['src']}"
+    if r["src"] != "any" and r.get("src_mask") != "ff:ff:ff:ff:ff:ff":
+        t += f"/{r['src_mask']}"
+    t += f" -> {r['dst']}"
+    if r["dst"] != "any" and r.get("dst_mask") != "ff:ff:ff:ff:ff:ff":
+        t += f"/{r['dst_mask']}"
+    if r.get("ethertype"):
+        t += f" ethertype {r['ethertype']}"
+    if r.get("vlan"):
+        t += f" vlan {r['vlan']}"
+    return t
+
+
+def cmd_acl(app: App):
+    a = app.a
+    acl = app.be.call("get_section", device=a.device, section="acl") or {"ip": [], "mac": []}
+    if a.action == "list":
+        if app.out(acl):
+            return
+        if not acl["ip"] and not acl["mac"]:
+            print("no ACL rules (all traffic permitted)")
+            return
+        for kind in ("ip", "mac"):
+            for i, r in enumerate(acl[kind], 1):
+                print(f"{kind:<4}{i:>3}  {_acl_rule_text(kind, r)}")
+        print("rules apply to every port, first match wins; anything else is permitted")
+        return
+    if a.action == "remove":
+        if a.kind is None or a.index is None:
+            raise APIError("usage: acl DEVICE remove ip|mac INDEX")
+        rules = acl[a.kind]
+        if not 1 <= a.index <= len(rules):
+            raise APIError(f"no {a.kind} rule {a.index}")
+        del rules[a.index - 1]
+    elif a.action == "clear":
+        acl = {"ip": [], "mac": []}
+    else:  # add
+        if a.kind is None:
+            raise APIError("usage: acl DEVICE add ip|mac --action deny ...")
+        if a.kind == "ip":
+            rule = {"action": a.rule_action, "proto": a.proto or "ip", "src": a.src or "any",
+                    "dst": a.dst or "any"}
+            if rule["proto"] != "ip":
+                rule["src_port"] = a.src_port or "any"
+                rule["dst_port"] = a.dst_port or "any"
+        else:
+            rule = {"action": a.rule_action, "src": a.src or "any", "dst": a.dst or "any"}
+            if a.src_mask:
+                rule["src_mask"] = a.src_mask
+            if a.dst_mask:
+                rule["dst_mask"] = a.dst_mask
+            if a.ethertype:
+                rule["ethertype"] = a.ethertype
+            if a.vlan:
+                rule["vlan"] = a.vlan
+        pos = len(acl[a.kind]) if a.index is None else a.index - 1
+        acl[a.kind].insert(pos, rule)
+    _apply(app, app.be.call("set_section", device=a.device, section="acl", value=acl), "acl")
 
 
 def cmd_config(app: App):
@@ -599,6 +782,50 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tagged", help="'all', 'none' or a comma list of VLAN ids")
     p.add_argument("--isolation", type=parse_bool, metavar="on|off")
     p.add_argument("--speed", help="auto or e.g. 1000-full, 100-full, 10-half")
+    p.add_argument("--dot1x", choices=["force_authorized", "auto", "multi_host", "mac_based",
+                                       "force_unauthorized"], help="802.1X mode (when 802.1X is enabled)")
+
+    p = add("network", cmd_network, "show or set the management address")
+    p.add_argument("net_mode", nargs="?", choices=["dhcp", "static"], metavar="dhcp|static")
+    p.add_argument("address", nargs="?", help="static: ADDRESS/PREFIX, e.g. 10.77.0.20/24")
+    p.add_argument("--gateway")
+    p.add_argument("--dns", help="comma list, at most 2")
+
+    p = add("lag", cmd_lag, "link aggregation (LACP)", dev=False)
+    p.add_argument("action", choices=["list", "add", "remove"])
+    p.add_argument("device")
+    p.add_argument("id", type=int, nargs="?", help="LAG id 1-4")
+    p.add_argument("--ports", help="member ports, e.g. 2,3 or 5-8")
+
+    p = add("mirror", cmd_mirror, "port mirroring")
+    p.add_argument("source", type=int, nargs="?", help="port to copy (both directions)")
+    p.add_argument("destination", type=int, nargs="?", help="port that receives the copy")
+    p.add_argument("--off", action="store_true", help="stop mirroring")
+
+    p = add("dot1x", cmd_dot1x, "802.1X port authentication")
+    p.add_argument("--enable", dest="enable", action="store_true", default=None)
+    p.add_argument("--disable", dest="enable", action="store_false")
+    p.add_argument("--radius", action="append", metavar="IP,secret=S[,auth_port=N][,acct_port=N]",
+                   help="RADIUS server (repeat for a second); replaces the list")
+    p.add_argument("--guest-vlan", help="VLAN for clients that fail or lack 802.1X, or 'none'")
+    p.add_argument("--dynamic-vlan", type=parse_bool, metavar="on|off",
+                   help="accept the VLAN assigned by RADIUS")
+
+    p = add("acl", cmd_acl, "access control lists", dev=False)
+    p.add_argument("action", choices=["list", "add", "remove", "clear"])
+    p.add_argument("device")
+    p.add_argument("kind", nargs="?", choices=["ip", "mac"])
+    p.add_argument("index", type=int, nargs="?", help="remove: rule number; add: insert position")
+    p.add_argument("--action", dest="rule_action", choices=["permit", "deny"], default="deny")
+    p.add_argument("--proto", choices=["ip", "tcp", "udp"])
+    p.add_argument("--src", help="ip: any | ADDR[/PREFIX]; mac: any | MAC")
+    p.add_argument("--dst")
+    p.add_argument("--src-port", help="tcp/udp: any | N | N-M")
+    p.add_argument("--dst-port")
+    p.add_argument("--src-mask", help="mac: mask (default ff:ff:ff:ff:ff:ff)")
+    p.add_argument("--dst-mask")
+    p.add_argument("--ethertype", help="mac: e.g. 0x86dd")
+    p.add_argument("--vlan", type=int, help="mac: match VLAN")
 
     p = add("vlan", cmd_vlan, "list/add/remove VLANs", dev=False)
     p.add_argument("action", choices=["list", "add", "remove"])
