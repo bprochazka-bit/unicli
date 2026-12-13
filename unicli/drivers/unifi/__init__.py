@@ -1,0 +1,540 @@
+"""UniFi switches: the inform protocol, adoption over SSH, layer-2
+discovery, and system.cfg provisioning.
+
+Devices inform the controller over HTTP every few seconds (inform.py); the
+answer carries configuration (setparam with mgmt_cfg and system_cfg, see
+syscfg.py) or one queued command.  Adoption hands the device a per-device
+key (random, or derived from the shared site key) and the inform URL.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import secrets
+import time
+
+from ...errors import APIError
+from ...sshutil import DeviceSSH, SSHError
+from ..base import Driver, describe, port_status, run_in_thread
+from . import discovery, inform, ssh, syscfg
+
+log = logging.getLogger("unicli")
+
+PROVISION_RETRY = 90  # seconds before re-sending an unacknowledged setparam
+GUARD_LIFETIME = 600  # the on-device DHCP guard gives up after 15 min; re-arm before that
+GUARD_RETRY = 60
+PROVISION_QUIET = 180  # a provisioning device may not inform for this long
+
+
+class UniFiDriver(Driver):
+    name = "unifi"
+    title = "UniFi"
+    capabilities = frozenset({
+        "locate", "reboot", "reset", "upgrade", "power_cycle", "clear_counters", "poe", "vlans",
+        "lags", "mirror", "dot1x", "acl", "static_ip", "ssh_login",
+    })
+    default_login = ("ubnt", "ubnt")
+
+    def __init__(self, ctl):
+        super().__init__(ctl)
+        self._provision_sent: dict[str, tuple[str, float]] = {}
+        self._kicks: dict[str, float] = {}
+        self._force: set[str] = set()
+        self._verifying: dict[str, str] = {}
+        self._rejected: dict[str, str] = {}
+        self._guard: dict[str, tuple[str, float]] = {}  # mac -> (arming|armed|failed, since)
+        self._rekey_sent: dict[str, float] = {}
+        self.listener: discovery.Listener | None = None
+
+    # ------------------------------------------------------------------
+    # lifecycle and discovery
+    # ------------------------------------------------------------------
+    def start(self) -> list[str]:
+        self.listener = discovery.Listener(self._discovered, self.s.interface or None)
+        if not self.listener.start():
+            self.listener = None
+            return [f"discovery port {discovery.PORT} busy; passive UniFi discovery disabled"]
+        self.discovering = True
+        return []
+
+    def stop(self) -> None:
+        if self.listener:
+            self.listener.stop()
+
+    def probe(self) -> None:
+        if self.listener:
+            self.listener.probe()
+
+    def _discovered(self, info: dict) -> None:
+        self.ctl.on_discovery({
+            "mac": info["mac"], "ip": info.get("ip"), "seen": info["seen"],
+            "model": info.get("model_short") or info.get("platform"),
+            "model_display": info.get("model") or info.get("platform"),
+            "version": info.get("version"), "hostname": info.get("hostname"),
+            "default": info.get("is_default"),
+        }, self.name)
+
+    def discover(self, timeout: float) -> None:
+        if self.listener:
+            end = time.time() + timeout
+            while time.time() < end:
+                self.listener.probe()
+                time.sleep(min(1.0, max(0, end - time.time())))
+        else:
+            for info in discovery.scan(timeout, self.s.interface or None):
+                self._discovered(info)
+
+    def quiet(self, dev: dict) -> bool:
+        sent = self._provision_sent.get(dev["mac"])
+        return bool(sent) and time.time() - sent[1] < PROVISION_QUIET  # 7.6+ is silent while writing flash
+
+    # ------------------------------------------------------------------
+    # status
+    # ------------------------------------------------------------------
+    def info(self, dev: dict) -> dict:
+        inf = self.raw(dev)
+        ss = inf.get("system-stats", {})
+
+        def f(v):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return None
+        temp = None
+        for t in inf.get("temperatures", []) or []:
+            temp = f(t.get("value"))
+            break
+        if temp is None:
+            temp = f(inf.get("general_temperature"))
+        return {
+            "hostname": inf.get("hostname"), "uptime": inf.get("uptime"), "default": inf.get("default"),
+            "cpu": ss.get("cpu"), "mem": ss.get("mem"), "temperature": temp,
+            "netmask": inf.get("netmask"), "inform_url": inf.get("inform_url"),
+            "locating": inf.get("locating"), "total_max_power": inf.get("total_max_power"),
+            "uplink": inf.get("uplink"), "has_temperature": inf.get("has_temperature"),
+            "has_fan": inf.get("has_fan"), "lldp": inf.get("lldp_table", []),
+            "kernel_version": inf.get("kernel_version"),
+        }
+
+    def ports(self, dev: dict) -> list[dict]:
+        table = self.raw(dev).get("port_table", [])
+        lacp: dict = {}
+        for p in table:
+            for st in p.get("lacp_state") or []:
+                lacp[st.get("member_port")] = bool(st.get("active"))
+        out = []
+        for p in table:
+            idx = p.get("port_idx")
+            if idx is None:
+                continue
+            macs = [{"mac": c.get("mac"), "vlan": c.get("vlan"), "ip": c.get("ip")} for c in p.get("mac_table", [])]
+            out.append(port_status(
+                port=idx, name=p.get("name"), enabled=p.get("enable"), up=p.get("up"), speed=p.get("speed"),
+                full_duplex=p.get("full_duplex"), media=p.get("media"), uplink=p.get("is_uplink"),
+                stp_state=p.get("stp_state"), poe_capable=p.get("port_poe"), poe_mode=p.get("poe_mode"),
+                poe_enable=p.get("poe_enable"), poe_power=p.get("poe_power"), poe_class=p.get("poe_class"),
+                rx_bytes=p.get("rx_bytes"), tx_bytes=p.get("tx_bytes"), rx_packets=p.get("rx_packets"),
+                tx_packets=p.get("tx_packets"), rx_errors=p.get("rx_errors"), tx_errors=p.get("tx_errors"),
+                rx_dropped=p.get("rx_dropped"), tx_dropped=p.get("tx_dropped"),
+                mac_count=p.get("mac_table_count", len(macs)), macs=macs,
+                lacp_active=lacp.get(idx), dot1x_status=p.get("dot1x_status"),
+            ))
+        return out
+
+    # ------------------------------------------------------------------
+    # configuration
+    # ------------------------------------------------------------------
+    def new_authkey(self, mac: str) -> str:
+        """Inform key for a device being adopted: derived from the site key, if any."""
+        site = self.ctl.site
+        return site.authkey(mac) if site else secrets.token_hex(16)
+
+    def render(self, dev: dict) -> tuple[str, str, dict]:
+        cfg = self.ctl.cfg(dev)
+        creds = self.ctl.device_creds()
+        sys_cfg = syscfg.render_system_cfg(cfg, dev.get("baseline_cfg"), creds["username"], creds["hash"])
+        return sys_cfg, syscfg.cfg_version(sys_cfg, cfg), cfg
+
+    def desired_version(self, dev: dict) -> str | None:
+        return self.render(dev)[1]
+
+    def config_changed(self, dev: dict, old: dict | None, new: dict) -> None:
+        old_mode = ((old or {}).get("network") or {}).get("mode", "dhcp")
+        mode = (new.get("network") or {}).get("mode", "dhcp")
+        if old_mode == "static" and mode == "dhcp":
+            self.store.set_setting(f"dhcp_guard:{dev['mac']}", True)
+            self._guard.pop(dev["mac"], None)
+        elif mode == "static":
+            self.store.set_setting(f"dhcp_guard:{dev['mac']}", None)
+
+    def sync_status(self, dev: dict) -> tuple[bool, str]:
+        mac = dev["mac"]
+        want = self.desired_version(dev)
+        if self._rejected.get(mac) == want:
+            return False, "rejected: " + (dev.get("provision_error") or "configuration refused by device")
+        if dev["cfgversion"] != want or mac in self._force or mac in self._verifying:
+            return False, "provisioning"
+        return True, "in sync"
+
+    def provision(self, dev: dict) -> None:
+        self._provision_sent.pop(dev["mac"], None)
+        self._force.add(dev["mac"])
+
+    # ------------------------------------------------------------------
+    # commands
+    # ------------------------------------------------------------------
+    def expand(self, dev: dict, cmd: dict) -> list[dict]:
+        if cmd["action"] == "clear_counters" and cmd.get("port") is None:
+            # "clear-all-counters" fails in firmware (api fail:
+            # ubnt_clear_counters_all), so clear each port instead.
+            ports = [p["port"] for p in self.ports(dev)]
+            if not ports:
+                raise APIError("port list unknown; wait for the device to inform")
+            return [{"action": "clear_counters", "port": int(i)} for i in ports]
+        return [cmd]
+
+    @staticmethod
+    def message(cmd: dict) -> dict:
+        """Neutral command -> inform response (without the common fields)."""
+        a = cmd.get("action")
+        if a is None:
+            return dict(cmd)  # queued by an older version: already a UniFi message
+        if a == "locate":
+            return {"_type": "cmd", "cmd": "set-locate" if cmd.get("on", True) else "unset-locate"}
+        if a == "reboot":
+            return {"_type": "reboot", "reboot_type": "soft"}
+        if a in ("power_cycle", "clear_counters"):
+            # mcad reads "port" for power-cycle, clear-counters and port-recovery
+            return {"_type": "cmd", "cmd": a.replace("_", "-"), "port": int(cmd["port"])}
+        if a == "upgrade":
+            return {"_type": "upgrade", **{k: cmd[k] for k in ("url", "md5sum", "sha256sum") if cmd.get(k)}}
+        if a == "reset":
+            return {"_type": "setdefault"}
+        raise ValueError(f"unknown command {a}")
+
+    def kick(self, dev: dict) -> bool:
+        """Ask the device over SSH to inform immediately (best effort)."""
+        if not dev.get("ip"):
+            return False
+        if time.time() - self._kicks.get(dev["mac"], 0) < 5:
+            return True
+        self._kicks[dev["mac"]] = time.time()
+        for u, p in self.ssh_candidates(dev):
+            try:
+                ssh.request_inform(dev["ip"], u, p)
+                return True
+            except SSHError:
+                continue
+            except Exception as e:  # noqa: BLE001
+                log.debug("kick %s failed: %s", dev["mac"], e)
+                break
+        return False
+
+    # ------------------------------------------------------------------
+    # adoption
+    # ------------------------------------------------------------------
+    def adopt(self, dev: dict | None, host: str | None, username: str | None,
+              password: str | None) -> dict:
+        """Adopt over SSH (set-inform), or over inform if the device already
+        informs this controller."""
+        username = username or self.default_login[0]
+        password = password or self.default_login[1]
+        store, ctl = self.store, self.ctl
+        informing = dev and ctl.is_online(dev)
+        mac = dev["mac"] if dev else None
+        ssh_msg = None
+        if host:
+            try:
+                with DeviceSSH(host, username, password) as s:
+                    rc, info = s.run("mca-cli-op info")
+                    m = re.search(r"MAC Address:\s*([0-9a-fA-F:]{17})", info)
+                    if not m:
+                        raise APIError(f"{host} does not look like a UniFi device")
+                    mac = m.group(1).lower()
+                    rc, out = s.run("cat /tmp/default.cfg 2>/dev/null || cat /usr/etc/default.cfg")
+                    baseline = out if rc == 0 and "netconf" in out else None
+                    rc, dump = s.run("mca-dump", timeout=40)
+                    try:
+                        full = json.loads(dump) if rc == 0 else {}
+                    except ValueError:
+                        full = {}
+                    with ctl.lock:
+                        store.upsert_device(mac, ip=host, driver=self.name)
+                        if "port_table" in full:
+                            store.upsert_device(mac, last_inform=json.dumps(full),
+                                                model=full.get("model"), model_display=full.get("model_display"),
+                                                version=full.get("version"), serial=full.get("serial"))
+                        store.upsert_device(mac, state="adopting", authkey=self.new_authkey(mac),
+                                            baseline_cfg=baseline, adopt_user=username, adopt_pass=password,
+                                            desired_cfg=None, provisioned_at=None)
+                    rc, out = s.run("mca-cli-op set-inform " + ctl.inform_url())
+                    ssh_msg = out.strip()
+                    if rc != 0:
+                        raise APIError(f"set-inform failed: {out.strip()}")
+            except SSHError as e:
+                if not informing:
+                    raise APIError(f"{e} (device is not informing this controller either)") from None
+                ssh_msg = f"ssh unavailable ({e}); adopting over inform"
+        if not mac:
+            raise APIError("could not determine device MAC")
+        with ctl.lock:
+            cur = store.get_device(mac)
+            if cur["state"] != "adopting":
+                store.upsert_device(mac, state="adopting", authkey=self.new_authkey(mac),
+                                    desired_cfg=None, provisioned_at=None)
+            store.event(mac, "adopting", f"adoption started ({ctl.inform_url()})")
+            ctl.cond.notify_all()
+        return {"mac": mac, "inform_url": ctl.inform_url(), "ssh": ssh_msg}
+
+    # ------------------------------------------------------------------
+    # inform handling
+    # ------------------------------------------------------------------
+    def handle_inform(self, raw: bytes, peer: str) -> bytes | None:
+        hdr = inform.parse_header(raw)
+        mac = hdr.mac
+        ctl, store = self.ctl, self.store
+        with ctl.lock:
+            dev = store.get_device(mac)
+            keys: list[tuple[str, bytes]] = []
+            if dev and dev.get("authkey"):
+                keys.append(("auth", bytes.fromhex(dev["authkey"])))
+            site_key = ctl.site.authkey(mac) if ctl.site else None
+            if site_key and (not dev or dev.get("authkey") != site_key):
+                keys.append(("site", bytes.fromhex(site_key)))
+            keys.append(("default", inform.DEFAULT_KEY))
+            pkt = used = None
+            for name, k in keys:
+                try:
+                    pkt = inform.decode(raw, k)
+                    used = (name, k)
+                    break
+                except inform.InformError:
+                    continue
+            if pkt is None:
+                log.warning("inform from %s (%s): cannot decrypt (unknown key)", mac, peer)
+                return None
+            payload = json.loads(pkt.payload)
+            if used[0] == "site":
+                dev = self._site_key_inform(mac, dev, payload, peer)
+                used = ("auth", used[1])
+            if dev is None:
+                store.upsert_device(mac, state="pending", driver=self.name)
+                store.event(mac, "discovered", f"{payload.get('model_display', payload.get('model'))} "
+                                               f"at {payload.get('ip', peer)} is informing")
+                dev = store.get_device(mac)
+
+            # Notification informs ("inform_as_notif") are partial: no port
+            # table or stats.  Merge them over the last full payload.
+            full = "port_table" in payload
+            merged = payload if full else {**self.raw(dev), **payload}
+            dev = ctl.observe(mac, merged, full=full, hostname=payload.get("hostname"),
+                              model=payload.get("model"), model_display=payload.get("model_display"),
+                              ip=payload.get("ip") or peer, version=payload.get("version"),
+                              serial=payload.get("serial"), cfgversion=payload.get("cfgversion"))
+
+            resp = self._decide(dev, payload, used[0])
+            ctl.cond.notify_all()
+            if resp is None:
+                return None
+            body = json.dumps(resp, separators=(",", ":")).encode()
+            log.debug("-> %s %s", mac, resp.get("_type"))
+            # Devices do not decompress responses: send them encrypted only.
+            return inform.encode(mac, body, used[1], gcm=hdr.gcm, compression=0)
+
+    def _site_key_inform(self, mac: str, dev: dict | None, payload: dict, peer: str) -> dict:
+        """A device informed with the site key: re-keyed, or adopted elsewhere."""
+        store = self.store
+        key = self.ctl.site.authkey(mac)
+        model = payload.get("model_display") or payload.get("model")
+        if dev and dev["state"] in ("adopted", "adopting"):
+            store.upsert_device(mac, authkey=key)
+            if dev["state"] == "adopted":
+                self._rekey_sent.pop(mac, None)
+                store.event(mac, "rekeyed", "device now uses the site key")
+            return store.get_device(mac)
+        if self.s.site_adopt:
+            known = dev is not None and bool(dev.get("desired_cfg"))
+            store.upsert_device(mac, state="adopted", authkey=key, adopted_at=time.time(),
+                                provisioned_at=None, driver=self.name)
+            store.event(mac, "adopted", f"{model} at {payload.get('ip', peer)} uses the site key: taken over"
+                        + (" with its stored configuration" if known else ""))
+            log.info("%s: informing with the site key; taken over", mac)
+        else:
+            store.upsert_device(mac, state="pending", authkey=key, driver=self.name)
+            store.event(mac, "discovered", f"{model} at {payload.get('ip', peer)} uses the site key; "
+                        f"adopt it to manage it (site_adopt is off)")
+        return store.get_device(mac)
+
+    def _base(self, t: str, **kw) -> dict:
+        return {"_type": t, "server_time_in_utc": str(int(time.time() * 1000)), **kw}
+
+    def _noop(self) -> dict:
+        return self._base("noop", interval=self.s.inform_interval)
+
+    def _decide(self, dev: dict, payload: dict, keyname: str) -> dict | None:
+        store, ctl = self.store, self.ctl
+        mac, state = dev["mac"], dev["state"]
+        is_default = bool(payload.get("default"))
+
+        if state == "adopted" and keyname == "default":
+            if is_default and dev.get("provisioned_at"):
+                store.upsert_device(mac, state="pending", authkey=None, provisioned_at=None)
+                store.event(mac, "reset", "device was factory reset; it is pending adoption again")
+                self._provision_sent.pop(mac, None)
+                return self._noop()
+            state = "adopting"  # device lost its key; hand it over again
+
+        if state == "adopting":
+            if keyname == "default":
+                authkey = dev.get("authkey") or self.new_authkey(mac)
+                store.upsert_device(mac, authkey=authkey)
+                mgmt = syscfg.render_mgmt_cfg(None, authkey, "0000000000000000", ctl.inform_url())
+                log.info("adopting %s: sending authkey", mac)
+                return self._base("setparam", mgmt_cfg=mgmt)
+            store.upsert_device(mac, state="adopted", adopted_at=time.time())
+            store.event(mac, "adopted", "device accepted the controller key")
+            dev = store.get_device(mac)
+            state = "adopted"
+
+        if state == "adopted" and not dev.get("desired_cfg"):
+            if "port_table" not in self.raw(dev):
+                return self._noop()  # wait for a full inform before provisioning
+            store.upsert_device(mac, desired_cfg=json.dumps(self.default_config(dev)))
+            dev = store.get_device(mac)
+
+        if state != "adopted":
+            return self._noop()
+
+        site = ctl.site
+        if site and keyname == "auth" and dev["authkey"] != site.authkey(mac):
+            # move the device to the site key; it informs with it next time
+            if time.time() - self._rekey_sent.get(mac, 0) < PROVISION_RETRY:
+                return self._noop()
+            self._rekey_sent[mac] = time.time()
+            cfg = json.loads(dev["desired_cfg"]) if dev.get("desired_cfg") else None
+            log.info("%s: switching to the site key", mac)
+            mgmt = syscfg.render_mgmt_cfg(cfg, site.authkey(mac), payload.get("cfgversion") or "0" * 16,
+                                          ctl.inform_url())
+            return self._base("setparam", mgmt_cfg=mgmt)
+
+        # commands go first
+        cmd = store.next_command(mac)
+        if cmd:
+            store.mark_sent(cmd["id"])
+            neutral = json.loads(cmd["payload"])
+            try:
+                msg = self.message(neutral)
+            except (KeyError, ValueError) as e:
+                store.event(mac, "command_failed", f"cannot send {neutral}: {e}")
+                return self._noop()
+            what = describe(neutral)
+            log.info("-> %s command %s", mac, what)
+            store.event(mac, "command", what)
+            if msg["_type"] == "setdefault":
+                store.delete_device(mac)
+                store.event(mac, "forgotten", "factory reset sent; device removed")
+            return self._base(msg.pop("_type"), **msg)
+
+        sys_cfg, version, cfg = self.render(dev)
+        if payload.get("cfgversion") == version and mac not in self._force:
+            if mac in self._provision_sent:
+                # The device adopts cfgversion from mgmt_cfg even when it
+                # rejects system_cfg, so check what it actually stored.
+                self._provision_sent.pop(mac)
+                self._verifying[mac] = version
+                run_in_thread(self._verify, mac, version, sys_cfg)
+            elif not dev.get("provisioned_at") and mac not in self._verifying:
+                store.upsert_device(mac, provisioned_at=time.time())
+            return self._noop()
+        if self._rejected.get(mac) == version:
+            return self._noop()  # do not resend a config the device refused
+
+        sent = self._provision_sent.get(mac)
+        if sent and sent[0] == version and time.time() - sent[1] < PROVISION_RETRY:
+            return self._noop()  # still applying
+        if store.get_setting(f"dhcp_guard:{mac}"):
+            # static -> DHCP: arm the on-device workaround first (see ssh.py)
+            gstate, since = self._guard.get(mac, ("", 0.0))
+            age = time.time() - since
+            if not (gstate == "armed" and age < GUARD_LIFETIME):
+                if gstate != "arming" and not (gstate == "failed" and age < GUARD_RETRY):
+                    self._guard[mac] = ("arming", time.time())
+                    run_in_thread(self._arm_guard, mac, gstate == "failed")
+                return self._noop()
+        self._force.discard(mac)
+        self._provision_sent[mac] = (version, time.time())
+        log.info("provisioning %s: %s -> %s", mac, payload.get("cfgversion"), version)
+        mgmt = syscfg.render_mgmt_cfg(cfg, dev["authkey"], version, ctl.inform_url())
+        return self._base("setparam", mgmt_cfg=mgmt, system_cfg=sys_cfg)
+
+    def _arm_guard(self, mac: str, retry: bool = False) -> None:
+        dev = self.store.get_device(mac) or {}
+        err = "no SSH credentials worked"
+        for u, p in self.ssh_candidates(dev):
+            try:
+                ssh.arm_dhcp_guard(dev["ip"], u, p)
+                with self.ctl.lock:
+                    self._guard[mac] = ("armed", time.time())
+                    self.store.upsert_device(mac, provision_error=None)
+                    self.ctl.cond.notify_all()
+                log.info("%s: DHCP guard armed", mac)
+                return
+            except SSHError as e:
+                err = str(e)
+            except Exception as e:  # noqa: BLE001
+                err = str(e)
+                break
+        with self.ctl.lock:
+            if self._guard.get(mac, ("",))[0] == "arming":
+                self._guard[mac] = ("failed", time.time())
+                msg = ("change to DHCP held: the firmware needs an SSH-started workaround to switch "
+                       f"from a static address to DHCP, and SSH failed ({err}); retrying every "
+                       f"{GUARD_RETRY}s")
+                self.store.upsert_device(mac, provision_error=msg)
+                if not retry:
+                    self.store.event(mac, "provision_held", msg)
+                log.warning("%s: %s", mac, msg)
+
+    def _verify(self, mac: str, version: str, sys_cfg: str) -> None:
+        want = hashlib.md5(sys_cfg.encode()).hexdigest()
+        result, detail = "unverified", "device SSH unavailable"
+        dev = self.store.get_device(mac)
+        for u, p in self.ssh_candidates(dev or {}):
+            try:
+                with DeviceSSH(dev["ip"], u, p, timeout=8) as s:
+                    _, out = s.run("md5sum /tmp/system.cfg")
+                    got = out.split()[0] if out.strip() else ""
+                    if got == want:
+                        result, detail = "ok", ""
+                    else:
+                        result = "rejected"
+                        _, bad = s.run("tail -n 30 /var/log/messages | grep -i 'apply-config' | tail -n 1")
+                        detail = bad.strip() or "device kept its previous system.cfg"
+                break
+            except SSHError:
+                continue
+            except Exception as e:  # noqa: BLE001
+                detail = str(e)
+                break
+        store = self.store
+        with self.ctl.lock:
+            if self._verifying.get(mac) != version:
+                return
+            self._verifying.pop(mac, None)
+            if result == "rejected":
+                self._rejected[mac] = version
+                store.upsert_device(mac, provision_error=detail)
+                store.event(mac, "provision_failed", f"configuration {version} rejected: {detail}")
+                log.error("%s rejected configuration %s: %s", mac, version, detail)
+            else:
+                self._rejected.pop(mac, None)
+                if self._guard.pop(mac, ("",))[0] == "armed":
+                    store.set_setting(f"dhcp_guard:{mac}", None)
+                store.upsert_device(mac, provisioned_at=time.time(), provision_error=None)
+                store.event(mac, "provisioned", f"configuration {version} applied"
+                            + ("" if result == "ok" else f" ({detail}; not verified)"))
+            self.ctl.cond.notify_all()
+

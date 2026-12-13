@@ -41,6 +41,8 @@ class Settings:
     # With a site key: take over devices that inform with it (adopted by
     # another controller sharing the key). False: list them as pending.
     site_adopt: bool = True
+    # Vendor drivers to run (see unicli/drivers).
+    drivers: list = field(default_factory=lambda: ["unifi"])
     dhcp: DHCPSettings = field(default_factory=DHCPSettings)
 
     @property
@@ -94,6 +96,8 @@ def load(path: str | None = None) -> Settings:
             setattr(s, k, v)
         else:
             raise ValueError(f"{path}: unknown setting {k!r}")
+    if not isinstance(s.drivers, list) or not s.drivers or not all(isinstance(d, str) for d in s.drivers):
+        raise ValueError(f"{path}: drivers must be a non-empty list of driver names")
     if os.environ.get("UNICLI_STATE_DIR"):
         s.state_dir = os.environ["UNICLI_STATE_DIR"]
     if os.environ.get("UNICLI_SOCKET"):

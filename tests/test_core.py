@@ -4,7 +4,8 @@ import json
 import os
 import unittest
 
-from unicli import devcfg, discovery, inform
+from unicli import devcfg
+from unicli.drivers.unifi import discovery, inform, syscfg
 from unicli.sshutil import sha512_crypt
 
 
@@ -54,12 +55,18 @@ class DiscoveryTest(unittest.TestCase):
         self.assertIsNone(discovery.parse(discovery.PROBE))
 
 
+def default_cfg(inf):
+    """A device's default configuration, built from a UniFi inform."""
+    ports = [{"port": p["port_idx"], "poe_capable": p.get("port_poe")} for p in inf["port_table"]]
+    return devcfg.default_config(inf.get("hostname"), ports)
+
+
 class ConfigTest(unittest.TestCase):
     INFORM = {"hostname": "sw1", "port_table": [{"port_idx": i, "port_poe": i <= 4} for i in range(1, 9)]}
 
     def test_default_render(self):
-        cfg = devcfg.default_config(self.INFORM)
-        text = devcfg.render_system_cfg(cfg, None, "admin", "$6$x$y")
+        cfg = default_cfg(self.INFORM)
+        text = syscfg.render_system_cfg(cfg, None, "admin", "$6$x$y")
         self.assertIn("switch.port.1.poe=auto", text)
         self.assertNotIn("switch.port.5.poe", text)
         self.assertIn("switch.vlan.1.id=1", text)
@@ -72,11 +79,11 @@ class ConfigTest(unittest.TestCase):
             self.assertIn("\n" + k, "\n" + text)
 
     def test_vlans(self):
-        cfg = devcfg.default_config(self.INFORM)
+        cfg = default_cfg(self.INFORM)
         cfg["vlans"]["20"] = {"name": "iot"}
         cfg["ports"]["3"].update(native_vlan=20, tagged="none")
         cfg["ports"]["8"].update(tagged=[20])
-        text = devcfg.render_system_cfg(cfg, None, "admin", "h")
+        text = syscfg.render_system_cfg(cfg, None, "admin", "h")
         # VLAN 20 is list entry 2
         self.assertIn("switch.vlan.2.id=20", text)
         self.assertIn("switch.vlan.2.port.3.mode=untagged", text)
@@ -86,21 +93,21 @@ class ConfigTest(unittest.TestCase):
         self.assertIn("switch.vlan.2.port.1.mode=tagged", text)  # "all"
 
     def test_poe_spelling(self):
-        cfg = devcfg.default_config(self.INFORM)
+        cfg = default_cfg(self.INFORM)
         cfg["ports"]["2"]["poe"] = "off"
-        text = devcfg.render_system_cfg(cfg, None, "admin", "h")
+        text = syscfg.render_system_cfg(cfg, None, "admin", "h")
         self.assertIn("switch.port.2.poe=shutdown", text)
 
     def test_validation(self):
-        cfg = devcfg.default_config(self.INFORM)
+        cfg = default_cfg(self.INFORM)
         cfg["ports"]["1"]["native_vlan"] = 99
         with self.assertRaises(devcfg.ConfigError):
             devcfg.validate(cfg)
 
     def test_version_stable(self):
-        cfg = devcfg.default_config(self.INFORM)
-        a = devcfg.render_system_cfg(cfg, None, "u", "h")
-        self.assertEqual(devcfg.cfg_version(a, cfg), devcfg.cfg_version(devcfg.render_system_cfg(cfg, None, "u", "h"), cfg))
+        cfg = default_cfg(self.INFORM)
+        a = syscfg.render_system_cfg(cfg, None, "u", "h")
+        self.assertEqual(syscfg.cfg_version(a, cfg), syscfg.cfg_version(syscfg.render_system_cfg(cfg, None, "u", "h"), cfg))
 
 
 class SwitchFeatureTest(unittest.TestCase):
@@ -108,13 +115,13 @@ class SwitchFeatureTest(unittest.TestCase):
     a USW-Lite-8-PoE running 7.6.11; see tools/ubntconf_dryrun.py."""
 
     def cfg(self, **kw):
-        c = devcfg.default_config(ConfigTest.INFORM)
+        c = default_cfg(ConfigTest.INFORM)
         c["vlans"]["20"] = {"name": "iot"}
         c.update(kw)
         return c
 
     def render(self, c):
-        return devcfg.render_system_cfg(c, None, "u", "h").splitlines()
+        return syscfg.render_system_cfg(c, None, "u", "h").splitlines()
 
     def test_defaults_are_dhcp_and_off(self):
         out = self.render(self.cfg())
@@ -383,7 +390,7 @@ class SiteKeyTest(unittest.TestCase):
                    "hostname": "sw", "version": "7.6.11", "cfgversion": cfgversion, "uptime": 100,
                    "port_table": [{"port_idx": 1, "up": True, "speed": 1000, "name": "Port 1"}]}
         raw = inform.encode(self.MAC, json.dumps(payload).encode(), key, gcm=True)
-        resp = ctl.handle_inform(raw, "10.0.0.5")
+        resp = ctl.drivers["unifi"].handle_inform(raw, "10.0.0.5")
         return None if resp is None else json.loads(inform.decode(resp, key).payload)
 
     def test_derivation(self):
@@ -441,7 +448,155 @@ class SiteKeyTest(unittest.TestCase):
     def test_no_site_key_keeps_random_keys(self):
         ctl = self.controller("a")
         self.assertIsNone(ctl.site)
-        self.assertNotEqual(ctl.new_authkey(self.MAC), ctl.new_authkey(self.MAC))
+        self.assertNotEqual(ctl.drivers["unifi"].new_authkey(self.MAC), ctl.drivers["unifi"].new_authkey(self.MAC))
+
+
+class DriverTest(unittest.TestCase):
+    """The core with a controller-initiated driver (the shape of an SSH/SNMP
+    managed switch), and the UniFi driver's handling of neutral commands."""
+
+    MAC = "00:5f:67:00:00:01"
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def controller(self, drivers=("unifi",)):
+        from unicli.controller import Controller
+        from unicli.settings import Settings
+        from unicli.store import Store
+        st = Settings(state_dir=self.tmp.name, inform_host="10.0.0.1", drivers=list(drivers))
+        store = Store(st.db_path)
+        self.addCleanup(store.close)
+        return Controller(st, store)
+
+    def fake_driver(self):
+        from unicli import drivers
+        from unicli.drivers.base import Driver, port_status
+
+        class Fake(Driver):
+            name, title = "fake", "Fake"
+            capabilities = frozenset({"reboot", "vlans", "poe", "clear_counters"})
+            poe_modes = ("auto", "off")
+            applied: dict = {}
+            ran: list = []
+
+            def discover(self, timeout):
+                self.ctl.on_discovery({"mac": DriverTest.MAC, "ip": "10.0.0.9", "seen": __import__("time").time(),
+                                       "model": "SW8", "model_display": "Fake 8", "version": "1.0"}, self.name)
+
+            def adopt(self, dev, host, username, password):
+                with self.ctl.lock:
+                    self.store.upsert_device(dev["mac"], state="adopted", adopted_at=1)
+                self.poll(dev["mac"])
+                return {"mac": dev["mac"]}
+
+            def poll(self, mac):
+                with self.ctl.lock:
+                    raw = {"ports": [[1, True, 1000, True], [2, False, 0, False]], "cfg": self.applied.get(mac)}
+                    self.ctl.observe(mac, raw, hostname="fake-sw", cfgversion=self.applied.get(mac))
+
+            def ports(self, dev):
+                return [port_status(port=i, up=up, speed=sp, poe_capable=poe, rx_bytes=10 * i,
+                                    macs=[{"mac": "aa:bb:cc:00:00:0%d" % i, "vlan": 1}] if up else [])
+                        for i, up, sp, poe in self.raw(dev).get("ports", [])]
+
+            def info(self, dev):
+                return {"hostname": "fake-sw", "uptime": 5, "cpu": 3}
+
+            def desired_version(self, dev):
+                text = json.dumps(self.ctl.cfg(dev), sort_keys=True)
+                return __import__("hashlib").sha256(text.encode()).hexdigest()[:16]
+
+            def changed(self, mac):  # push: apply right away
+                with self.ctl.lock:
+                    for cmd in self.store.pending_commands(mac):
+                        self.ran.append(json.loads(cmd["payload"]))
+                        self.store.mark_sent(cmd["id"])
+                    self.applied[mac] = self.desired_version(self.store.get_device(mac))
+                self.poll(mac)
+
+        drivers.REGISTRY["fake"] = Fake
+        self.addCleanup(drivers.REGISTRY.pop, "fake")
+        return Fake
+
+    def test_controller_initiated_driver(self):
+        from unicli.controller import APIError
+        Fake = self.fake_driver()
+        ctl = self.controller(("unifi", "fake"))
+        found = ctl.api_discover(0.1)
+        self.assertEqual([(d["mac"], d["driver"], d["state"]) for d in found], [(self.MAC, "fake", "pending")])
+        ctl.api_adopt(self.MAC)
+        dev = ctl.api_device(self.MAC)
+        self.assertEqual((dev["driver"], dev["name"], dev["cpu"], dev["ports"]), ("fake", "fake-sw", 3, 2))
+        self.assertEqual(dev["capabilities"], ["clear_counters", "poe", "reboot", "vlans"])
+        # the default configuration comes from the driver's port list
+        cfg = ctl.api_get_config(self.MAC)
+        self.assertEqual((cfg["ports"]["1"]["poe"], cfg["ports"]["2"]["poe"]), ("auto", None))
+        ctl.api_set_vlan(self.MAC, 20, "iot")
+        ctl.api_set_port(self.MAC, 1, {"native_vlan": 20, "tagged": "none"})
+        self.assertEqual(ctl.api_wait(self.MAC, timeout=1)["status"], "in sync")
+        ports = ctl.api_ports(self.MAC)
+        self.assertEqual((ports[0]["up"], ports[0]["vlans"], ports[1]["vlans"]),
+                         (True, {"20": "untagged"}, {"1": "untagged", "20": "tagged"}))
+        self.assertEqual([c["mac"] for c in ctl.api_clients(self.MAC)], ["aa:bb:cc:00:00:01"])
+        # capabilities are enforced before anything is queued or stored
+        ctl.api_reboot(self.MAC)
+        ctl.api_clear_counters(self.MAC)
+        self.assertEqual(Fake.ran, [{"action": "reboot"}, {"action": "clear_counters", "port": None}])
+        for call in (lambda: ctl.api_locate(self.MAC), lambda: ctl.api_power_cycle(self.MAC, 1),
+                     lambda: ctl.api_set_section(self.MAC, "mirror", {"source": 1, "destination": 2}),
+                     lambda: ctl.api_set_port(self.MAC, 1, {"poe": "pasv24"})):
+            with self.assertRaises(APIError):
+                call()
+        # forgetting without a reset capability just removes it
+        self.assertTrue(ctl.api_forget(self.MAC)["removed"])
+
+    def test_unknown_driver(self):
+        with self.assertRaises(ValueError):
+            self.controller(("unifi", "nosuch"))
+
+    def test_disabled_driver_device(self):
+        from unicli.controller import APIError
+        ctl = self.controller()
+        ctl.store.upsert_device(self.MAC, driver="gone", state="adopted")
+        self.assertEqual(ctl.api_devices()[0]["driver"], "gone")  # still listed
+        with self.assertRaises(APIError):
+            ctl.api_device(self.MAC)
+
+    def test_unifi_command_messages(self):
+        from unicli.drivers.unifi import UniFiDriver
+        m = UniFiDriver.message
+        self.assertEqual(m({"action": "locate", "on": False}), {"_type": "cmd", "cmd": "unset-locate"})
+        self.assertEqual(m({"action": "power_cycle", "port": 3}), {"_type": "cmd", "cmd": "power-cycle", "port": 3})
+        self.assertEqual(m({"action": "reset"}), {"_type": "setdefault"})
+        self.assertEqual(m({"action": "upgrade", "url": "u", "md5sum": None}), {"_type": "upgrade", "url": "u"})
+        self.assertEqual(m({"_type": "reboot", "reboot_type": "soft"}), {"_type": "reboot", "reboot_type": "soft"})
+        from unicli.drivers.base import describe
+        self.assertEqual([describe(c) for c in ({"action": "locate", "on": False}, {"action": "power_cycle", "port": 3},
+                                                {"_type": "cmd", "cmd": "set-locate"})],
+                         ["locate off", "power-cycle port 3", "set-locate"])
+        ctl = self.controller()
+        mac = "ac:8b:a9:00:00:42"
+        ctl.store.upsert_device(mac, state="adopted", last_inform=json.dumps(
+            {"port_table": [{"port_idx": 1}, {"port_idx": 2}]}))
+        ctl.api_clear_counters(mac)  # firmware cannot clear all at once: one per port
+        self.assertEqual([json.loads(c["payload"]) for c in ctl.store.pending_commands(mac)],
+                         [{"action": "clear_counters", "port": 1}, {"action": "clear_counters", "port": 2}])
+
+    def test_old_database_gets_driver_column(self):
+        import sqlite3
+        from unicli.store import Store
+        path = os.path.join(self.tmp.name, "old.db")
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE devices (mac TEXT PRIMARY KEY, name TEXT, state TEXT)")
+        db.execute("INSERT INTO devices VALUES ('ac:8b:a9:00:00:01', 'sw', 'adopted')")
+        db.commit()
+        db.close()
+        st = Store(path)
+        self.addCleanup(st.close)
+        self.assertEqual(st.get_device("ac:8b:a9:00:00:01")["driver"], "unifi")
 
 
 class CryptTest(unittest.TestCase):

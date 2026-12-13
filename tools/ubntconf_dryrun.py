@@ -25,6 +25,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from unicli import devcfg, sshutil  # noqa: E402
+from unicli.drivers.unifi import syscfg  # noqa: E402
 
 BOILER = ("IS_UBNTCONF_FAST_APPLY", "FAST_KILL_LIST", "REDIRECTOR_UPDATE_INITTAB", "plugin.funcs")
 
@@ -72,8 +73,8 @@ def render(db, ip: str, patch: str, creds: dict) -> str:
         raise SystemExit(f"no adopted device with a configuration at {ip}")
     patch = json.load(open(patch[1:])) if patch.startswith("@") else json.loads(patch)
     cfg = merge(json.loads(dev["desired_cfg"]), patch)
-    return devcfg.render_system_cfg(cfg, dev["baseline_cfg"], creds["username"],
-                                    sshutil.sha512_crypt(creds["password"]))
+    return syscfg.render_system_cfg(cfg, dev["baseline_cfg"], creds["username"],
+                                     sshutil.sha512_crypt(creds["password"]))
 
 
 def main():

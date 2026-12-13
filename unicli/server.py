@@ -17,7 +17,8 @@ import sys
 import threading
 import time
 
-from . import __version__, dhcp, inform, sitekey
+from . import __version__, dhcp, sitekey
+from .drivers.unifi import inform
 from .controller import APIError, Controller
 from .settings import Settings, load
 from .store import Store
@@ -55,7 +56,10 @@ class _InformHandler(http.server.BaseHTTPRequestHandler):
             if not 0 < n <= 4 * 1024 * 1024:
                 return self._reply(400)
             raw = self.rfile.read(n)
-            resp = self.server.controller.handle_inform(raw, self.client_address[0])
+            unifi = self.server.controller.drivers.get("unifi")
+            if unifi is None:
+                return self._reply(404)
+            resp = unifi.handle_inform(raw, self.client_address[0])
         except inform.InformError as e:
             log.warning("bad inform from %s: %s", self.client_address[0], e)
             return self._reply(400)
@@ -92,6 +96,13 @@ class InformServer(http.server.ThreadingHTTPServer):
         self.controller = controller
         super().__init__(addr, _InformHandler)
 
+    def handle_error(self, request, client_address):
+        # devices drop their connection while applying configuration
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            log.debug("inform connection from %s dropped: %s", client_address[0], sys.exc_info()[1])
+            return
+        super().handle_error(request, client_address)
+
 
 # ----------------------------------------------------------------------
 # runtime: lock + store + controller + inform server + discovery
@@ -113,7 +124,7 @@ class Runtime:
         self.store = Store(settings.db_path)
         try:
             self.controller = Controller(settings, self.store, service=service)
-        except sitekey.SiteKeyError:
+        except (sitekey.SiteKeyError, ValueError):
             self.store.close()
             self._lockf.close()
             raise
@@ -125,8 +136,8 @@ class Runtime:
             raise Busy(f"cannot listen on port {settings.inform_port}: {e.strerror}") from None
         self._http_thread = threading.Thread(target=self.http.serve_forever, name="inform", daemon=True)
         self._http_thread.start()
-        if not self.controller.start_discovery():
-            log.warning("discovery port 10001 busy; passive discovery disabled")
+        for w in self.controller.start():
+            log.warning("%s", w)
 
     def close(self) -> None:
         self.controller.stop()
@@ -190,7 +201,7 @@ def setup_logging(level: str) -> None:
 def run_service(settings: Settings) -> int:
     try:
         rt = Runtime(settings, service=True)
-    except (Busy, sitekey.SiteKeyError) as e:
+    except (Busy, sitekey.SiteKeyError, ValueError) as e:
         log.error("%s", e)
         return 1
     ctl = rt.controller
@@ -211,8 +222,8 @@ def run_service(settings: Settings) -> int:
             ctl.maintenance()
             if dnsmasq:
                 dnsmasq.check()
-            if ctl.listener and time.time() - last_probe > 60:
-                ctl.listener.probe()  # keeps discovery data fresh
+            if time.time() - last_probe > 60:
+                ctl.probe()  # keeps discovery data fresh
                 last_probe = time.time()
         except Exception:
             log.exception("maintenance failed")

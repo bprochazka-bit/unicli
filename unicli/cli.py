@@ -88,7 +88,7 @@ def connect(settings, mode: str):
     from .sitekey import SiteKeyError
     try:
         return OnDemandBackend(settings)
-    except SiteKeyError as e:
+    except (SiteKeyError, ValueError) as e:
         raise APIError(str(e)) from None
     except Busy as e:
         raise APIError(f"{e}; is the service running? (use --mode service)") from None
@@ -295,6 +295,14 @@ def cmd_status(app: App):
         print(f"{k:18} {fmt_dur(v) if k == 'uptime' else v}")
 
 
+def cmd_drivers(app: App):
+    ds = app.be.call("drivers")
+    if app.out(ds):
+        return
+    table([[d["name"], d["title"], "yes" if d["discovering"] else "no", " ".join(d["capabilities"])]
+           for d in ds], ["DRIVER", "DEVICES", "LISTENING", "CAPABILITIES"])
+
+
 def _device_rows(devs):
     return [[d["mac"], d["name"], d["model_display"] or d["model"], d["ip"], d["version"],
              d["state"] + ("" if d["in_sync"] in (None, True) else "*"),
@@ -338,7 +346,7 @@ def cmd_show(app: App):
     d = app.be.call("device", device=app.a.device)
     if app.out(d):
         return
-    order = ["mac", "name", "hostname", "model_display", "model", "serial", "ip", "netmask", "version",
+    order = ["mac", "name", "hostname", "driver", "model_display", "model", "serial", "ip", "netmask", "version",
              "state", "online", "uptime", "cpu", "mem", "ports", "total_max_power", "locating",
              "in_sync", "cfgversion", "desired_cfgversion", "pending_commands", "inform_url",
              "first_seen", "adopted_at", "provisioned_at", "last_seen", "last_discovered"]
@@ -357,6 +365,8 @@ def cmd_show(app: App):
         print(f"{'uplink':20} {u}")
     if d.get("provision_error"):
         print(f"{'provision_error':20} {d['provision_error']}")
+    if d.get("capabilities"):
+        print(f"{'capabilities':20} {' '.join(d['capabilities'])}")
     for n in d.get("lldp") or []:
         print(f"{'lldp neighbor':20} port {n.get('local_port_idx')}: {n.get('chassis_id')} "
               f"{n.get('port_id', '')} {n.get('system_name', '')}")
@@ -410,7 +420,8 @@ def cmd_clients(app: App):
 
 
 def cmd_adopt(app: App):
-    r = app.be.call("adopt", device=app.a.device, username=app.a.username, password=app.a.password)
+    r = app.be.call("adopt", device=app.a.device, username=app.a.username, password=app.a.password,
+                    driver=app.a.driver)
     app.note(f"adopting {r['mac']} -> {r['inform_url']}" + (f"  [{r['ssh']}]" if r.get("ssh") else ""))
     app.finish(r, "adopt", timeout=max(app.a.timeout, 120))
 
@@ -819,7 +830,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     add("status", cmd_status, "controller status", dev=False)
     add("devices", cmd_devices, "list known devices", dev=False, aliases=["ls"])
-    p = add("discover", cmd_discover, "scan the network for UniFi devices", dev=False)
+    add("drivers", cmd_drivers, "list the enabled vendor drivers and what they support", dev=False)
+    p = add("discover", cmd_discover, "scan the network for devices", dev=False)
     p.add_argument("-w", "--wait", type=float, default=12,
                    help="seconds to listen (default 12; devices announce themselves every ~10s)")
     add("show", cmd_show, "device details")
@@ -829,8 +841,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-a", "--all", action="store_true", help="include MACs learned on uplink ports")
     p.add_argument("--max-age", type=int, default=300, help="only clients seen in the last N seconds")
     p = add("adopt", cmd_adopt, "adopt a device (MAC, IP, or name)")
-    p.add_argument("-u", "--username", default="ubnt", help="current SSH user (default ubnt)")
-    p.add_argument("-p", "--password", default="ubnt", help="current SSH password (default ubnt)")
+    p.add_argument("-u", "--username", help="current SSH user (default: the factory login, ubnt for UniFi)")
+    p.add_argument("-p", "--password", help="current SSH password (default: the factory login)")
+    p.add_argument("--driver", help="driver for a device not seen yet, given by IP (default unifi; "
+                                    "see 'unicli drivers')")
     p = add("forget", cmd_forget, "factory-reset a device and remove it")
     p.add_argument("--keep-config", action="store_true", help="only remove it from the controller")
     p = add("locate", _simple("locate", "locate"), "flash the device LEDs")

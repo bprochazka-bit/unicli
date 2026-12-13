@@ -11,6 +11,7 @@ import time
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices (
     mac TEXT PRIMARY KEY,
+    driver TEXT NOT NULL DEFAULT 'unifi',    -- unicli/drivers name
     name TEXT,
     model TEXT,
     model_display TEXT,
@@ -27,7 +28,7 @@ CREATE TABLE IF NOT EXISTS devices (
     first_seen REAL,
     last_seen REAL,           -- last inform
     last_discovered REAL,
-    last_inform TEXT,         -- JSON payload of the last inform
+    last_inform TEXT,         -- the driver's last status document (JSON)
     last_stats REAL DEFAULT 0,
     adopted_at REAL,
     provisioned_at REAL,
@@ -79,6 +80,8 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(devices)")}
         if "provision_error" not in cols:  # upgrade older databases
             self.db.execute("ALTER TABLE devices ADD COLUMN provision_error TEXT")
+        if "driver" not in cols:
+            self.db.execute("ALTER TABLE devices ADD COLUMN driver TEXT NOT NULL DEFAULT 'unifi'")
         self.lock = threading.RLock()
 
     def close(self) -> None:

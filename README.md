@@ -140,7 +140,7 @@ ACLs are global, as on the stock controller: the rules are checked in
 order on every port, and anything that no rule matches is permitted.
 
 The full JSON format of every section is documented at the top of
-`unicli/devcfg.py`. `tools/ubntconf_dryrun.py` shows the switch
+`unicli/devcfg.py`; it is the same for every vendor. `tools/ubntconf_dryrun.py` shows the switch
 commands a configuration would produce, using the device's own
 translator, without applying anything.
 
@@ -255,7 +255,25 @@ no longer works.
 See `packaging/config.toml`. Key settings: `inform_host`, `inform_port`,
 `interface`, `inform_interval`, `stats_interval`, `stats_retention_days`,
 `socket_group` (lets non-root users use the service), `site_key_file` /
-`site_adopt` (below), and `[dhcp]`.
+`site_adopt` (below), `drivers` (below) and `[dhcp]`.
+
+### Drivers
+
+Everything vendor-specific lives in a driver under `unicli/drivers/`;
+the rest of UniCLI (device list, configuration model, command queue,
+statistics, events, CLI, shell and TUI) is the same for every vendor.
+`drivers` in the config file lists the drivers to run (default
+`["unifi"]`); `unicli drivers` shows them with what each supports, and
+`unicli show DEVICE` shows a device's driver and capabilities. Commands
+and settings a device's driver does not support are refused with a clear
+error before anything is queued.
+
+A driver either answers devices that contact the controller (UniFi's
+inform) or connects to the devices itself (planned for switches managed
+over SSH and SNMP, such as TP-Link Omada/JetStream in standalone mode).
+`unicli/drivers/base.py` describes the interface. `unicli adopt
+--driver NAME IP` adopts a device that has not been discovered yet with a
+driver other than the default one.
 
 ### Shared site key (optional)
 
@@ -310,13 +328,13 @@ sudo unicli status                        # site_key fingerprint: must match on 
   AES-128-CBC or AES-GCM encrypted JSON, zlib- or snappy-compressed).
   Factory devices use the key `md5("ubnt")`. The controller replies with
   `noop`, `setparam` (`mgmt_cfg` / `system_cfg`), `cmd`, `reboot`,
-  `upgrade` or `setdefault`. See `unicli/inform.py`.
+  `upgrade` or `setdefault`. See `unicli/drivers/unifi/inform.py`.
 * **Adoption**: SSH in with the factory login, save the device's factory
   `default.cfg` and a full `mca-dump`, then `mca-cli-op set-inform`. On the
   first inform the device gets a new random authkey (it switches to
   AES-GCM). Once it uses that key, it is provisioned.
-* **Provisioning**: `unicli/devcfg.py` renders the desired
-  configuration over the factory baseline. The config version is a hash
+* **Provisioning**: `unicli/drivers/unifi/syscfg.py` renders the desired
+  configuration (`unicli/devcfg.py`) over the factory baseline. The config version is a hash
   of the rendered config. The device reports the new version even when it
   rejects `system_cfg`, so after every push the controller checks over SSH
   that the device stored exactly what was sent. If not, it logs a
@@ -402,10 +420,14 @@ disassembling `mcad`/`ubntconf` (MIPS16):
 ## Layout
 
 ```
-unicli/inform.py      packet codec (AES-CBC/GCM, zlib, snappy)
-unicli/discovery.py   UDP 10001 discovery
-unicli/devcfg.py      config model -> system_cfg / mgmt_cfg
-unicli/controller.py  state machine, command queue, stats, API
+unicli/controller.py  vendor-neutral core: devices, command queue, stats, API
+unicli/devcfg.py      vendor-neutral configuration model and validation
+unicli/drivers/       vendor drivers; base.py is the interface
+  unifi/__init__.py   UniFi driver: inform handling, adoption, provisioning
+  unifi/inform.py     inform packet codec (AES-CBC/GCM, zlib, snappy)
+  unifi/discovery.py  UDP 10001 discovery
+  unifi/syscfg.py     configuration -> system_cfg / mgmt_cfg
+  unifi/ssh.py        UniFi SSH helpers (set-inform, DHCP guard)
 unicli/server.py      inform HTTP server, control socket, uniclid
 unicli/cli.py         unicli (service client / on-demand runtime)
 unicli/shell.py       interactive shell and tab completion
@@ -413,7 +435,8 @@ unicli/tui/           unicli tui: app.py (tabs, main loop), model.py (polling),
                       ports.py, views.py (tabs), forms.py (dialogs), common.py
 unicli/dhcp.py        dnsmasq for the management network
 unicli/store.py       SQLite state (/var/lib/unicli/state.db)
-unicli/sshutil.py     SSH helpers, SHA-512 crypt
+unicli/sshutil.py     SSH client, SHA-512 crypt
+unicli/sitekey.py     optional shared site key
 packaging/                  systemd units, example config
 tools/ubntconf_dryrun.py    preview the switch commands for a config change (no apply)
 tests/                      unit tests: python3 -m unittest discover -s tests

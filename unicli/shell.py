@@ -442,6 +442,11 @@ class Shell:
                 link = "down" if not p.get("up") else f"{p.get('speed')}M"
                 self.desc[s] = f"{p.get('name') or ''}  {link}" + ("  uplink" if p.get("uplink") else "")
             return out
+        if dest == "driver":
+            ds = self._cached(("drivers",), lambda: self.be.call("drivers")) or []
+            for d in ds:
+                self.desc[d["name"]] = d["title"] + " devices"
+            return [d["name"] for d in ds]
         if dest == "vid":
             return self._vlans(ctx) if ctx.get("action") == "remove" else []
         if dest == "native_vlan":
