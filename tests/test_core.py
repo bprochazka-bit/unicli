@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import unittest
@@ -194,6 +196,18 @@ class SwitchFeatureTest(unittest.TestCase):
 
 
 class CliTest(unittest.TestCase):
+    def test_bad_values_are_usage_errors(self):
+        from unicli import cli
+        ap = cli.build_parser()
+        for argv in (["port", "d", "1", "--native-vlan", "abc"], ["port", "d", "1", "--tagged", "1,x"],
+                     ["lag", "add", "d", "1", "--ports", "3-1"], ["stats", "d", "--since", "soon"],
+                     ["dot1x", "d", "--radius", ",secret=x"]):
+            with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+                ap.parse_args(argv)
+            self.assertEqual(e.exception.code, 2, argv)
+        a = ap.parse_args(["port", "d", "1", "--tagged", "10,20", "--native-vlan", "none"])
+        self.assertEqual((a.tagged, a.native_vlan), ("10,20", "none"))
+
     def test_no_subcommand_overrides_global_options(self):
         # a subcommand argument with the same dest as a global option silently
         # replaces it (this once sent "network ... static" to on-demand mode)
@@ -275,6 +289,68 @@ class TuiEditorTest(unittest.TestCase):
             f.key(ch)
         self.assertTrue(f.closed)
         self.assertEqual(got, {"n": "ax", "b": False})
+
+
+class ShellTest(unittest.TestCase):
+    class FakeBackend:
+        mode = "service"
+        dev = {"mac": "aa:bb:cc:00:00:01", "name": "core", "model": "US8P60", "ip": "10.0.0.2",
+               "state": "adopted"}
+
+        def call(self, method, **p):
+            if method == "devices":
+                return [self.dev, {"mac": "aa:bb:cc:00:00:02", "name": "", "model": "US8", "ip": "10.0.0.3",
+                                   "state": "pending"}]
+            if method == "device":
+                return self.dev
+            if method == "ports":
+                return [{"port": n, "name": f"Port {n}", "up": n == 1, "speed": 1000} for n in (1, 2, 3)]
+            if method == "get_config":
+                return {"name": "core", "stp": {"priority": 32768}, "vlans": {"1": {"name": "default"},
+                        "20": {"name": "iot"}}, "lags": {"1": {"ports": [2, 3]}},
+                        "acl": {"ip": [{"action": "deny", "proto": "ip", "src": "any", "dst": "10.0.0.9"}],
+                                "mac": []}}
+            raise AssertionError(method)
+
+        def close(self):
+            pass
+
+    def shell(self):
+        from unicli import cli
+        from unicli.shell import Shell
+        a = cli.build_parser().parse_args([])
+        return Shell(cli.App(a, self.FakeBackend(), None))
+
+    def test_completion(self):
+        sh = self.shell()
+        c = sh.candidates
+        self.assertIn("ports", c("", "po"))
+        self.assertEqual(sorted(c("", "stat")), ["stats", "status"])
+        self.assertEqual(c("", "tu"), ["tui "])
+        self.assertEqual(c("-j ", "dev"), ["devices "])
+        self.assertIn("core", c("port ", ""))
+        self.assertEqual(c("adopt ", "")[0], "aa:bb:cc:00:00:02")  # pending device first
+        self.assertEqual(c("port core ", ""), ["1", "2", "3"])
+        self.assertEqual(c("port core 2 --poe ", "o"), ["off "])
+        self.assertEqual(c("port core 2 --tagged ", "1,"), ["1,20"])
+        self.assertEqual(c("port core 2 ", "--native-vlan="),
+                         ["--native-vlan=none", "--native-vlan=1", "--native-vlan=20"])
+        self.assertEqual(c("port core 2 ", "--t"), ["--tagged "])
+        self.assertEqual(c("vlan remove core ", ""), ["1", "20"])
+        self.assertEqual(c("lag remove core ", ""), ["1 "])
+        self.assertEqual(c("acl remove core ip ", ""), ["1 "])
+        self.assertEqual(c("config set core ", "stp."), ["stp.priority="])
+        self.assertEqual(c("help ", "rebo"), ["reboot "])
+        # a free-text value: nothing to insert, but the syntax is shown
+        self.assertEqual(len(c("port core 2 --name ", "")), 2)
+        self.assertIn("--name", sh.hint)
+
+    def test_execute(self):
+        sh = self.shell()
+        self.assertIsNone(sh.execute("exit"))
+        self.assertEqual(sh.execute("frobnicate"), 2)
+        self.assertEqual(sh.execute("port core 2 --tagged x"), 2)
+        self.assertEqual(sh.execute("'unterminated"), 2)
 
 
 class CryptTest(unittest.TestCase):

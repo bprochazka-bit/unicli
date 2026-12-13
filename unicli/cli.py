@@ -22,6 +22,12 @@ from .controller import APIError
 from .settings import load
 
 
+# Exit status: 0 success, 1 error, 2 bad usage, 3 the change or command was
+# accepted but the device did not confirm it within --timeout (it stays
+# queued), 130 interrupted.
+EXIT_ERROR, EXIT_USAGE, EXIT_UNCONFIRMED = 1, 2, 3
+
+
 # ----------------------------------------------------------------------
 # backends
 # ----------------------------------------------------------------------
@@ -156,6 +162,41 @@ def parse_bool(s: str) -> bool:
     raise argparse.ArgumentTypeError(f"expected on/off, got {s!r}")
 
 
+def _check(fn, what: str):
+    """argparse type: validate with fn, keep the text (errors are usage errors)."""
+    def t(s: str) -> str:
+        try:
+            fn(s)
+        except (ValueError, TypeError, AssertionError):
+            raise argparse.ArgumentTypeError(f"invalid {what}: {s!r}") from None
+        return s
+    t.__name__ = what
+    return t
+
+
+def _vid(s: str) -> int:
+    v = int(s)
+    assert 1 <= v <= 4094
+    return v
+
+
+arg_vlan_or_none = _check(lambda s: s == "none" or _vid(s), "VLAN id (1-4094 or 'none')")
+arg_vlan_list = _check(lambda s: s in ("all", "none") or [_vid(x) for x in s.split(",") if x],
+                       "VLAN list ('all', 'none' or e.g. 10,20)")
+arg_ports = _check(lambda s: _ports_list(s), "port list (e.g. 2,3 or 5-8)")
+
+
+def _radius(s: str) -> None:
+    ip, _, rest = s.partition(",")
+    assert ip
+    kv = dict(x.split("=", 1) for x in rest.split(",") if x)
+    assert set(kv) <= {"secret", "auth_port", "acct_port"}
+    int(kv.get("auth_port", 1812)), int(kv.get("acct_port", 1813))
+
+
+arg_radius = _check(_radius, "RADIUS server (IP,secret=S[,auth_port=N][,acct_port=N])")
+
+
 def parse_value(s: str):
     try:
         return json.loads(s)
@@ -171,6 +212,7 @@ class App:
         self.a = args
         self.be = be
         self.settings = settings
+        self.rc = 0  # becomes EXIT_UNCONFIRMED when a change is not confirmed in time
 
     @property
     def ondemand(self) -> bool:
@@ -203,23 +245,34 @@ class App:
             if not results.get(d["mac"], {}).get("ok"):
                 self.note(f"  {d['name'] or d['mac']}: no response, showing data from {fmt_ago(d['last_seen'])}")
 
-    def deliver(self, mac: str, what: str, timeout: float | None = None) -> bool:
-        """Wait until the device has received queued work."""
+    def deliver(self, mac: str, what: str, timeout: float | None = None) -> str:
+        """Wait until the device has received queued work.
+
+        Returns "done", "queued" (--no-wait) or "unconfirmed"; the last
+        also sets the exit status to EXIT_UNCONFIRMED."""
         if self.a.no_wait and not self.ondemand:
             self.note(f"{what}: queued")
-            return True
+            return "queued"
         timeout = timeout or self.a.timeout
         self.note(f"{what}: waiting for device {mac} (up to {timeout:.0f}s)...")
         r = self.be.call("wait", device=mac, timeout=timeout, kick=True)
         if r["ok"]:
             self.note(f"{what}: done")
-            return True
+            return "done"
+        self.rc = EXIT_UNCONFIRMED
         if self.ondemand:
             self.note(f"{what}: device did not confirm ({r['status']}); the change stays queued and will be "
                       f"delivered the next time the controller runs")
         else:
             self.note(f"{what}: still {r['status']}; the service will keep trying")
-        return False
+        return "unconfirmed"
+
+    def finish(self, r: dict, what: str, timeout: float | None = None) -> str:
+        """Deliver a change or command; with --json print one result object."""
+        res = self.deliver(r["mac"], what, timeout)
+        if self.a.json:
+            print(json.dumps({**r, "result": res}, indent=2, default=str))
+        return res
 
     def out(self, data) -> bool:
         if self.a.json:
@@ -255,11 +308,11 @@ def cmd_devices(app: App):
     if app.out(devs):
         return
     if not devs:
-        print("no devices known; try 'unicli discover'")
+        print("no devices known; try 'unicli discover'", file=sys.stderr)
         return
     table(_device_rows(devs), ["MAC", "NAME", "MODEL", "IP", "FIRMWARE", "STATE", "STATUS", "UPTIME"])
     if any(d["in_sync"] is False for d in devs):
-        print("* configuration not yet applied")
+        print("* configuration not yet applied", file=sys.stderr)
 
 
 def cmd_discover(app: App):
@@ -267,12 +320,12 @@ def cmd_discover(app: App):
     if app.out(devs):
         return
     if not devs:
-        print("no devices answered")
+        print("no devices answered", file=sys.stderr)
         return
     table(_device_rows(devs), ["MAC", "NAME", "MODEL", "IP", "FIRMWARE", "STATE", "STATUS", "UPTIME"])
     for d in devs:
         if d["state"] == "pending":
-            print(f"\nadopt with: unicli adopt {d['mac']}")
+            print(f"\nadopt with: unicli adopt {d['mac']}", file=sys.stderr)
             break
 
 
@@ -350,25 +403,23 @@ def cmd_clients(app: App):
             fmt_ago(r["last_seen"])] for r in rows],
           ["MAC", "IP", "SWITCH", "PORT", "VLAN", "FIRST SEEN", "LAST SEEN"])
     if not app.a.all:
-        print("(MACs learned on uplink ports hidden; use --all)", file=sys.stderr)
+        app.note("(MACs learned on uplink ports hidden; use --all)")
 
 
 def cmd_adopt(app: App):
     r = app.be.call("adopt", device=app.a.device, username=app.a.username, password=app.a.password)
-    if app.a.json:
-        print(json.dumps(r, indent=2))
-    else:
-        print(f"adopting {r['mac']} -> {r['inform_url']}" + (f"  [{r['ssh']}]" if r.get("ssh") else ""))
-    app.deliver(r["mac"], "adopt", timeout=max(app.a.timeout, 120))
+    app.note(f"adopting {r['mac']} -> {r['inform_url']}" + (f"  [{r['ssh']}]" if r.get("ssh") else ""))
+    app.finish(r, "adopt", timeout=max(app.a.timeout, 120))
 
 
 def cmd_forget(app: App):
     r = app.be.call("forget", device=app.a.device, reset=not app.a.keep_config)
     if r.get("removed"):
-        print(f"{r['mac']} removed")
+        if not app.out({**r, "result": "done"}):
+            print(f"{r['mac']} removed")
         return
-    print(f"factory reset queued for {r['mac']}")
-    app.deliver(r["mac"], "forget")
+    app.note(f"factory reset queued for {r['mac']}")
+    app.finish(r, "forget")
 
 
 def _simple(method, label):
@@ -381,7 +432,7 @@ def _simple(method, label):
         if method == "clear_counters":
             params["port"] = app.a.port
         r = app.be.call(method, **params)
-        app.deliver(r["mac"], label)
+        app.finish(r, label)
     return run
 
 
@@ -390,14 +441,12 @@ def cmd_upgrade(app: App):
         raise APIError("give exactly one of --url or --file")
     f = os.path.abspath(app.a.file) if app.a.file else None
     r = app.be.call("upgrade", device=app.a.device, url=app.a.url, file=f, sha256=app.a.sha256)
-    app.deliver(r["mac"], "upgrade")
-    print("the device downloads and flashes the firmware, then reboots (several minutes)")
+    app.note("the device downloads and flashes the firmware, then reboots (several minutes)")
+    app.finish(r, "upgrade")
 
 
 def _apply(app: App, r: dict, what: str):
-    if app.a.json:
-        print(json.dumps(r, indent=2))
-    app.deliver(r["mac"], what)
+    app.finish(r, what)
 
 
 def cmd_port(app: App):
@@ -453,8 +502,11 @@ def cmd_vlan(app: App):
 def _ports_list(v: str) -> list[int]:
     out = []
     for part in v.split(","):
-        lo, _, hi = part.partition("-")
-        out += list(range(int(lo), int(hi or lo) + 1))
+        lo, _, hi = part.strip().partition("-")
+        lo_i, hi_i = int(lo), int(hi or lo)
+        if lo_i < 1 or hi_i < lo_i:
+            raise ValueError(v)
+        out += list(range(lo_i, hi_i + 1))
     return out
 
 
@@ -478,9 +530,8 @@ def cmd_network(app: App):
         net = {"mode": "static", "ip": a.address, "gateway": a.gateway,
                "dns": [d for d in (a.dns or "").split(",") if d]}
     r = app.be.call("set_section", device=a.device, section="network", value=net)
-    if not app.a.json:
-        print("the device will move to " + (a.address.split("/")[0] if a.net_mode == "static"
-                                             else "a DHCP address") + "; it keeps informing this controller")
+    app.note("the device will move to " + (a.address.split("/")[0] if a.net_mode == "static"
+                                            else "a DHCP address") + "; it keeps informing this controller")
     _apply(app, r, "network")
 
 
@@ -491,7 +542,7 @@ def cmd_lag(app: App):
         if app.out(lags):
             return
         if not lags:
-            print("no link aggregation groups")
+            app.note("no link aggregation groups")
             return
         table([[lid, ",".join(map(str, lag["ports"])), "LACP active"] for lid, lag in sorted(lags.items())],
               ["LAG", "PORTS", "MODE"])
@@ -516,7 +567,10 @@ def cmd_mirror(app: App):
     elif a.source is None:
         m = app.be.call("get_section", device=a.device, section="mirror")
         if not app.out(m):
-            print(f"port {m['source']} mirrored to port {m['destination']}" if m else "no port mirroring")
+            if m:
+                print(f"port {m['source']} mirrored to port {m['destination']}")
+            else:
+                app.note("no port mirroring")
         return
     else:
         if a.destination is None:
@@ -591,12 +645,12 @@ def cmd_acl(app: App):
         if app.out(acl):
             return
         if not acl["ip"] and not acl["mac"]:
-            print("no ACL rules (all traffic permitted)")
+            app.note("no ACL rules (all traffic permitted)")
             return
         for kind in ("ip", "mac"):
             for i, r in enumerate(acl[kind], 1):
                 print(f"{kind:<4}{i:>3}  {_acl_rule_text(kind, r)}")
-        print("rules apply to every port, first match wins; anything else is permitted")
+        app.note("rules apply to every port, first match wins; anything else is permitted")
         return
     if a.action == "remove":
         if a.kind is None or a.index is None:
@@ -652,7 +706,14 @@ def cmd_config(app: App):
             r = app.be.call("set", device=a.device, key=k, value=parse_value(v))
         _apply(app, r, "config")
     elif a.action == "load":
-        data = json.load(sys.stdin if a.file in (None, "-") else open(a.file))
+        try:
+            if a.file in (None, "-"):
+                data = json.load(sys.stdin)
+            else:
+                with open(a.file) as f:
+                    data = json.load(f)
+        except ValueError as e:
+            raise APIError(f"configuration is not valid JSON: {e}") from None
         _apply(app, app.be.call("set_config", device=a.device, config=data), "config")
     elif a.action == "provision":
         _apply(app, app.be.call("provision", device=a.device), "provision")
@@ -709,8 +770,8 @@ def cmd_stats(app: App):
     if rows:
         table(rows, ["PORT", "UP", "RX AVG", "RX PEAK", "TX AVG", "TX PEAK", "NEW ERR", "RX TOTAL", "TX TOTAL"])
     else:
-        print("no samples in that window" + (" (statistics are recorded continuously only in service mode)"
-                                             if app.ondemand else ""))
+        app.note("no samples in that window" + (" (statistics are recorded continuously only in service mode)"
+                                                if app.ondemand else ""))
 
 
 def cmd_events(app: App):
@@ -728,7 +789,7 @@ def cmd_ssh_creds(app: App):
         return
     print(f"username: {r['username']}\npassword: {r['password']}")
     if app.a.username or app.a.password:
-        print("adopted devices are re-provisioned with the new credentials")
+        app.note("adopted devices are re-provisioned with the new credentials")
 
 
 # ----------------------------------------------------------------------
@@ -761,7 +822,7 @@ def build_parser() -> argparse.ArgumentParser:
     add("show", cmd_show, "device details")
     add("ports", cmd_ports, "port status table")
     p = add("clients", cmd_clients, "MAC addresses learned on switch ports", dev=False)
-    p.add_argument("device", nargs="?")
+    p.add_argument("device", nargs="?", help="MAC, IP, name or unique prefix (default: all)")
     p.add_argument("-a", "--all", action="store_true", help="include MACs learned on uplink ports")
     p.add_argument("--max-age", type=int, default=300, help="only clients seen in the last N seconds")
     p = add("adopt", cmd_adopt, "adopt a device (MAC, IP, or name)")
@@ -773,22 +834,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--off", action="store_true")
     add("reboot", _simple("reboot", "reboot"), "reboot a device")
     p = add("power-cycle", _simple("power_cycle", "power-cycle"), "power-cycle PoE on a port")
-    p.add_argument("port", type=int)
+    p.add_argument("port", type=int, help="port number")
     p = add("clear-counters", _simple("clear_counters", "clear-counters"), "reset port counters")
-    p.add_argument("port", type=int, nargs="?")
+    p.add_argument("port", type=int, nargs="?", help="port number (default: all ports)")
     p = add("upgrade", cmd_upgrade, "upgrade firmware")
     p.add_argument("--url", help="firmware URL the device can download")
     p.add_argument("--file", help="local firmware file; served by the controller")
     p.add_argument("--sha256", help="expected SHA-256 (checked here for --file, by the device for --url)")
 
     p = add("port", cmd_port, "change port settings")
-    p.add_argument("port", type=int)
-    p.add_argument("--name")
+    p.add_argument("port", type=int, help="port number")
+    p.add_argument("--name", help="port name (quote it if it has spaces)")
     p.add_argument("--enable", dest="enable", action="store_true", default=None)
     p.add_argument("--disable", dest="enable", action="store_false")
     p.add_argument("--poe", choices=["auto", "off", "pasv24", "passthrough"])
-    p.add_argument("--native-vlan", help="untagged VLAN id, or 'none'")
-    p.add_argument("--tagged", help="'all', 'none' or a comma list of VLAN ids")
+    p.add_argument("--native-vlan", type=arg_vlan_or_none, help="untagged VLAN id, or 'none'")
+    p.add_argument("--tagged", type=arg_vlan_list, help="'all', 'none' or a comma list of VLAN ids")
     p.add_argument("--isolation", type=parse_bool, metavar="on|off")
     p.add_argument("--speed", help="auto or e.g. 1000-full, 100-full, 10-half")
     p.add_argument("--dot1x", choices=["force_authorized", "auto", "multi_host", "mac_based",
@@ -801,10 +862,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dns", help="comma list, at most 2")
 
     p = add("lag", cmd_lag, "link aggregation (LACP)", dev=False)
-    p.add_argument("action", choices=["list", "add", "remove"])
-    p.add_argument("device")
+    p.add_argument("action", choices=["list", "add", "remove"], help="what to do")
+    p.add_argument("device", help="MAC, IP, name or unique prefix")
     p.add_argument("id", type=int, nargs="?", help="LAG id 1-4")
-    p.add_argument("--ports", help="member ports, e.g. 2,3 or 5-8")
+    p.add_argument("--ports", type=arg_ports, help="member ports, e.g. 2,3 or 5-8")
 
     p = add("mirror", cmd_mirror, "port mirroring")
     p.add_argument("source", type=int, nargs="?", help="port to copy (both directions)")
@@ -814,16 +875,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("dot1x", cmd_dot1x, "802.1X port authentication")
     p.add_argument("--enable", dest="enable", action="store_true", default=None)
     p.add_argument("--disable", dest="enable", action="store_false")
-    p.add_argument("--radius", action="append", metavar="IP,secret=S[,auth_port=N][,acct_port=N]",
+    p.add_argument("--radius", action="append", type=arg_radius, metavar="IP,secret=S[,auth_port=N][,acct_port=N]",
                    help="RADIUS server (repeat for a second); replaces the list")
-    p.add_argument("--guest-vlan", help="VLAN for clients that fail or lack 802.1X, or 'none'")
+    p.add_argument("--guest-vlan", type=_check(lambda s: s in ("none", "0") or _vid(s), "VLAN id or 'none'"),
+                   help="VLAN for clients that fail or lack 802.1X, or 'none'")
     p.add_argument("--dynamic-vlan", type=parse_bool, metavar="on|off",
                    help="accept the VLAN assigned by RADIUS")
 
     p = add("acl", cmd_acl, "access control lists", dev=False)
-    p.add_argument("action", choices=["list", "add", "remove", "clear"])
-    p.add_argument("device")
-    p.add_argument("kind", nargs="?", choices=["ip", "mac"])
+    p.add_argument("action", choices=["list", "add", "remove", "clear"], help="what to do")
+    p.add_argument("device", help="MAC, IP, name or unique prefix")
+    p.add_argument("kind", nargs="?", choices=["ip", "mac"], help="rule type")
     p.add_argument("index", type=int, nargs="?", help="remove: rule number; add: insert position")
     p.add_argument("--action", dest="rule_action", choices=["permit", "deny"], default="deny")
     p.add_argument("--proto", choices=["ip", "tcp", "udp"])
@@ -837,14 +899,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vlan", type=int, help="mac: match VLAN")
 
     p = add("vlan", cmd_vlan, "list/add/remove VLANs", dev=False)
-    p.add_argument("action", choices=["list", "add", "remove"])
-    p.add_argument("device")
-    p.add_argument("vid", type=int, nargs="?")
-    p.add_argument("--name")
+    p.add_argument("action", choices=["list", "add", "remove"], help="what to do")
+    p.add_argument("device", help="MAC, IP, name or unique prefix")
+    p.add_argument("vid", type=int, nargs="?", help="VLAN id 2-4094")
+    p.add_argument("--name", help="VLAN name")
 
     p = add("config", cmd_config, "show/set/load device configuration", dev=False)
-    p.add_argument("action", choices=["show", "set", "load", "provision"])
-    p.add_argument("device")
+    p.add_argument("action", choices=["show", "set", "load", "provision"], help="what to do")
+    p.add_argument("device", help="MAC, IP, name or unique prefix")
     p.add_argument("assignments", nargs="*", help="set: key=value (dotted keys, JSON values)")
     p.add_argument("-f", "--file", help="load: JSON file (default stdin)")
 
@@ -855,22 +917,52 @@ def build_parser() -> argparse.ArgumentParser:
     add("raw", cmd_raw, "dump the device's last inform payload")
     p = add("stats", cmd_stats, "traffic and resource statistics")
     p.add_argument("--port", type=int)
-    p.add_argument("--since", default="1h", help="window, e.g. 30m, 6h, 7d (default 1h)")
+    p.add_argument("--since", default="1h", type=_check(parse_since, "window (e.g. 30m, 6h, 7d)"), help="window, e.g. 30m, 6h, 7d (default 1h)")
     p = add("events", cmd_events, "event log", dev=False)
-    p.add_argument("device", nargs="?")
+    p.add_argument("device", nargs="?", help="MAC, IP, name or unique prefix (default: all)")
     p.add_argument("-n", "--limit", type=int, default=50)
+    p = add("shell", cmd_shell, "interactive shell with tab completion (default on a terminal)", dev=False)
+    p.add_argument("-f", "--file", help="run the commands in FILE ('-' for stdin) instead")
+    p.add_argument("-e", "--exit-on-error", action="store_true", help="with --file: stop at the first failure")
     p = add("ssh-creds", cmd_ssh_creds, "show or change the SSH login pushed to devices", dev=False)
     p.add_argument("--username")
     p.add_argument("--password")
     return ap
 
 
+def run(app: App) -> int:
+    """Run one parsed command; returns the exit status (errors go to stderr)."""
+    try:
+        app.a.fn(app)
+        sys.stdout.flush()
+        return app.rc
+    except APIError as e:
+        print(f"unicli: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    except BrokenPipeError:
+        # the reader went away (e.g. `unicli events | head`): stop quietly
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        return 141
+    except (OSError, ValueError) as e:
+        print(f"unicli: {e}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+def cmd_shell(app: App):
+    from .shell import Shell
+    app.rc = Shell(app).loop()
+
+
 def main(argv=None) -> int:
     ap = build_parser()
     a = ap.parse_args(argv)
     if not getattr(a, "fn", None):
-        ap.print_help()
-        return 2
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            a.fn = cmd_shell  # no command on a terminal: interactive shell
+        else:
+            ap.print_help(sys.stderr)
+            return EXIT_USAGE
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.WARNING,
                         format="%(levelname)s %(message)s")
     try:
@@ -878,14 +970,11 @@ def main(argv=None) -> int:
         be = connect(settings, a.mode)
     except (APIError, ValueError, OSError) as e:
         print(f"unicli: {e}", file=sys.stderr)
-        return 1
+        return EXIT_ERROR
     try:
-        a.fn(App(a, be, settings))
-        return 0
-    except APIError as e:
-        print(f"unicli: {e}", file=sys.stderr)
-        return 1
+        return run(App(a, be, settings))
     except KeyboardInterrupt:
+        print(file=sys.stderr)
         return 130
     finally:
         be.close()

@@ -144,6 +144,67 @@ The full JSON format of every section is documented at the top of
 commands a configuration would produce, using the device's own
 translator, without applying anything.
 
+### Interactive shell
+
+`unicli` with no command, run in a terminal, starts a shell (`unicli shell`
+does the same). Type commands without the leading `unicli`. Tab completes:
+
+* command names, each with a one-line description;
+* options, with their syntax;
+* values from the controller: device names and MACs (pending devices first
+  for `adopt`), port numbers with their names and link state, VLAN ids with
+  names (also inside comma lists such as `--tagged 10,`), LAG ids, ACL rule
+  numbers with the rule text, `config set` keys with current values, and
+  file paths.
+
+At every Tab the shell also prints the command's usage and a description
+of the argument expected at that point. For a free-text value such as
+`--name`, Tab only shows that syntax. Other shell features:
+
+* `help` lists the commands, and `help port` (or `port -h`) shows one
+  command's options.
+* History is kept in `~/.unicli_history`.
+* Ctrl-C interrupts the running command; Ctrl-D or `exit` leaves the shell.
+* Global options given when starting it (`unicli -j shell`) become the
+  session defaults, and each line can still set its own (`-j devices`).
+* In on-demand mode the controller keeps running inside the shell between
+  commands, so the devices keep informing it.
+
+### Scripting
+
+Every command except `tui` and the interactive shell works without a
+terminal:
+
+* **Output:** `-j`/`--json` prints one JSON document on stdout for every
+  command. Read commands print the data. Changes and device commands
+  (`port`, `vlan`, `lag`, `locate`, `reboot`, `upgrade`, `forget`, ...)
+  print the API result plus `"result": "done" | "queued" | "unconfirmed"`.
+* **stdout and stderr:** progress messages, hints and warnings go to
+  stderr, so stdout holds only data, in a table or as JSON.
+* **Errors** go to stderr as `unicli: ...`, with stdout left empty. Nothing
+  prompts for input; destructive commands run as given.
+* **Exit status:**
+
+  | status | meaning |
+  |---|---|
+  | 0 | success (the device confirmed the change, or with `--no-wait` it is queued) |
+  | 1 | error (unknown device, invalid configuration, service not running, ...) |
+  | 2 | bad usage: unknown command or option, or an invalid value such as `--tagged 1,x` |
+  | 3 | the change was accepted, but the device did not confirm it within `-t/--timeout`; it stays queued |
+  | 130 | interrupted |
+
+  If the reader of a pipe goes away (`unicli events usw | head`), unicli
+  stops quietly with status 141.
+* **Batches:** `unicli shell -f FILE` (or `... | unicli shell`) runs a file
+  of commands, one per line, with `#` comments. The exit status is that of
+  the last failing line; `-e` stops at the first failure.
+
+```sh
+unicli -j devices | jq -r '.[] | select(.state=="adopted") | .mac'
+unicli -j ports usw | jq '.[] | select(.up) | .port'
+unicli -t 300 port usw 5 --poe off || echo "not confirmed (status $?)"
+```
+
 ### Terminal interface
 
 `unicli tui` draws the switch's front panel: an RJ45 jack per port, with
@@ -299,6 +360,7 @@ unicli/devcfg.py      config model -> system_cfg / mgmt_cfg
 unicli/controller.py  state machine, command queue, stats, API
 unicli/server.py      inform HTTP server, control socket, uniclid
 unicli/cli.py         unicli (service client / on-demand runtime)
+unicli/shell.py       interactive shell and tab completion
 unicli/tui/           unicli tui: app.py (tabs, main loop), model.py (polling),
                       ports.py, views.py (tabs), forms.py (dialogs), common.py
 unicli/dhcp.py        dnsmasq for the management network
