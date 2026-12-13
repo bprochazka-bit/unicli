@@ -89,7 +89,9 @@ class DeviceSSH:
         return self
 
     def run(self, cmd: str, timeout: float = 30) -> tuple[int, str]:
-        _, out, err = self.client.exec_command(cmd + " </dev/null", timeout=timeout)
+        # Group the command so stdin redirection applies to all of it (a bare
+        # trailing "</dev/null" would only feed the last stage of a pipeline).
+        _, out, err = self.client.exec_command("{ " + cmd + "\n} </dev/null", timeout=timeout)
         data = out.read().decode(errors="replace") + err.read().decode(errors="replace")
         return out.channel.recv_exit_status(), data
 

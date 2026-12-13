@@ -559,22 +559,49 @@ class Controller:
         return self._queue(device, {"_type": "reboot", "reboot_type": "soft"})
 
     def api_power_cycle(self, device: str, port: int) -> dict:
-        return self._queue(device, {"_type": "cmd", "cmd": "power-cycle", "port_idx": int(port), "port": int(port)})
+        # mcad reads "port" for power-cycle, clear-counters and port-recovery
+        return self._queue(device, {"_type": "cmd", "cmd": "power-cycle", "port": int(port)})
 
     def api_clear_counters(self, device: str, port: int | None = None) -> dict:
         if port is None:
-            return self._queue(device, {"_type": "cmd", "cmd": "clear-all-counters"})
-        return self._queue(device, {"_type": "cmd", "cmd": "clear-counters", "port_idx": int(port)})
+            # "clear-all-counters" fails in firmware (api fail:
+            # ubnt_clear_counters_all), so clear each port instead.
+            d = self.resolve(device)
+            ports = [p.get("port_idx") for p in self._inform(d).get("port_table", []) if p.get("port_idx")]
+            if not ports:
+                raise APIError("port list unknown; wait for the device to inform")
+            r = {}
+            for idx in ports:
+                r = self._queue(device, {"_type": "cmd", "cmd": "clear-counters", "port": int(idx)})
+            return r
+        return self._queue(device, {"_type": "cmd", "cmd": "clear-counters", "port": int(port)})
 
-    def api_upgrade(self, device: str, url: str | None = None, file: str | None = None) -> dict:
+    def api_upgrade(self, device: str, url: str | None = None, file: str | None = None,
+                    sha256: str | None = None) -> dict:
+        """Firmware upgrade. A local file is served by the inform HTTP server;
+        the device verifies md5sum/sha256sum after downloading."""
+        msg: dict = {"_type": "upgrade"}
         if file:
             os.makedirs(self.s.firmware_dir, exist_ok=True)
             name = os.path.basename(file)
-            shutil.copyfile(file, os.path.join(self.s.firmware_dir, name))
+            dest = os.path.join(self.s.firmware_dir, name)
+            shutil.copyfile(file, dest)
+            md5, sha = hashlib.md5(), hashlib.sha256()
+            with open(dest, "rb") as f:
+                while chunk := f.read(1 << 20):
+                    md5.update(chunk)
+                    sha.update(chunk)
+            if sha256 and sha256.lower() != sha.hexdigest():
+                raise APIError(f"{name}: sha256 mismatch (file is {sha.hexdigest()})")
+            msg.update(md5sum=md5.hexdigest(), sha256sum=sha.hexdigest())
             url = f"http://{self.s.resolved_inform_host()}:{self.s.inform_port}/firmware/{name}"
+        elif sha256:
+            msg["sha256sum"] = sha256.lower()
         if not url:
             raise APIError("give a firmware URL or file")
-        return self._queue(device, {"_type": "upgrade", "url": url})
+        msg["url"] = url
+        self.store.event(self.resolve(device)["mac"], "upgrade", f"firmware upgrade requested: {url}")
+        return self._queue(device, msg)
 
     def api_forget(self, device: str, reset: bool = True) -> dict:
         d = self.resolve(device)

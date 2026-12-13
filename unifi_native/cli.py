@@ -388,7 +388,7 @@ def cmd_upgrade(app: App):
     if bool(app.a.url) == bool(app.a.file):
         raise APIError("give exactly one of --url or --file")
     f = os.path.abspath(app.a.file) if app.a.file else None
-    r = app.be.call("upgrade", device=app.a.device, url=app.a.url, file=f)
+    r = app.be.call("upgrade", device=app.a.device, url=app.a.url, file=f, sha256=app.a.sha256)
     app.deliver(r["mac"], "upgrade")
     print("the device downloads and flashes the firmware, then reboots (several minutes)")
 
@@ -547,7 +547,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("-m", "--mode", choices=["auto", "service", "on-demand"], default="auto",
                     help="auto: use the service if it is running, else run on demand (default)")
     ap.add_argument("-j", "--json", action="store_true", help="JSON output")
-    ap.add_argument("-t", "--timeout", type=float, default=60, help="seconds to wait for devices (default 60)")
+    ap.add_argument("-t", "--timeout", type=float, default=120,
+                    help="seconds to wait for devices (default 120; firmware 7.6+ writes config to flash before confirming)")
     ap.add_argument("--cached", action="store_true", help="on-demand: show stored data, do not contact devices")
     ap.add_argument("--no-wait", action="store_true", help="service mode: return once a change is queued")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -586,6 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("upgrade", cmd_upgrade, "upgrade firmware")
     p.add_argument("--url", help="firmware URL the device can download")
     p.add_argument("--file", help="local firmware file; served by the controller")
+    p.add_argument("--sha256", help="expected SHA-256 (checked here for --file, by the device for --url)")
 
     p = add("port", cmd_port, "change port settings")
     p.add_argument("port", type=int)
