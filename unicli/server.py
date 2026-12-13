@@ -1,5 +1,5 @@
 """Runtime shared by service and on-demand modes, the inform HTTP server,
-the control socket, and the service daemon entry point (uniclid)."""
+the control socket, and the service daemon entry point (uniclid) of UniCLI."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class Busy(Exception):
 # inform HTTP server
 # ----------------------------------------------------------------------
 class _InformHandler(http.server.BaseHTTPRequestHandler):
-    server_version = "unicli/" + __version__
+    server_version = "UniCLI/" + __version__
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):  # route to logging
@@ -196,7 +196,7 @@ def run_service(settings: Settings) -> int:
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-    log.info("unicli %s service started; inform URL %s, control socket %s",
+    log.info("UniCLI %s service started; inform URL %s, control socket %s",
              __version__, settings.inform_url(), settings.socket)
     ctl.store.event(None, "controller", "service started")
     last_probe = 0.0
@@ -225,7 +225,7 @@ def run_service(settings: Settings) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="uniclid", description="unicli controller service")
+    ap = argparse.ArgumentParser(prog="uniclid", description="UniCLI controller service")
     ap.add_argument("-c", "--config", help="config file (default /etc/unicli/config.toml)")
     ap.add_argument("-v", "--verbose", action="store_true")
     sub = ap.add_subparsers(dest="cmd")

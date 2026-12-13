@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install unicli system-wide. Re-run after updating the source.
+# Install UniCLI system-wide. Re-run after updating the source.
 set -eu
 cd "$(dirname "$0")"
 PREFIX=/opt/unicli

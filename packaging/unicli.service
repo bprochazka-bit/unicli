@@ -1,5 +1,5 @@
 [Unit]
-Description=unicli controller (service mode)
+Description=UniCLI controller (service mode)
 Documentation=file:///opt/unicli/README.md
 After=network-online.target
 Wants=network-online.target

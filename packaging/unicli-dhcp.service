@@ -1,5 +1,5 @@
 [Unit]
-Description=unicli management network DHCP/DNS (dnsmasq)
+Description=UniCLI management network DHCP/DNS (dnsmasq)
 Documentation=file:///opt/unicli/README.md
 After=network-online.target
 Wants=network-online.target

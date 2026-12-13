@@ -1,4 +1,4 @@
-"""unicli: command line client.
+"""UniCLI command line client (`unicli`).
 
 If the uniclid service is running, requests go over its control socket.
 Otherwise (or with --mode on-demand) the controller runs inside this
@@ -794,8 +794,8 @@ def cmd_ssh_creds(app: App):
 
 # ----------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="unicli", description="Manage UniFi devices without the UniFi controller.")
-    ap.add_argument("-V", "--version", action="version", version=__version__)
+    ap = argparse.ArgumentParser(prog="unicli", description="UniCLI: manage UniFi devices without the UniFi controller.")
+    ap.add_argument("-V", "--version", action="version", version=f"UniCLI {__version__}")
     ap.add_argument("-c", "--config", help="config file (default /etc/unicli/config.toml)")
     ap.add_argument("-m", "--mode", choices=["auto", "service", "on-demand"], default="auto",
                     help="auto: use the service if it is running, else run on demand (default)")

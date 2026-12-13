@@ -170,7 +170,7 @@ class TUI:
         self.win.erase()
         h, w = self.s.size
         if h < MIN_H or w < MIN_W:
-            self.s.put(0, 0, f"unicli needs at least {MIN_W}x{MIN_H} (now {w}x{h})", C.warn)
+            self.s.put(0, 0, f"UniCLI needs at least {MIN_W}x{MIN_H} (now {w}x{h})", C.warn)
             self.s.put(1, 0, "enlarge the terminal, or press q to quit", C.dim)
         else:
             with self.m.lock:
@@ -185,7 +185,7 @@ class TUI:
 
     def draw_tabs(self, w: int) -> None:
         self.s.put(0, 0, " " * w, C.tab)
-        x = self.s.put(0, 0, " ◆ unicli ", C.title)
+        x = self.s.put(0, 0, " ◆ UniCLI ", C.title)
         for i, v in enumerate(self.views):
             label = f" {v.name} "
             if x + len(label) + 1 >= w:

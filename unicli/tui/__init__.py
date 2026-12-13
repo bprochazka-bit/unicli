@@ -1,4 +1,4 @@
-"""Terminal user interface: `unicli tui [DEVICE]`.
+"""UniCLI terminal user interface: `unicli tui [DEVICE]`.
 
 A live front-panel view of a switch plus editors for everything the CLI can
 change, in tabs: Ports, VLANs, Switch, Security, Devices, Stats, Events.

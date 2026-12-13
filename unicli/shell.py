@@ -1,4 +1,4 @@
-"""Interactive shell: `unicli` with no command (on a terminal) or `unicli shell`.
+"""UniCLI interactive shell: `unicli` with no command (on a terminal) or `unicli shell`.
 
 Commands are the same as on the command line, without the leading
 `unicli`. Tab completes command names, options, and values taken from
@@ -28,6 +28,8 @@ except ImportError:  # pragma: no cover  (no readline: plain input())
     readline = None
 
 HISTORY = os.path.expanduser("~/.unicli_history")
+PROMPT = "UniCLI> "
+PROMPT_TTY = "\001\033[1;36m\002UniCLI\001\033[0m\002> "  # \001..\002: zero-width for readline
 BUILTINS = {"help": "list commands, or `help COMMAND` for its options", "exit": "leave the shell",
             "quit": "leave the shell"}
 # returned as completions when there is nothing to insert, so that readline
@@ -91,12 +93,12 @@ class Shell:
         self.setup_readline()
         devs = self.devices()
         adopted = sum(1 for d in devs if d["state"] == "adopted")
-        print(f"unicli {cli.__version__} shell · {self.be.mode} mode · {adopted} adopted device(s) of {len(devs)}")
+        print(f"UniCLI {cli.__version__} shell · {self.be.mode} mode · {adopted} adopted device(s) of {len(devs)}")
         print("Tab completes commands and values · `help` lists commands · Ctrl-D or `exit` leaves")
         if self.be.mode == "on-demand":
             print("on-demand: the controller runs inside this shell until you leave it")
         rc = 0
-        prompt = "\001\033[1;36m\002unicli\001\033[0m\002> " if self.tty else "unicli> "
+        prompt = PROMPT_TTY if self.tty else PROMPT
         while True:
             try:
                 line = input(prompt)
@@ -243,7 +245,8 @@ class Shell:
                 per = max(1, (cols - 2) // w)
                 for i in range(0, len(real), per):
                     out.write("  " + "".join(f"{m:<{w}}" for m in real[i:i + per]).rstrip() + "\n")
-        out.write(("\033[1;36municli\033[0m> " if self.tty else "unicli> ") + readline.get_line_buffer())
+        out.write((PROMPT_TTY.replace("\001", "").replace("\002", "") if self.tty else PROMPT)
+                  + readline.get_line_buffer())
         out.flush()
 
     # ------------------------------------------------------------------

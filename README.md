@@ -1,4 +1,4 @@
-# unicli
+# UniCLI
 
 A Linux-native replacement for the UniFi Network controller, aimed at
 UniFi switches. It adopts devices, provisions their configuration (ports,
@@ -51,7 +51,7 @@ the source.
 
 Devices must reach `http://<inform_host>:<inform_port>/inform`. If the
 devices are on their own segment (for example a second NIC), let
-unicli serve DHCP and DNS there:
+UniCLI serve DHCP and DNS there:
 
 ```sh
 sudo nmcli con add type ethernet ifname enp1s0 con-name unifi-mgmt \
@@ -193,7 +193,7 @@ terminal:
   | 3 | the change was accepted, but the device did not confirm it within `-t/--timeout`; it stays queued |
   | 130 | interrupted |
 
-  If the reader of a pipe goes away (`unicli events usw | head`), unicli
+  If the reader of a pipe goes away (`unicli events usw | head`), UniCLI
   stops quietly with status 141.
 * **Batches:** `unicli shell -f FILE` (or `... | unicli shell`) runs a file
   of commands, one per line, with `#` comments. The exit status is that of
