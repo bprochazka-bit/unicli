@@ -18,7 +18,7 @@ from . import devcfg, discovery, inform, sshutil
 from .settings import Settings
 from .store import Store
 
-log = logging.getLogger("unifi_native")
+log = logging.getLogger("unicli")
 
 PROVISION_RETRY = 90  # seconds before re-sending an unacknowledged setparam
 GUARD_LIFETIME = 600  # the on-device DHCP guard gives up after 15 min; re-arm before that

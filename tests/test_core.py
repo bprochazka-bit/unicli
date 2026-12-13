@@ -2,8 +2,8 @@ import json
 import os
 import unittest
 
-from unifi_native import devcfg, discovery, inform
-from unifi_native.sshutil import sha512_crypt
+from unicli import devcfg, discovery, inform
+from unicli.sshutil import sha512_crypt
 
 
 class InformTest(unittest.TestCase):
@@ -198,7 +198,7 @@ class CliTest(unittest.TestCase):
         # a subcommand argument with the same dest as a global option silently
         # replaces it (this once sent "network ... static" to on-demand mode)
         import argparse
-        from unifi_native.cli import build_parser
+        from unicli.cli import build_parser
         ap = build_parser()
         glob = {a.dest for a in ap._actions} - {"help"}
         sub = next(a for a in ap._actions if isinstance(a, argparse._SubParsersAction))
@@ -208,7 +208,7 @@ class CliTest(unittest.TestCase):
 
 class TuiTest(unittest.TestCase):
     def test_rates_from_successive_informs(self):
-        from unifi_native.tui import Model
+        from unicli.tui import Model
         m = Model()
         m.ingest_ports("x", 100.0, [{"port": 1, "rx_bytes": 1000, "tx_bytes": 0}])
         m.ingest_ports("x", 100.0, [{"port": 1, "rx_bytes": 9999, "tx_bytes": 9}])  # same inform again
@@ -219,7 +219,7 @@ class TuiTest(unittest.TestCase):
         self.assertEqual(len(m.history[("x", 1)]), 1)
 
     def test_sparkline_and_rates(self):
-        from unifi_native.tui import fmt_rate, sparkline
+        from unicli.tui import fmt_rate, sparkline
         self.assertEqual(sparkline([0, 1, 2, 4], 4), "▁▃▅█")
         self.assertEqual(len(sparkline(list(range(50)), 10)), 10)
         self.assertEqual(sparkline([], 5), "")

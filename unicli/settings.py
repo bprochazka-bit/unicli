@@ -1,4 +1,4 @@
-"""Controller settings (/etc/unifi-native/config.toml)."""
+"""Controller settings (/etc/unicli/config.toml)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import os
 import tomllib
 from dataclasses import dataclass, field, fields
 
-DEFAULT_CONFIG = "/etc/unifi-native/config.toml"
+DEFAULT_CONFIG = "/etc/unicli/config.toml"
 
 
 @dataclass
@@ -27,8 +27,8 @@ class Settings:
     listen: str = "0.0.0.0"
     # Interface the devices live on (discovery probes, DHCP).
     interface: str = ""
-    state_dir: str = "/var/lib/unifi-native"
-    socket: str = "/run/unifi-native/control.sock"
+    state_dir: str = "/var/lib/unicli"
+    socket: str = "/run/unicli/control.sock"
     socket_group: str = ""          # group allowed to use the control socket
     inform_interval: int = 10       # seconds between device informs
     stats_interval: int = 60        # seconds between stored stat samples
@@ -74,7 +74,7 @@ def interface_addresses(interface: str | None) -> list[str]:
 
 
 def load(path: str | None = None) -> Settings:
-    path = path or os.environ.get("UNIFI_NATIVE_CONFIG", DEFAULT_CONFIG)
+    path = path or os.environ.get("UNICLI_CONFIG", DEFAULT_CONFIG)
     data: dict = {}
     if os.path.exists(path):
         with open(path, "rb") as f:
@@ -88,8 +88,8 @@ def load(path: str | None = None) -> Settings:
             setattr(s, k, v)
         else:
             raise ValueError(f"{path}: unknown setting {k!r}")
-    if os.environ.get("UNIFI_NATIVE_STATE_DIR"):
-        s.state_dir = os.environ["UNIFI_NATIVE_STATE_DIR"]
-    if os.environ.get("UNIFI_NATIVE_SOCKET"):
-        s.socket = os.environ["UNIFI_NATIVE_SOCKET"]
+    if os.environ.get("UNICLI_STATE_DIR"):
+        s.state_dir = os.environ["UNICLI_STATE_DIR"]
+    if os.environ.get("UNICLI_SOCKET"):
+        s.socket = os.environ["UNICLI_SOCKET"]
     return s

@@ -24,7 +24,7 @@ import sqlite3
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from unifi_native import devcfg, sshutil  # noqa: E402
+from unicli import devcfg, sshutil  # noqa: E402
 
 BOILER = ("IS_UBNTCONF_FAST_APPLY", "FAST_KILL_LIST", "REDIRECTOR_UPDATE_INITTAB", "plugin.funcs")
 
@@ -81,7 +81,7 @@ def main():
         print(__doc__)
         return 2
     ip = sys.argv[1]
-    db = sqlite3.connect(os.environ.get("UNIFI_NATIVE_DB", "/var/lib/unifi-native/state.db"))
+    db = sqlite3.connect(os.environ.get("UNICLI_DB", "/var/lib/unicli/state.db"))
     c = json.loads(db.execute("SELECT value FROM settings WHERE key='device_ssh'").fetchone()[0])
     try:
         full = render(db, ip, sys.argv[3], c) if sys.argv[2] == "--config" else None

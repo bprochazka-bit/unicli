@@ -1,6 +1,6 @@
-"""unifictl: command line client.
+"""unicli: command line client.
 
-If the unifid service is running, requests go over its control socket.
+If the unicld service is running, requests go over its control socket.
 Otherwise (or with --mode on-demand) the controller runs inside this
 process for the duration of the command: it listens for informs, delivers
 queued changes and commands, refreshes device data, and exits.
@@ -255,7 +255,7 @@ def cmd_devices(app: App):
     if app.out(devs):
         return
     if not devs:
-        print("no devices known; try 'unifictl discover'")
+        print("no devices known; try 'unicli discover'")
         return
     table(_device_rows(devs), ["MAC", "NAME", "MODEL", "IP", "FIRMWARE", "STATE", "STATUS", "UPTIME"])
     if any(d["in_sync"] is False for d in devs):
@@ -272,7 +272,7 @@ def cmd_discover(app: App):
     table(_device_rows(devs), ["MAC", "NAME", "MODEL", "IP", "FIRMWARE", "STATE", "STATUS", "UPTIME"])
     for d in devs:
         if d["state"] == "pending":
-            print(f"\nadopt with: unifictl adopt {d['mac']}")
+            print(f"\nadopt with: unicli adopt {d['mac']}")
             break
 
 
@@ -420,7 +420,7 @@ def cmd_port(app: App):
     if a.dot1x is not None:
         ch["dot1x"] = a.dot1x
     if not ch:
-        raise APIError("nothing to change (see unifictl port --help)")
+        raise APIError("nothing to change (see unicli port --help)")
     r = app.be.call("set_port", device=a.device, port=a.port, changes=ch)
     _apply(app, r, f"port {a.port}")
 
@@ -733,9 +733,9 @@ def cmd_ssh_creds(app: App):
 
 # ----------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="unifictl", description="Manage UniFi devices without the UniFi controller.")
+    ap = argparse.ArgumentParser(prog="unicli", description="Manage UniFi devices without the UniFi controller.")
     ap.add_argument("-V", "--version", action="version", version=__version__)
-    ap.add_argument("-c", "--config", help="config file (default /etc/unifi-native/config.toml)")
+    ap.add_argument("-c", "--config", help="config file (default /etc/unicli/config.toml)")
     ap.add_argument("-m", "--mode", choices=["auto", "service", "on-demand"], default="auto",
                     help="auto: use the service if it is running, else run on demand (default)")
     ap.add_argument("-j", "--json", action="store_true", help="JSON output")
@@ -877,13 +877,13 @@ def main(argv=None) -> int:
         settings = load(a.config)
         be = connect(settings, a.mode)
     except (APIError, ValueError, OSError) as e:
-        print(f"unifictl: {e}", file=sys.stderr)
+        print(f"unicli: {e}", file=sys.stderr)
         return 1
     try:
         a.fn(App(a, be, settings))
         return 0
     except APIError as e:
-        print(f"unifictl: {e}", file=sys.stderr)
+        print(f"unicli: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

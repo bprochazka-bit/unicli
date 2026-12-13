@@ -1,5 +1,5 @@
 """Runtime shared by service and on-demand modes, the inform HTTP server,
-the control socket, and the service daemon entry point (unifid)."""
+the control socket, and the service daemon entry point (unicld)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from .controller import APIError, Controller
 from .settings import Settings, load
 from .store import Store
 
-log = logging.getLogger("unifi_native")
+log = logging.getLogger("unicli")
 
 
 class Busy(Exception):
@@ -32,7 +32,7 @@ class Busy(Exception):
 # inform HTTP server
 # ----------------------------------------------------------------------
 class _InformHandler(http.server.BaseHTTPRequestHandler):
-    server_version = "unifi-native/" + __version__
+    server_version = "unicli/" + __version__
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):  # route to logging
@@ -196,7 +196,7 @@ def run_service(settings: Settings) -> int:
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-    log.info("unifi-native %s service started; inform URL %s, control socket %s",
+    log.info("unicli %s service started; inform URL %s, control socket %s",
              __version__, settings.inform_url(), settings.socket)
     ctl.store.event(None, "controller", "service started")
     last_probe = 0.0
@@ -225,8 +225,8 @@ def run_service(settings: Settings) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="unifid", description="unifi-native controller service")
-    ap.add_argument("-c", "--config", help="config file (default /etc/unifi-native/config.toml)")
+    ap = argparse.ArgumentParser(prog="unicld", description="unicli controller service")
+    ap.add_argument("-c", "--config", help="config file (default /etc/unicli/config.toml)")
     ap.add_argument("-v", "--verbose", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("run", help="run the controller service (default)")

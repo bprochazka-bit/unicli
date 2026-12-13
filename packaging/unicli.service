@@ -1,17 +1,17 @@
 [Unit]
-Description=unifi-native controller (service mode)
-Documentation=file:///opt/unifi-native/README.md
+Description=unicli controller (service mode)
+Documentation=file:///opt/unicli/README.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/unifid run
+ExecStart=/usr/local/bin/unicld run
 Restart=on-failure
 RestartSec=5
-RuntimeDirectory=unifi-native
+RuntimeDirectory=unicli
 RuntimeDirectoryPreserve=yes
-StateDirectory=unifi-native
+StateDirectory=unicli
 StateDirectoryMode=0700
 
 [Install]

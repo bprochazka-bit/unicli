@@ -18,7 +18,7 @@ import time
 
 from .settings import Settings, interface_addresses
 
-log = logging.getLogger("unifi_native")
+log = logging.getLogger("unicli")
 
 
 def dnsmasq_args(s: Settings) -> list[str]:

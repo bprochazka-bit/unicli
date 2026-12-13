@@ -1,4 +1,4 @@
-# unifi-native
+# unicli
 
 A Linux-native replacement for the UniFi Network controller, aimed at
 UniFi switches. It adopts devices, provisions their configuration (ports,
@@ -18,19 +18,19 @@ factory reset (forget), and offline/online detection.
 
 | | **service mode** | **on-demand mode** |
 |---|---|---|
-| What runs | `unifid` under systemd, always | nothing until you run `unifictl` |
+| What runs | `unicld` under systemd, always | nothing until you run `unicli` |
 | Devices | inform every ~10–30 s; state is always current | inform only while a command runs; between runs they go to *Selfrun* and keep switching traffic |
 | Statistics | sampled continuously (default every 60 s, kept 30 days) | one sample per command that contacts the device |
 | Events | port up/down, online/offline, provisioning, … | the same, but only while running |
-| Changes | applied within one inform interval | `unifictl` waits for the device, applies, exits |
+| Changes | applied within one inform interval | `unicli` waits for the device, applies, exits |
 
-`unifictl` decides by itself: if the service's control socket answers, it
+`unicli` decides by itself: if the service's control socket answers, it
 talks to the service; otherwise it starts the controller in-process for the
 duration of the command (`--mode service|on-demand` forces one). Both modes
-share the same state in `/var/lib/unifi-native`, so you can switch between
+share the same state in `/var/lib/unicli`, so you can switch between
 them at any time. A lock stops both from running at once.
 
-In on-demand mode `unifictl` makes devices inform right away (it asks
+In on-demand mode `unicli` makes devices inform right away (it asks
 them to over SSH), so reads take about 1–4 s. A configuration change takes
 about 10 s on firmware 7.1 and about 65 s on 7.6, which writes the config
 to flash before it confirms.
@@ -38,9 +38,9 @@ to flash before it confirms.
 ## Install
 
 ```sh
-sudo ./install.sh                     # installs to /opt/unifi-native, /usr/local/bin, systemd units
-sudoedit /etc/unifi-native/config.toml
-sudo systemctl enable --now unifi-native   # service mode (skip for on-demand only)
+sudo ./install.sh                     # installs to /opt/unicli, /usr/local/bin, systemd units
+sudoedit /etc/unicli/config.toml
+sudo systemctl enable --now unicli   # service mode (skip for on-demand only)
 ```
 
 `install.sh` installs `python3-cryptography`, `python3-paramiko` and
@@ -51,12 +51,12 @@ the source.
 
 Devices must reach `http://<inform_host>:<inform_port>/inform`. If the
 devices are on their own segment (for example a second NIC), let
-unifi-native serve DHCP and DNS there:
+unicli serve DHCP and DNS there:
 
 ```sh
 sudo nmcli con add type ethernet ifname enp1s0 con-name unifi-mgmt \
      ipv4.method manual ipv4.addresses 10.77.0.1/24 ipv4.never-default yes
-sudo systemctl enable --now unifi-native-dhcp   # dnsmasq on `interface`
+sudo systemctl enable --now unicli-dhcp   # dnsmasq on `interface`
 ```
 
 The DHCP server:
@@ -71,57 +71,57 @@ The DHCP server:
   the controller, so factory-reset devices find the controller without
   SSH.
 
-`unifi-native-dhcp` works in both modes. Alternatively, set
+`unicli-dhcp` works in both modes. Alternatively, set
 `[dhcp] enabled = true` so that the service runs dnsmasq itself.
 
 ## Usage
 
 ```sh
-unifictl discover                       # listen for device announcements (~12 s)
-unifictl adopt ac:8b:a9:6d:18:07        # or an IP; uses ubnt/ubnt over SSH by default
-unifictl devices
-unifictl show usw                       # MAC, IP, name or unique prefix
-unifictl ports usw
-unifictl clients [usw] [--all]          # MACs learned on (non-uplink) ports
+unicli discover                       # listen for device announcements (~12 s)
+unicli adopt ac:8b:a9:6d:18:07        # or an IP; uses ubnt/ubnt over SSH by default
+unicli devices
+unicli show usw                       # MAC, IP, name or unique prefix
+unicli ports usw
+unicli clients [usw] [--all]          # MACs learned on (non-uplink) ports
 
-unifictl port usw 5 --name printer --poe off
-unifictl port usw 7 --native-vlan 20 --tagged none      # access port on VLAN 20
-unifictl port usw 8 --tagged 20,30                      # trunk: native 1 + 20,30 tagged
-unifictl port usw 3 --disable | --enable | --isolation on | --speed 100-full
-unifictl vlan add usw 20 --name iot ;  unifictl vlan list usw ;  unifictl vlan remove usw 20
-unifictl port usw 5 --dot1x auto                        # 802.1X mode for one port
+unicli port usw 5 --name printer --poe off
+unicli port usw 7 --native-vlan 20 --tagged none      # access port on VLAN 20
+unicli port usw 8 --tagged 20,30                      # trunk: native 1 + 20,30 tagged
+unicli port usw 3 --disable | --enable | --isolation on | --speed 100-full
+unicli vlan add usw 20 --name iot ;  unicli vlan list usw ;  unicli vlan remove usw 20
+unicli port usw 5 --dot1x auto                        # 802.1X mode for one port
 
-unifictl network usw                                     # show the management address
-unifictl network usw static 10.77.0.20/24 --gateway 10.77.0.1 --dns 10.77.0.1
-unifictl network usw dhcp
+unicli network usw                                     # show the management address
+unicli network usw static 10.77.0.20/24 --gateway 10.77.0.1 --dns 10.77.0.1
+unicli network usw dhcp
 
-unifictl lag add usw 1 --ports 2,3 ;  unifictl lag list usw ;  unifictl lag remove usw 1
-unifictl mirror usw 2 6                                  # copy port 2 (both ways) to port 6
-unifictl mirror usw --off
+unicli lag add usw 1 --ports 2,3 ;  unicli lag list usw ;  unicli lag remove usw 1
+unicli mirror usw 2 6                                  # copy port 2 (both ways) to port 6
+unicli mirror usw --off
 
-unifictl dot1x usw --enable --radius 10.77.0.5,secret=S [--radius ...] [--guest-vlan 30] [--dynamic-vlan on]
-unifictl dot1x usw                                       # status and port modes
-unifictl dot1x usw --disable
+unicli dot1x usw --enable --radius 10.77.0.5,secret=S [--radius ...] [--guest-vlan 30] [--dynamic-vlan on]
+unicli dot1x usw                                       # status and port modes
+unicli dot1x usw --disable
 
-unifictl acl add usw ip --action deny --proto tcp --src 10.99.0.0/16 --dst 10.77.0.0/24 --dst-port 22
-unifictl acl add usw ip 1 --action permit --src 10.77.0.5     # insert as rule 1
-unifictl acl add usw mac --action deny --src 00:11:22:33:44:55 [--ethertype 0x86dd] [--vlan 20]
-unifictl acl list usw ;  unifictl acl remove usw ip 2 ;  unifictl acl clear usw
+unicli acl add usw ip --action deny --proto tcp --src 10.99.0.0/16 --dst 10.77.0.0/24 --dst-port 22
+unicli acl add usw ip 1 --action permit --src 10.77.0.5     # insert as rule 1
+unicli acl add usw mac --action deny --src 00:11:22:33:44:55 [--ethertype 0x86dd] [--vlan 20]
+unicli acl list usw ;  unicli acl remove usw ip 2 ;  unicli acl clear usw
 
-unifictl config show usw > sw.json ; $EDITOR sw.json ; unifictl config load usw -f sw.json
-unifictl config set usw stp.priority=4096 syslog.host='"10.77.0.1"' led=false
-unifictl config provision usw           # force a re-push
+unicli config show usw > sw.json ; $EDITOR sw.json ; unicli config load usw -f sw.json
+unicli config set usw stp.priority=4096 syslog.host='"10.77.0.1"' led=false
+unicli config provision usw           # force a re-push
 
-unifictl locate usw [--off] | reboot usw | power-cycle usw 2 | clear-counters usw [port]
-unifictl upgrade usw --file US.rtl838x.bin   # served by the controller, or --url
-unifictl forget usw                     # factory-resets the device and removes it
+unicli locate usw [--off] | reboot usw | power-cycle usw 2 | clear-counters usw [port]
+unicli upgrade usw --file US.rtl838x.bin   # served by the controller, or --url
+unicli forget usw                     # factory-resets the device and removes it
 
-unifictl tui [usw]                      # live front-panel view (see below)
-unifictl stats usw [--port 1] [--since 6h]
-unifictl events [usw] [-n 100]
-unifictl ssh-creds [--username admin --password ...]   # login pushed to devices
-unifictl raw usw                        # last inform payload (JSON)
-unifictl -j <command>                   # JSON output
+unicli tui [usw]                      # live front-panel view (see below)
+unicli stats usw [--port 1] [--since 6h]
+unicli events [usw] [-n 100]
+unicli ssh-creds [--username admin --password ...]   # login pushed to devices
+unicli raw usw                        # last inform payload (JSON)
+unicli -j <command>                   # JSON output
 ```
 
 Changes go to the device's *desired configuration* in the controller and
@@ -140,13 +140,13 @@ ACLs are global, as on the stock controller: the rules are checked in
 order on every port, and anything that no rule matches is permitted.
 
 The full JSON format of every section is documented at the top of
-`unifi_native/devcfg.py`. `tools/ubntconf_dryrun.py` shows the switch
+`unicli/devcfg.py`. `tools/ubntconf_dryrun.py` shows the switch
 commands a configuration would produce, using the device's own
 translator, without applying anything.
 
 ### Terminal interface
 
-`unifictl tui` draws the switch's front panel: an RJ45 jack per port, with
+`unicli tui` draws the switch's front panel: an RJ45 jack per port, with
 the link LED coloured by speed (green 1G, amber 100M, orange 10M, grey
 down, red disabled), a PoE LED that lights when the port is powering
 something, and a blinking activity LED. The chassis status LED is blue
@@ -164,10 +164,10 @@ library (curses). In on-demand mode the controller runs inside the TUI, so
 the devices keep informing it for as long as it is open.
 
 On adoption the controller creates a random SSH password for the devices
-(`unifictl ssh-creds` shows it). After that the factory `ubnt/ubnt` login
+(`unicli ssh-creds` shows it). After that the factory `ubnt/ubnt` login
 no longer works.
 
-## Configuration (`/etc/unifi-native/config.toml`)
+## Configuration (`/etc/unicli/config.toml`)
 
 See `packaging/config.toml`. Key settings: `inform_host`, `inform_port`,
 `interface`, `inform_interval`, `stats_interval`, `stats_retention_days`,
@@ -179,12 +179,12 @@ See `packaging/config.toml`. Key settings: `inform_host`, `inform_port`,
   AES-128-CBC or AES-GCM encrypted JSON, zlib- or snappy-compressed).
   Factory devices use the key `md5("ubnt")`. The controller replies with
   `noop`, `setparam` (`mgmt_cfg` / `system_cfg`), `cmd`, `reboot`,
-  `upgrade` or `setdefault`. See `unifi_native/inform.py`.
+  `upgrade` or `setdefault`. See `unicli/inform.py`.
 * **Adoption**: SSH in with the factory login, save the device's factory
   `default.cfg` and a full `mca-dump`, then `mca-cli-op set-inform`. On the
   first inform the device gets a new random authkey (it switches to
   AES-GCM). Once it uses that key, it is provisioned.
-* **Provisioning**: `unifi_native/devcfg.py` renders the desired
+* **Provisioning**: `unicli/devcfg.py` renders the desired
   configuration over the factory baseline. The config version is a hash
   of the rendered config. The device reports the new version even when it
   rejects `system_cfg`, so after every push the controller checks over SSH
@@ -271,16 +271,16 @@ disassembling `mcad`/`ubntconf` (MIPS16):
 ## Layout
 
 ```
-unifi_native/inform.py      packet codec (AES-CBC/GCM, zlib, snappy)
-unifi_native/discovery.py   UDP 10001 discovery
-unifi_native/devcfg.py      config model -> system_cfg / mgmt_cfg
-unifi_native/controller.py  state machine, command queue, stats, API
-unifi_native/server.py      inform HTTP server, control socket, unifid
-unifi_native/cli.py         unifictl (service client / on-demand runtime)
-unifi_native/tui.py         unifictl tui (curses front-panel view)
-unifi_native/dhcp.py        dnsmasq for the management network
-unifi_native/store.py       SQLite state (/var/lib/unifi-native/state.db)
-unifi_native/sshutil.py     SSH helpers, SHA-512 crypt
+unicli/inform.py      packet codec (AES-CBC/GCM, zlib, snappy)
+unicli/discovery.py   UDP 10001 discovery
+unicli/devcfg.py      config model -> system_cfg / mgmt_cfg
+unicli/controller.py  state machine, command queue, stats, API
+unicli/server.py      inform HTTP server, control socket, unicld
+unicli/cli.py         unicli (service client / on-demand runtime)
+unicli/tui.py         unicli tui (curses front-panel view)
+unicli/dhcp.py        dnsmasq for the management network
+unicli/store.py       SQLite state (/var/lib/unicli/state.db)
+unicli/sshutil.py     SSH helpers, SHA-512 crypt
 packaging/                  systemd units, example config
 tools/ubntconf_dryrun.py    preview the switch commands for a config change (no apply)
 tests/                      unit tests: python3 -m unittest discover -s tests

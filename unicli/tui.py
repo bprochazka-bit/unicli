@@ -1,6 +1,6 @@
 """Terminal user interface: a live front-panel view of a switch.
 
-    unifictl tui [DEVICE]
+    unicli tui [DEVICE]
 
 Uses only the standard library (curses).  Works with the service (polls the
 control socket) and on demand (runs the controller in-process; devices keep
@@ -173,7 +173,7 @@ class Poller(threading.Thread):
             mac = self.m.mac
         if not mac:
             with self.m.lock:
-                self.m.error, self.m.updated = "no devices known; adopt one with 'unifictl adopt'", time.time()
+                self.m.error, self.m.updated = "no devices known; adopt one with 'unicli adopt'", time.time()
             return
         if self.be.mode == "on-demand" and mac not in self.kicked:
             # The in-process controller receives the device's regular informs
@@ -367,7 +367,7 @@ class TUI:
         self.win.erase()
         h, w = self.s.size
         if h < MIN_H or w < MIN_W:
-            self.s.put(0, 0, f"unifi-native needs at least {MIN_W}x{MIN_H} (now {w}x{h})", C.warn)
+            self.s.put(0, 0, f"unicli needs at least {MIN_W}x{MIN_H} (now {w}x{h})", C.warn)
             self.s.put(1, 0, "enlarge the terminal, or press q to quit", C.dim)
             self.win.noutrefresh()
             curses.doupdate()
@@ -415,7 +415,7 @@ class TUI:
     def draw_title(self, w: int) -> None:
         mode = self.be.mode
         n = len(self.m.devices)
-        left = f" ◆ unifi-native │ {mode} mode │ {n} device{'s' if n != 1 else ''} "
+        left = f" ◆ unicli │ {mode} mode │ {n} device{'s' if n != 1 else ''} "
         right = time.strftime(" %H:%M:%S ")
         self.s.put(0, 0, left.ljust(w - len(right)) + right, C.title)
 

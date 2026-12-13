@@ -1,4 +1,4 @@
-# unifi-native controller configuration
+# unicli controller configuration
 
 # Address devices use to reach this controller (default: first address of
 # `interface`).
