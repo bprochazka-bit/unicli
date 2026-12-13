@@ -9,7 +9,10 @@ collects status, port statistics, learned client MACs and events.
 It is a small Python program (stdlib plus `cryptography` and `paramiko`),
 with no Java, MongoDB or web UI.
 
-Tested against a USW-Lite-8-PoE on firmware 7.1.26.
+Tested against a USW-Lite-8-PoE on firmware 7.1.26 and 7.6.11 (upgraded
+by this controller): adoption over SSH and over inform alone, provisioning,
+VLANs, PoE, locate, reboot, power-cycle, clear-counters, firmware upgrade,
+factory reset (forget), and offline/online detection.
 
 ## Two ways to run it
 
@@ -28,7 +31,9 @@ share the same state in `/var/lib/unifi-native`, so you can switch between
 them at any time. A lock stops both from running at once.
 
 In on-demand mode `unifictl` makes devices inform right away (it asks
-them to over SSH), so a typical command takes 3–10 s.
+them to over SSH), so reads take about 1–4 s. A configuration change takes
+about 10 s on firmware 7.1 and about 65 s on 7.6, which writes the config
+to flash before it confirms.
 
 ## Install
 
@@ -157,6 +162,18 @@ disassembling `mcad`/`ubntconf` (MIPS16):
   merged over the last full inform.
 * A device with no reachable gateway considers itself isolated and will
   not apply configuration (see above).
+* Device commands that act on a port (`power-cycle`, `clear-counters`)
+  read the key `port`, not `port_idx`. `clear-all-counters` fails inside
+  the firmware (`api fail: ubnt_clear_counters_all`), so the controller
+  clears each port in turn. Counters in the inform payload catch up on the
+  device's next stats cycle (20–40 s).
+* `upgrade` accepts `url`, `md5sum` and `sha256sum`. The device verifies
+  the download before flashing.
+* Firmware 7.6 applies `system_cfg` in the background, then writes it to
+  flash (`cfgmtd`). It does not inform for about 60 s, so the controller
+  does not mark it offline or resend during that window.
+* A factory-reset device on the management network informs the controller
+  by itself (DHCP option 43 / DNS `unifi`) and can be adopted without SSH.
 * After about 90 s without a controller, an adopted device moves to
   *Selfrun* and keeps working. A reboot takes a few minutes when the
   device has no internet, because it first tries `ping.ui.com` and a trace

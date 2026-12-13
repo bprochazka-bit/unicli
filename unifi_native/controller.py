@@ -20,7 +20,8 @@ from .store import Store
 
 log = logging.getLogger("unifi_native")
 
-PROVISION_RETRY = 45  # seconds before re-sending an unacknowledged setparam
+PROVISION_RETRY = 90  # seconds before re-sending an unacknowledged setparam
+PROVISION_QUIET = 180  # a provisioning device may not inform for this long
 
 
 class APIError(Exception):
@@ -374,6 +375,9 @@ class Controller:
                 if not d.get("last_seen"):
                     continue
                 online = self.is_online(d)
+                sent = self._provision_sent.get(d["mac"])
+                if not online and sent and time.time() - sent[1] < PROVISION_QUIET:
+                    continue  # firmware 7.6+ stays silent while writing config to flash
                 if self._online.get(d["mac"], online) and not online:
                     self.store.event(d["mac"], "offline", "no inform for %ds" % int(time.time() - d["last_seen"]))
                 self._online[d["mac"]] = online
