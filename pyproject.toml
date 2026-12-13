@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 dependencies = ["cryptography", "paramiko"]
 
 [project.scripts]
-unicld = "unicli.server:main"
+uniclid = "unicli.server:main"
 unicli = "unicli.cli:main"
 
 [tool.setuptools]

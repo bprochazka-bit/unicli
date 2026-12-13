@@ -12,7 +12,7 @@ rm -rf $PREFIX/unicli
 cp -r unicli $PREFIX/
 find $PREFIX -name __pycache__ -prune -exec rm -rf {} +
 install -m 644 README.md $PREFIX/ 2>/dev/null || true
-for cmd in unicld:server unicli:cli; do
+for cmd in uniclid:server unicli:cli; do
     name=${cmd%%:*}; mod=${cmd##*:}
     cat > /usr/local/bin/$name <<W
 #!/bin/sh

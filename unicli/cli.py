@@ -1,6 +1,6 @@
 """unicli: command line client.
 
-If the unicld service is running, requests go over its control socket.
+If the uniclid service is running, requests go over its control socket.
 Otherwise (or with --mode on-demand) the controller runs inside this
 process for the duration of the command: it listens for informs, delivers
 queued changes and commands, refreshes device data, and exits.

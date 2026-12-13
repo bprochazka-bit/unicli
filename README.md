@@ -18,7 +18,7 @@ factory reset (forget), and offline/online detection.
 
 | | **service mode** | **on-demand mode** |
 |---|---|---|
-| What runs | `unicld` under systemd, always | nothing until you run `unicli` |
+| What runs | `uniclid` under systemd, always | nothing until you run `unicli` |
 | Devices | inform every ~10–30 s; state is always current | inform only while a command runs; between runs they go to *Selfrun* and keep switching traffic |
 | Statistics | sampled continuously (default every 60 s, kept 30 days) | one sample per command that contacts the device |
 | Events | port up/down, online/offline, provisioning, … | the same, but only while running |
@@ -275,7 +275,7 @@ unicli/inform.py      packet codec (AES-CBC/GCM, zlib, snappy)
 unicli/discovery.py   UDP 10001 discovery
 unicli/devcfg.py      config model -> system_cfg / mgmt_cfg
 unicli/controller.py  state machine, command queue, stats, API
-unicli/server.py      inform HTTP server, control socket, unicld
+unicli/server.py      inform HTTP server, control socket, uniclid
 unicli/cli.py         unicli (service client / on-demand runtime)
 unicli/tui.py         unicli tui (curses front-panel view)
 unicli/dhcp.py        dnsmasq for the management network

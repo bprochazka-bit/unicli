@@ -1,5 +1,5 @@
 """Runtime shared by service and on-demand modes, the inform HTTP server,
-the control socket, and the service daemon entry point (unicld)."""
+the control socket, and the service daemon entry point (uniclid)."""
 
 from __future__ import annotations
 
@@ -225,7 +225,7 @@ def run_service(settings: Settings) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="unicld", description="unicli controller service")
+    ap = argparse.ArgumentParser(prog="uniclid", description="unicli controller service")
     ap.add_argument("-c", "--config", help="config file (default /etc/unicli/config.toml)")
     ap.add_argument("-v", "--verbose", action="store_true")
     sub = ap.add_subparsers(dest="cmd")

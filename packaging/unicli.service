@@ -6,7 +6,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/unicld run
+ExecStart=/usr/local/bin/uniclid run
 Restart=on-failure
 RestartSec=5
 RuntimeDirectory=unicli
