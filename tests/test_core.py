@@ -206,6 +206,26 @@ class CliTest(unittest.TestCase):
             self.assertFalse({a.dest for a in sp._actions} & glob, name)
 
 
+class TuiTest(unittest.TestCase):
+    def test_rates_from_successive_informs(self):
+        from unifi_native.tui import Model
+        m = Model()
+        m.ingest_ports("x", 100.0, [{"port": 1, "rx_bytes": 1000, "tx_bytes": 0}])
+        m.ingest_ports("x", 100.0, [{"port": 1, "rx_bytes": 9999, "tx_bytes": 9}])  # same inform again
+        self.assertEqual(m.rates, {})
+        m.ingest_ports("x", 110.0, [{"port": 1, "rx_bytes": 11000, "tx_bytes": 1250}])
+        self.assertEqual(m.rates[("x", 1)], (8000.0, 1000.0))  # bits per second
+        m.ingest_ports("x", 120.0, [{"port": 1, "rx_bytes": 0, "tx_bytes": 0}])  # counters cleared
+        self.assertEqual(len(m.history[("x", 1)]), 1)
+
+    def test_sparkline_and_rates(self):
+        from unifi_native.tui import fmt_rate, sparkline
+        self.assertEqual(sparkline([0, 1, 2, 4], 4), "▁▃▅█")
+        self.assertEqual(len(sparkline(list(range(50)), 10)), 10)
+        self.assertEqual(sparkline([], 5), "")
+        self.assertEqual((fmt_rate(None), fmt_rate(950), fmt_rate(2500), fmt_rate(1.5e9)), ("-", "950", "2.5k", "1.5G"))
+
+
 class CryptTest(unittest.TestCase):
     def test_known_hash(self):  # factory ubnt/ubnt hash from the device
         self.assertEqual(sha512_crypt("ubnt", "9f.islzc"),

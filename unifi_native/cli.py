@@ -167,9 +167,10 @@ def parse_value(s: str):
 # helpers that make on-demand mode behave like a live controller
 # ----------------------------------------------------------------------
 class App:
-    def __init__(self, args, be):
+    def __init__(self, args, be, settings=None):
         self.a = args
         self.be = be
+        self.settings = settings
 
     @property
     def ondemand(self) -> bool:
@@ -630,6 +631,14 @@ def cmd_acl(app: App):
     _apply(app, app.be.call("set_section", device=a.device, section="acl", value=acl), "acl")
 
 
+def cmd_tui(app: App):
+    if not sys.stdout.isatty():
+        raise APIError("tui needs a terminal")
+    from . import tui
+    tui.run(app.be, app.settings, device=app.a.device,
+            interval=app.a.interval or (2.0 if app.be.mode == "service" else 3.0))
+
+
 def cmd_config(app: App):
     a = app.a
     if a.action == "show":
@@ -839,6 +848,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("assignments", nargs="*", help="set: key=value (dotted keys, JSON values)")
     p.add_argument("-f", "--file", help="load: JSON file (default stdin)")
 
+    p = add("tui", cmd_tui, "interactive front-panel view of a switch", dev=False)
+    p.add_argument("device", nargs="?", help="start on this device (default: the first adopted one)")
+    p.add_argument("--interval", type=float, help="seconds between screen data refreshes (default 2)")
+
     add("raw", cmd_raw, "dump the device's last inform payload")
     p = add("stats", cmd_stats, "traffic and resource statistics")
     p.add_argument("--port", type=int)
@@ -867,7 +880,7 @@ def main(argv=None) -> int:
         print(f"unifictl: {e}", file=sys.stderr)
         return 1
     try:
-        a.fn(App(a, be))
+        a.fn(App(a, be, settings))
         return 0
     except APIError as e:
         print(f"unifictl: {e}", file=sys.stderr)

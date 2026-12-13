@@ -116,6 +116,7 @@ unifictl locate usw [--off] | reboot usw | power-cycle usw 2 | clear-counters us
 unifictl upgrade usw --file US.rtl838x.bin   # served by the controller, or --url
 unifictl forget usw                     # factory-resets the device and removes it
 
+unifictl tui [usw]                      # live front-panel view (see below)
 unifictl stats usw [--port 1] [--since 6h]
 unifictl events [usw] [-n 100]
 unifictl ssh-creds [--username admin --password ...]   # login pushed to devices
@@ -142,6 +143,25 @@ The full JSON format of every section is documented at the top of
 `unifi_native/devcfg.py`. `tools/ubntconf_dryrun.py` shows the switch
 commands a configuration would produce, using the device's own
 translator, without applying anything.
+
+### Terminal interface
+
+`unifictl tui` draws the switch's front panel: an RJ45 jack per port, with
+the link LED coloured by speed (green 1G, amber 100M, orange 10M, grey
+down, red disabled), a PoE LED that lights when the port is powering
+something, and a blinking activity LED. The chassis status LED is blue
+when the switch is managed and in sync, and blinks while it is locating or
+applying configuration. Below the panel are a port table (VLANs as coloured
+chips, the native VLAN solid; live RX/TX rates with sparkline history; LAG,
+mirror and 802.1X roles), details and connected clients for the selected
+port, and recent events.
+
+Keys: arrows/Tab/1-9 select a port, Enter shows details, `L` toggles
+locate, `p` power-cycles PoE on the port (after a confirmation), `c`
+clears its counters, `[` `]` switch devices, `r` refreshes, `?` shows help,
+`q` quits. The layout adapts down to 80×24. It uses only the standard
+library (curses). In on-demand mode the controller runs inside the TUI, so
+the devices keep informing it for as long as it is open.
 
 On adoption the controller creates a random SSH password for the devices
 (`unifictl ssh-creds` shows it). After that the factory `ubnt/ubnt` login
@@ -257,6 +277,7 @@ unifi_native/devcfg.py      config model -> system_cfg / mgmt_cfg
 unifi_native/controller.py  state machine, command queue, stats, API
 unifi_native/server.py      inform HTTP server, control socket, unifid
 unifi_native/cli.py         unifictl (service client / on-demand runtime)
+unifi_native/tui.py         unifictl tui (curses front-panel view)
 unifi_native/dhcp.py        dnsmasq for the management network
 unifi_native/store.py       SQLite state (/var/lib/unifi-native/state.db)
 unifi_native/sshutil.py     SSH helpers, SHA-512 crypt
