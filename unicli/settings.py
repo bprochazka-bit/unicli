@@ -35,6 +35,12 @@ class Settings:
     stats_retention_days: int = 30
     offline_after: int = 60         # seconds without inform => offline
     log_level: str = "info"
+    # Optional shared site key (see unicli/sitekey.py). Empty: every
+    # controller makes its own random device keys and SSH login.
+    site_key_file: str = ""
+    # With a site key: take over devices that inform with it (adopted by
+    # another controller sharing the key). False: list them as pending.
+    site_adopt: bool = True
     dhcp: DHCPSettings = field(default_factory=DHCPSettings)
 
     @property

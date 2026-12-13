@@ -353,6 +353,97 @@ class ShellTest(unittest.TestCase):
         self.assertEqual(sh.execute("'unterminated"), 2)
 
 
+class SiteKeyTest(unittest.TestCase):
+    MAC = "ac:8b:a9:00:00:42"
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def key(self, name="site.key"):
+        from unicli import sitekey
+        path = os.path.join(self.tmp.name, name)
+        sitekey.generate(path)
+        return path
+
+    def controller(self, name, key_path=None, site_adopt=True):
+        from unicli.controller import Controller
+        from unicli.settings import Settings
+        from unicli.store import Store
+        d = os.path.join(self.tmp.name, name)
+        os.makedirs(d)
+        st = Settings(state_dir=d, inform_host="10.0.0.1", site_key_file=key_path or "", site_adopt=site_adopt)
+        store = Store(st.db_path)
+        self.addCleanup(store.close)
+        return Controller(st, store)
+
+    def inform(self, ctl, key: bytes, cfgversion="0" * 16):
+        payload = {"mac": self.MAC, "model": "US8P60", "model_display": "USW-Lite-8-PoE", "ip": "10.0.0.5",
+                   "hostname": "sw", "version": "7.6.11", "cfgversion": cfgversion, "uptime": 100,
+                   "port_table": [{"port_idx": 1, "up": True, "speed": 1000, "name": "Port 1"}]}
+        raw = inform.encode(self.MAC, json.dumps(payload).encode(), key, gcm=True)
+        resp = ctl.handle_inform(raw, "10.0.0.5")
+        return None if resp is None else json.loads(inform.decode(resp, key).payload)
+
+    def test_derivation(self):
+        from unicli import sitekey
+        path = self.key()
+        a, b = sitekey.SiteKey.load(path), sitekey.SiteKey.load(path)
+        self.assertEqual(a.authkey(self.MAC), b.authkey(self.MAC.upper()))
+        self.assertEqual(len(a.authkey(self.MAC)), 32)
+        self.assertNotEqual(a.authkey(self.MAC), a.authkey("ac:8b:a9:00:00:43"))
+        self.assertEqual(a.ssh_creds(), b.ssh_creds())
+        self.assertEqual(a.fingerprint, b.fingerprint)
+        other = sitekey.SiteKey.load(self.key("other.key"))
+        self.assertNotEqual(a.authkey(self.MAC), other.authkey(self.MAC))
+        os.chmod(path, 0o644)
+        with self.assertRaises(sitekey.SiteKeyError):
+            sitekey.SiteKey.load(path)
+        with self.assertRaises(sitekey.SiteKeyError):
+            sitekey.generate(path)  # never overwrites by accident
+
+    def test_other_pod_takes_over(self):
+        from unicli import sitekey
+        path = self.key()
+        derived = bytes.fromhex(sitekey.SiteKey.load(path).authkey(self.MAC))
+        pod_b = self.controller("b", path)
+        resp = self.inform(pod_b, derived)  # adopted by pod A, now plugged into pod B
+        dev = pod_b.store.get_device(self.MAC)
+        self.assertEqual(dev["state"], "adopted")
+        self.assertEqual(bytes.fromhex(dev["authkey"]), derived)
+        # and it gets pod B's configuration straight away
+        self.assertEqual(resp["_type"], "setparam")
+        self.assertIn("system_cfg", resp)
+        self.assertIn("users.1.password=" + pod_b.device_creds()["hash"], resp["system_cfg"])
+        # without takeover the device waits as pending
+        pod_c = self.controller("c", path, site_adopt=False)
+        self.inform(pod_c, derived)
+        self.assertEqual(pod_c.store.get_device(self.MAC)["state"], "pending")
+        # a controller without the key cannot read it at all
+        self.assertIsNone(self.inform(self.controller("d"), derived))
+
+    def test_existing_device_is_rekeyed(self):
+        from unicli import sitekey
+        path = self.key()
+        ctl = self.controller("a", path)
+        old = os.urandom(16)
+        ctl.store.upsert_device(self.MAC, state="adopted", authkey=old.hex(), adopted_at=1)
+        resp = self.inform(ctl, old)
+        self.assertEqual(resp["_type"], "setparam")
+        new = sitekey.SiteKey.load(path).authkey(self.MAC)
+        self.assertIn(f"authkey={new}", resp["mgmt_cfg"])
+        self.assertNotIn("system_cfg", resp)
+        self.inform(ctl, bytes.fromhex(new))  # the device switched keys
+        self.assertEqual(ctl.store.get_device(self.MAC)["authkey"], new)
+        self.assertIn("rekeyed", [e["kind"] for e in ctl.store.events(10, self.MAC)])
+
+    def test_no_site_key_keeps_random_keys(self):
+        ctl = self.controller("a")
+        self.assertIsNone(ctl.site)
+        self.assertNotEqual(ctl.new_authkey(self.MAC), ctl.new_authkey(self.MAC))
+
+
 class CryptTest(unittest.TestCase):
     def test_known_hash(self):  # factory ubnt/ubnt hash from the device
         self.assertEqual(sha512_crypt("ubnt", "9f.islzc"),

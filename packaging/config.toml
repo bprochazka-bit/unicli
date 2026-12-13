@@ -16,6 +16,15 @@ stats_retention_days = 30
 # Group allowed to use the service's control socket ("" = root only).
 socket_group = ""
 
+# Optional shared site key. Controllers with the same key file can manage
+# each other's devices (e.g. identical pods whose switches get swapped).
+# Create it with `uniclid site-key generate`, copy it (mode 600) to every
+# controller, then set:
+# site_key_file = "/etc/unicli/site.key"
+# Take over devices that inform with the site key (false: list them as
+# pending until you run `unicli adopt`).
+# site_adopt = true
+
 [dhcp]
 # Serve DHCP (and the "unifi" DNS name) on `interface`. Enable this only
 # on a dedicated management network with no other DHCP server.

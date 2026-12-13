@@ -85,8 +85,11 @@ def connect(settings, mode: str):
         except PermissionError:
             raise APIError(f"permission denied on {settings.socket} (run as root or join its group)") from None
     from .server import Busy
+    from .sitekey import SiteKeyError
     try:
         return OnDemandBackend(settings)
+    except SiteKeyError as e:
+        raise APIError(str(e)) from None
     except Busy as e:
         raise APIError(f"{e}; is the service running? (use --mode service)") from None
     except PermissionError as e:

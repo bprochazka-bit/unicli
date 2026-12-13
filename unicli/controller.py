@@ -14,7 +14,7 @@ import shutil
 import threading
 import time
 
-from . import devcfg, discovery, inform, sshutil
+from . import devcfg, discovery, inform, sitekey, sshutil
 from .settings import Settings
 from .store import Store
 
@@ -52,6 +52,9 @@ class Controller:
         self._verifying: dict[str, str] = {}
         self._rejected: dict[str, str] = {}
         self._guard: dict[str, tuple[str, float]] = {}  # mac -> (arming|armed|failed, since)
+        self._rekey_sent: dict[str, float] = {}
+        self.site: sitekey.SiteKey | None = (sitekey.SiteKey.load(settings.site_key_file)
+                                             if settings.site_key_file else None)
         self.listener: discovery.Listener | None = None
 
     # ------------------------------------------------------------------
@@ -60,8 +63,14 @@ class Controller:
     def inform_url(self) -> str:
         return self.s.inform_url()
 
+    def new_authkey(self, mac: str) -> str:
+        """Inform key for a device being adopted: derived from the site key, if any."""
+        return self.site.authkey(mac) if self.site else secrets.token_hex(16)
+
     def device_creds(self) -> dict:
         """Site-wide SSH credentials pushed to adopted devices."""
+        if self.site:
+            return self.site.ssh_creds()
         c = self.store.get_setting("device_ssh")
         if not c:
             pw = secrets.token_urlsafe(15)
@@ -126,6 +135,9 @@ class Controller:
             keys: list[tuple[str, bytes]] = []
             if dev and dev.get("authkey"):
                 keys.append(("auth", bytes.fromhex(dev["authkey"])))
+            site_key = self.site.authkey(mac) if self.site else None
+            if site_key and (not dev or dev.get("authkey") != site_key):
+                keys.append(("site", bytes.fromhex(site_key)))
             keys.append(("default", inform.DEFAULT_KEY))
             pkt = used = None
             for name, k in keys:
@@ -140,6 +152,9 @@ class Controller:
                 return None
             payload = json.loads(pkt.payload)
             now = time.time()
+            if used[0] == "site":
+                dev = self._site_key_inform(mac, dev, payload, peer)
+                used = ("auth", used[1])
             if dev is None:
                 self.store.upsert_device(mac, state="pending")
                 self.store.event(mac, "discovered", f"{payload.get('model_display', payload.get('model'))} "
@@ -178,6 +193,29 @@ class Controller:
             # Devices do not decompress responses: send them encrypted only.
             return inform.encode(mac, body, key, gcm=hdr.gcm, compression=0)
 
+    def _site_key_inform(self, mac: str, dev: dict | None, payload: dict, peer: str) -> dict:
+        """A device informed with the site key: re-keyed, or adopted elsewhere."""
+        key = self.site.authkey(mac)
+        model = payload.get("model_display") or payload.get("model")
+        if dev and dev["state"] in ("adopted", "adopting"):
+            self.store.upsert_device(mac, authkey=key)
+            if dev["state"] == "adopted":
+                self._rekey_sent.pop(mac, None)
+                self.store.event(mac, "rekeyed", "device now uses the site key")
+            return self.store.get_device(mac)
+        if self.s.site_adopt:
+            known = dev is not None and bool(dev.get("desired_cfg"))
+            self.store.upsert_device(mac, state="adopted", authkey=key, adopted_at=time.time(),
+                                     provisioned_at=None)
+            self.store.event(mac, "adopted", f"{model} at {payload.get('ip', peer)} uses the site key: taken over"
+                             + (" with its stored configuration" if known else ""))
+            log.info("%s: informing with the site key; taken over", mac)
+        else:
+            self.store.upsert_device(mac, state="pending", authkey=key)
+            self.store.event(mac, "discovered", f"{model} at {payload.get('ip', peer)} uses the site key; "
+                             f"adopt it to manage it (site_adopt is off)")
+        return self.store.get_device(mac)
+
     def _base(self, t: str, **kw) -> dict:
         return {"_type": t, "server_time_in_utc": str(int(time.time() * 1000)), **kw}
 
@@ -198,7 +236,7 @@ class Controller:
 
         if state == "adopting":
             if keyname == "default":
-                authkey = dev.get("authkey") or secrets.token_hex(16)
+                authkey = dev.get("authkey") or self.new_authkey(mac)
                 self.store.upsert_device(mac, authkey=authkey)
                 mgmt = devcfg.render_mgmt_cfg(None, authkey, "0000000000000000", self.inform_url())
                 log.info("adopting %s: sending authkey", mac)
@@ -217,6 +255,17 @@ class Controller:
 
         if state != "adopted":
             return self._noop()
+
+        if self.site and keyname == "auth" and dev["authkey"] != self.site.authkey(mac):
+            # move the device to the site key; it informs with it next time
+            if time.time() - self._rekey_sent.get(mac, 0) < PROVISION_RETRY:
+                return self._noop()
+            self._rekey_sent[mac] = time.time()
+            cfg = json.loads(dev["desired_cfg"]) if dev.get("desired_cfg") else None
+            log.info("%s: switching to the site key", mac)
+            mgmt = devcfg.render_mgmt_cfg(cfg, self.site.authkey(mac), payload.get("cfgversion") or "0" * 16,
+                                          self.inform_url())
+            return self._base("setparam", mgmt_cfg=mgmt)
 
         # commands go first
         cmd = self.store.next_command(mac)
@@ -441,6 +490,7 @@ class Controller:
             "online": sum(self.is_online(d) for d in devs),
             "pending_commands": len(self.store.pending_commands()),
             "discovery": bool(self.listener),
+            "site_key": self.site.fingerprint if self.site else None,
         }
 
     def _summary(self, d: dict) -> dict:
@@ -592,7 +642,7 @@ class Controller:
                             self.store.upsert_device(mac, last_inform=json.dumps(full),
                                                      model=full.get("model"), model_display=full.get("model_display"),
                                                      version=full.get("version"), serial=full.get("serial"))
-                        self.store.upsert_device(mac, state="adopting", authkey=secrets.token_hex(16),
+                        self.store.upsert_device(mac, state="adopting", authkey=self.new_authkey(mac),
                                                  baseline_cfg=baseline, adopt_user=username, adopt_pass=password,
                                                  desired_cfg=None, provisioned_at=None)
                     rc, out = s.run("mca-cli-op set-inform " + self.inform_url())
@@ -608,7 +658,7 @@ class Controller:
         with self.lock:
             dev = self.store.get_device(mac)
             if dev["state"] != "adopting":
-                self.store.upsert_device(mac, state="adopting", authkey=secrets.token_hex(16),
+                self.store.upsert_device(mac, state="adopting", authkey=self.new_authkey(mac),
                                          desired_cfg=None, provisioned_at=None)
             self.store.event(mac, "adopting", f"adoption started ({self.inform_url()})")
             self.cond.notify_all()
@@ -810,6 +860,8 @@ class Controller:
 
     def api_ssh_creds(self, username: str | None = None, password: str | None = None) -> dict:
         c = self.device_creds()
+        if (username or password) and self.site:
+            raise APIError("the device SSH login is derived from the site key; it changes only with the key")
         if username or password:
             if password is not None and len(password) < 8:
                 raise APIError("password must be at least 8 characters")

@@ -13,10 +13,11 @@ import os
 import signal
 import socket
 import socketserver
+import sys
 import threading
 import time
 
-from . import __version__, dhcp, inform
+from . import __version__, dhcp, inform, sitekey
 from .controller import APIError, Controller
 from .settings import Settings, load
 from .store import Store
@@ -110,7 +111,12 @@ class Runtime:
         self._lockf.write(f"{os.getpid()} {'service' if service else 'on-demand'}\n")
         self._lockf.flush()
         self.store = Store(settings.db_path)
-        self.controller = Controller(settings, self.store, service=service)
+        try:
+            self.controller = Controller(settings, self.store, service=service)
+        except sitekey.SiteKeyError:
+            self.store.close()
+            self._lockf.close()
+            raise
         try:
             self.http = InformServer((settings.listen, settings.inform_port), self.controller)
         except OSError as e:
@@ -184,7 +190,7 @@ def setup_logging(level: str) -> None:
 def run_service(settings: Settings) -> int:
     try:
         rt = Runtime(settings, service=True)
-    except Busy as e:
+    except (Busy, sitekey.SiteKeyError) as e:
         log.error("%s", e)
         return 1
     ctl = rt.controller
@@ -224,6 +230,23 @@ def run_service(settings: Settings) -> int:
     return 0
 
 
+def site_key_cmd(a, settings) -> int:
+    path = a.path or settings.site_key_file or sitekey.DEFAULT_PATH
+    try:
+        if a.action == "generate":
+            k = sitekey.generate(path, force=a.force)
+            print(f"wrote {path} (fingerprint {k.fingerprint})")
+            if settings.site_key_file != path:
+                print(f'enable it: add  site_key_file = "{path}"  to the config file, then restart uniclid')
+            print("copy the same file (mode 600) to every controller that should share devices")
+        else:
+            print(sitekey.SiteKey.load(path).fingerprint)
+    except sitekey.SiteKeyError as e:
+        print(f"uniclid: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="uniclid", description="UniCLI controller service")
     ap.add_argument("-c", "--config", help="config file (default /etc/unicli/config.toml)")
@@ -232,6 +255,11 @@ def main(argv=None) -> int:
     sub.add_parser("run", help="run the controller service (default)")
     sub.add_parser("dhcp", help="run only the management-network DHCP/DNS server")
     sub.add_parser("check-config", help="validate the config file and print effective settings")
+    p = sub.add_parser("site-key", help="create or inspect the optional shared site key")
+    p.add_argument("action", choices=["generate", "show"])
+    p.add_argument("path", nargs="?", help="key file (default: site_key_file from the config, else "
+                                            + sitekey.DEFAULT_PATH + ")")
+    p.add_argument("--force", action="store_true", help="generate: replace an existing key")
     a = ap.parse_args(argv)
     settings = load(a.config)
     setup_logging("debug" if a.verbose else settings.log_level)
@@ -239,7 +267,15 @@ def main(argv=None) -> int:
         from dataclasses import asdict
         print(json.dumps(asdict(settings), indent=2))
         print("inform URL:", settings.inform_url())
+        if settings.site_key_file:
+            try:
+                print("site key:", sitekey.SiteKey.load(settings.site_key_file).fingerprint)
+            except sitekey.SiteKeyError as e:
+                print(f"uniclid: {e}", file=sys.stderr)
+                return 1
         return 0
+    if a.cmd == "site-key":
+        return site_key_cmd(a, settings)
     if a.cmd == "dhcp":
         return dhcp.run_foreground(settings)
     return run_service(settings)

@@ -254,7 +254,55 @@ no longer works.
 
 See `packaging/config.toml`. Key settings: `inform_host`, `inform_port`,
 `interface`, `inform_interval`, `stats_interval`, `stats_retention_days`,
-`socket_group` (lets non-root users use the service), and `[dhcp]`.
+`socket_group` (lets non-root users use the service), `site_key_file` /
+`site_adopt` (below), and `[dhcp]`.
+
+### Shared site key (optional)
+
+By default each controller makes its own secrets: a random key per device
+at adoption (every inform is encrypted with it), and a random SSH login
+pushed to its devices. A switch adopted by one controller is then
+unreadable to every other controller until it is factory reset.
+
+With a site key, both are derived from one shared secret instead (HMAC of
+the key and the device MAC, and of the key alone for the SSH login).
+Every controller holding the same key file can then read and manage any
+device adopted by any of them, with no database syncing. This is for
+setups like identical, self-contained pods whose switches get swapped
+around:
+
+```sh
+sudo uniclid site-key generate            # once: writes /etc/unicli/site.key (mode 600)
+# copy that file to every pod controller, keeping it mode 600, and add to each config.toml:
+#   site_key_file = "/etc/unicli/site.key"
+sudo systemctl restart unicli
+sudo unicli status                        # site_key fingerprint: must match on all pods
+```
+
+* **A switch that arrives from another pod** informs with the site key.
+  The pod takes it over ("uses the site key: taken over") and provisions
+  its *own* configuration: the one it has stored for that switch, or a
+  fresh default for a switch it has never seen. With `site_adopt = false`
+  it is listed as pending until you run `unicli adopt`.
+* **The controller address must be the same on every pod** (for example
+  `inform_host = "10.77.0.1"` on each pod's own management network). A
+  switch keeps informing the address it was given, so a moved switch can
+  only reach the new pod if that pod has the same address.
+* **Switches adopted before the key was enabled** are moved to it
+  automatically while they are connected ("rekeyed"). Their old key keeps
+  working until the switch confirms. The SSH login also changes to the one
+  derived from the key, which reprovisions each switch once.
+* **Changing the key** works the same way: connected switches are re-keyed
+  to the new one. A switch that is off during the change still has the old
+  key and needs a factory reset.
+* **Turning the option off** leaves switches on the derived key. That keeps
+  working, because the controller stores each device's key. The SSH login
+  goes back to this controller's own random one.
+* **Security:** the key file is the master key for every device of every
+  controller that shares it. Anyone holding it, or root on any of those
+  machines, can control them all. uniclid refuses to start if the file is
+  readable by group or others. `unicli ssh-creds --password` is disabled
+  while a site key is in use, because the login comes from the key.
 
 ## How it works
 
