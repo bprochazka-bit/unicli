@@ -12,10 +12,10 @@ from .common import C, Screen, init_colors
 from .forms import TAB, BTAB, Message
 from .model import Model, Poller
 from .ports import PortsView
-from .views import DevicesView, EventsView, SecurityView, StatsView, SwitchView, VlansView
+from .views import DevicesView, EventsView, SecurityView, SiteView, StatsView, SwitchView, VlansView
 
 MIN_W, MIN_H = 80, 24
-GLOBAL_HELP = [("Tab / Shift-Tab", "next / previous tab"), ("F1-F7", "jump to a tab"),
+GLOBAL_HELP = [("Tab / Shift-Tab", "next / previous tab"), ("F1-F8", "jump to a tab"),
                ("[ ]", "previous / next device"), ("r", "refresh now"), ("?", "this help"),
                ("q", "quit"), ("Esc", "close a dialog")]
 
@@ -28,7 +28,11 @@ class TUI:
         self.status = ("", 0, 0.0, False)  # text, attr, time, sticky
         self.overlay = None
         self.views = [PortsView(self), VlansView(self), SwitchView(self), SecurityView(self),
-                      DevicesView(self), StatsView(self), EventsView(self)]
+                      DevicesView(self), StatsView(self), EventsView(self), SiteView(self)]
+        try:
+            self.roles = {d["name"]: d["role"] for d in be.call("drivers")}
+        except Exception:  # noqa: BLE001 - older service
+            self.roles = {}
         self.tab = 0
 
     @property
@@ -133,7 +137,7 @@ class TUI:
             curses.update_lines_cols()
             return True
         with self.m.lock:
-            handled = self.view.key(ch)
+            handled = False if self.not_here() else self.view.key(ch)
         if handled:
             return True
         if ch in ("q", "Q"):
@@ -176,12 +180,25 @@ class TUI:
             with self.m.lock:
                 self.draw_tabs(w)
                 self.draw_devline(1, w)
-                self.view.draw(2, h - 3, w)
+                if self.not_here():
+                    role = self.roles.get(self.m.device.get("driver"), "")
+                    self.s.put(3, 2, f"{self.view.name}: switch settings; this device is a"
+                                     f"{'n' if role[:1] in 'aeiou' else ''} {role or 'device'} "
+                                     f"({self.m.device.get('model_display') or ''}).", C.dim, maxw=w - 4)
+                    self.s.put(4, 2, "Its VLANs come from the site networks: see the Site tab (F8).", C.dim,
+                               maxw=w - 4)
+                else:
+                    self.view.draw(2, h - 3, w)
                 if self.overlay is not None:
                     self.overlay.draw(self.s)
                 self.draw_footer(h, w)
         self.win.noutrefresh()
         curses.doupdate()
+
+    def not_here(self) -> bool:
+        """The current tab is for switches and the selected device is not one."""
+        drv = (self.m.device or {}).get("driver")
+        return bool(getattr(self.view, "switch_only", False) and drv and self.roles.get(drv, "switch") != "switch")
 
     def draw_tabs(self, w: int) -> None:
         self.s.put(0, 0, " " * w, C.tab)

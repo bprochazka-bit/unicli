@@ -1,0 +1,319 @@
+"""OPNsense routers (tested: 25.7): the router part of the site networks.
+
+For every site network with a subnet the driver keeps, on the router's
+trunk port (device configuration "trunk", e.g. igc1):
+  * a VLAN device (Interfaces > Devices > VLAN), description "unicli ..."
+  * an assigned interface "unicli_<name>" with the router address
+    (over SSH, see client.py; the API cannot assign interfaces)
+  * a dnsmasq DHCP range, description "unicli vlan N"
+  * a firewall rule letting the VLAN's clients out, description "unicli vlan N"
+Objects without the unicli marks are never changed or removed.  Networks
+removed from the site are taken down in reverse order.
+
+Credentials come from the settings: opnsense_api_file (the key file
+OPNsense downloads) and opnsense_ssh_key / opnsense_ssh_user.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import re
+import time
+
+from ...errors import APIError
+from ..base import PushDriver, port_status
+from .client import OPNsense, OPNsenseError
+
+MARK = "unicli"
+
+
+def _mac(s: str) -> str:
+    return s.lower()
+
+
+def _uptime(s: str | None) -> int | None:
+    m = re.match(r"(?:(\d+) days?, )?(\d+):(\d+):(\d+)", s or "")
+    if not m:
+        return None
+    d, h, mi, se = (int(x or 0) for x in m.groups())
+    return ((d * 24 + h) * 60 + mi) * 60 + se
+
+
+def _speed(media: str) -> int | None:
+    m = re.search(r"(\d+)(G|base|Base)", media or "")
+    if not m:
+        return None
+    return int(m.group(1)) * (1000 if m.group(2) == "G" else 1)
+
+
+def _ifdescr(name: str) -> str:
+    return MARK + "_" + re.sub(r"[^a-z0-9_]", "", name.lower().replace(" ", "_").replace("-", "_"))[:20]
+
+
+class OPNsenseDriver(PushDriver):
+    name = "opnsense"
+    title = "OPNsense"
+    site_role = "router"
+    capabilities = frozenset({"vlans"})
+    poll_interval = 60
+
+    def __init__(self, ctl):
+        super().__init__(ctl)
+        self._api: dict[str, OPNsense] = {}
+
+    def api(self, host: str) -> OPNsense:
+        a = self._api.get(host)
+        if a is None:
+            try:
+                a = OPNsense(host, self.s.opnsense_api_file, self.s.opnsense_ssh_user, self.s.opnsense_ssh_key)
+            except OPNsenseError as e:
+                raise APIError(str(e)) from None
+            self._api[host] = a
+        return a
+
+    # ------------------------------------------------------------------
+    # adoption and status
+    # ------------------------------------------------------------------
+    def adopt(self, dev, host, username, password) -> dict:
+        if not host:
+            raise APIError("give the router's address")
+        api = self.api(host)
+        try:
+            sysinfo = api.call("diagnostics/system/systemInformation")
+            ifaces = api.rows("interfaces/overview/interfacesInfo")
+        except OPNsenseError as e:
+            raise APIError(str(e)) from None
+        mac = None
+        for r in ifaces:
+            if any(str(a.get("ipaddr", "")).split("/")[0] == host for a in r.get("ipv4", [])):
+                mac = _mac(r.get("macaddr", ""))
+        if not mac:
+            raise APIError(f"{host} is not an address of this router")
+        version = next((v for v in sysinfo.get("versions", []) if v.startswith("OPNsense")), "")
+        with self.ctl.lock:
+            cur = self.store.get_device(mac)
+            if cur and cur["state"] == "adopted":
+                raise APIError(f"{mac} is already adopted")
+            self.store.upsert_device(mac, driver=self.name, state="adopted", ip=host, adopted_at=time.time(),
+                                     model="OPNsense", model_display="OPNsense",
+                                     version=version.replace("OPNsense ", ""), name=sysinfo.get("name"),
+                                     desired_cfg=None, cfgversion=None, provision_error=None)
+            self.store.event(mac, "adopted", f"OPNsense router {sysinfo.get('name')} at {host}")
+            self.ctl.cond.notify_all()
+        self.changed(mac)
+        return {"mac": mac, "note": "set its trunk port: unicli config set ROUTER trunk=<port>"}
+
+    def poll(self, dev: dict) -> tuple[dict, dict]:
+        api = self.api(dev["ip"])
+        sysinfo = api.call("diagnostics/system/systemInformation")
+        stime = api.call("diagnostics/system/systemTime")
+        res = api.call("diagnostics/system/systemResources").get("memory", {})
+        ifaces = api.rows("interfaces/overview/interfacesInfo")
+        traffic = api.call("diagnostics/traffic/interface").get("interfaces", {})
+        vlans = api.rows("interfaces/vlan_settings/searchItem")
+        ranges = [r for r in api.rows("dnsmasq/settings/searchRange") if r.get("description", "").startswith(MARK)]
+        listen = [k for k, v in api.call("dnsmasq/settings/get")["dnsmasq"]["interface"].items() if v.get("selected")]
+        rules = [r for r in api.rows("firewall/filter/searchRule") if r.get("description", "").startswith(MARK)]
+        arp = api.call("diagnostics/interface/getArp")
+        by_dev = {t.get("device"): t for t in traffic.values()}
+        keep = ("device", "identifier", "description", "status", "macaddr", "media", "is_physical", "ipv4",
+                "vlan_tag", "enabled")
+        raw = {
+            "system": {"name": sysinfo.get("name"), "versions": sysinfo.get("versions"),
+                       "uptime": stime.get("uptime"), "loadavg": stime.get("loadavg"),
+                       "mem_total": res.get("total"), "mem_used": res.get("used")},
+            "interfaces": [{**{k: r.get(k) for k in keep},
+                            "rx_bytes": int(by_dev.get(r.get("device"), {}).get("bytes received", 0) or 0),
+                            "tx_bytes": int(by_dev.get(r.get("device"), {}).get("bytes transmitted", 0) or 0)}
+                           for r in ifaces],
+            "vlans": [{k: v.get(k) for k in ("uuid", "if", "tag", "vlanif", "descr")} for v in vlans],
+            "ranges": ranges, "dhcp_listen": listen,
+            "rules": [{k: r.get(k) for k in ("uuid", "description", "enabled", "interface")} for r in rules],
+            "arp": [{k: a.get(k) for k in ("mac", "ip", "intf", "manufacturer")} for a in arp][:2000],
+        }
+        version = next((v for v in raw["system"]["versions"] or [] if v.startswith("OPNsense")), "")
+        return raw, {"version": version.replace("OPNsense ", "") or None, "hostname": raw["system"]["name"]}
+
+    def info(self, dev: dict) -> dict:
+        s = self.raw(dev).get("system", {})
+        mem = None
+        if s.get("mem_total"):
+            mem = round(100 * float(s["mem_used"]) / float(s["mem_total"]))
+        return {"hostname": s.get("name"), "uptime": _uptime(s.get("uptime")), "mem": mem,
+                "loadavg": s.get("loadavg"), "versions": s.get("versions")}
+
+    def ports(self, dev: dict) -> list[dict]:
+        phys = sorted((r for r in self.raw(dev).get("interfaces", []) if r.get("is_physical")),
+                      key=lambda r: r["device"])
+        out = []
+        for i, r in enumerate(phys, 1):
+            label = r["device"] + (f" ({r['description']})" if r.get("identifier") else "")
+            # bridge members are assigned but "disabled"; the port itself is in use
+            out.append(port_status(port=i, name=label, enabled=True,
+                                   up=r.get("status") == "up", speed=_speed(r.get("media", "")) if
+                                   r.get("status") == "up" else 0,
+                                   full_duplex="full-duplex" in (r.get("media") or ""),
+                                   rx_bytes=r.get("rx_bytes"), tx_bytes=r.get("tx_bytes"),
+                                   uplink=r.get("identifier") == "wan"))
+        return out
+
+    def clients(self, dev: dict, ports: list[dict]) -> list[dict]:
+        raw = self.raw(dev)
+        tag = {v["vlanif"]: int(v["tag"]) for v in raw.get("vlans", []) if v.get("vlanif")}
+        return [{"mac": a["mac"], "ip": a.get("ip"), "port": None, "vlan": tag.get(a.get("intf"), 1)}
+                for a in raw.get("arp", []) if a.get("mac") and a.get("intf") != "lo0"]
+
+    # ------------------------------------------------------------------
+    # configuration
+    # ------------------------------------------------------------------
+    def default_config(self, dev: dict) -> dict:
+        return {"name": dev.get("name") or "router", "trunk": ""}
+
+    def validate(self, cfg: dict, dev: dict) -> dict:
+        if not isinstance(cfg, dict) or set(cfg) - {"name", "trunk"}:
+            raise APIError("router configuration has name and trunk")
+        trunk = str(cfg.get("trunk") or "")
+        devices = {r["device"] for r in self.raw(dev).get("interfaces", []) if r.get("is_physical")}
+        if trunk and devices and trunk not in devices:
+            raise APIError(f"trunk must be one of the router's ports: {', '.join(sorted(devices))}")
+        return {"name": str(cfg.get("name") or ""), "trunk": trunk}
+
+    def _wanted(self, dev: dict) -> tuple[str, dict]:
+        cfg = self.ctl.cfg(dev)
+        nets = {vid: n for vid, n in self.ctl.networks().items() if n["subnet"]}
+        return cfg.get("trunk") or "", nets
+
+    def desired_version(self, dev: dict) -> str | None:
+        trunk, nets = self._wanted(dev)
+        plan = {"trunk": trunk, "nets": {vid: [n["name"], n["subnet"], n["dhcp"]] for vid, n in nets.items()}}
+        return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:16]
+
+    def apply(self, dev: dict) -> None:
+        trunk, nets = self._wanted(dev)
+        if nets and not trunk:
+            raise OPNsenseError("no trunk port set: unicli config set ROUTER trunk=<port>")
+        api = self.api(dev["ip"])
+        # 1. VLAN devices
+        vlans = api.rows("interfaces/vlan_settings/searchItem")
+        added = False
+        for vid, n in nets.items():
+            if not any(v["if"] == trunk and str(v["tag"]) == vid for v in vlans):
+                api.change("interfaces/vlan_settings/addItem", {"vlan": {
+                    "if": trunk, "tag": vid, "pcp": "0", "proto": "", "descr": f"{MARK} {n['name']}", "vlanif": ""}})
+                added = True
+        if added:
+            api.change("interfaces/vlan_settings/reconfigure")
+            vlans = api.rows("interfaces/vlan_settings/searchItem")
+        vdev = {vid: next(v["vlanif"] for v in vlans if v["if"] == trunk and str(v["tag"]) == vid) for vid in nets}
+        # 2. assignment and address
+        ifaces = api.rows("interfaces/overview/interfacesInfo")
+        ifname: dict[str, str] = {}
+        for vid, n in nets.items():
+            want = ipaddress.IPv4Interface(n["subnet"])
+            row = next((r for r in ifaces if r.get("device") == vdev[vid]), None)
+            have = {str(a.get("ipaddr")) for a in (row or {}).get("ipv4", [])}
+            if row and row.get("identifier") and str(want) in have:
+                ifname[vid] = row["identifier"]
+                continue
+            r = api.php("assign", device=vdev[vid], descr=_ifdescr(n["name"]), ipaddr=str(want.ip),
+                        subnet=want.network.prefixlen)
+            ifname[vid] = r["name"]
+        # 3. DHCP (dnsmasq)
+        dns = api.call("dnsmasq/settings/get")["dnsmasq"]
+        listen = [k for k, v in dns["interface"].items() if v.get("selected")]
+        dhcp_ifs = [ifname[vid] for vid, n in nets.items() if n["dhcp"]]
+        dirty = False
+        if listen and set(dhcp_ifs) - set(listen):
+            api.change("dnsmasq/settings/set", {"dnsmasq": {"interface": ",".join(listen + sorted(set(dhcp_ifs)
+                                                                                         - set(listen)))}})
+            dirty = True
+        ranges = [r for r in api.rows("dnsmasq/settings/searchRange") if r.get("description", "").startswith(MARK)]
+        for vid, n in nets.items():
+            desc = f"{MARK} vlan {vid}"
+            mine = [r for r in ranges if r["description"] == desc]
+            body = {"range": {"interface": ifname[vid], "start_addr": (n["dhcp"] or {}).get("start", ""),
+                              "end_addr": (n["dhcp"] or {}).get("end", ""), "domain_type": "range",
+                              "description": desc}}
+            if not n["dhcp"]:
+                for r in mine:
+                    api.change(f"dnsmasq/settings/delRange/{r['uuid']}")
+                    dirty = True
+            elif not mine:
+                api.change("dnsmasq/settings/addRange", body)
+                dirty = True
+            elif (mine[0].get("start_addr"), mine[0].get("end_addr")) != (n["dhcp"]["start"], n["dhcp"]["end"]):
+                api.change(f"dnsmasq/settings/setRange/{mine[0]['uuid']}", body)
+                dirty = True
+        for r in ranges:  # networks no longer on the site
+            if r["description"].split()[-1] not in nets:
+                api.change(f"dnsmasq/settings/delRange/{r['uuid']}")
+                dirty = True
+        if dirty:
+            api.change("dnsmasq/service/reconfigure")
+        # 4. firewall
+        rules = [r for r in api.rows("firewall/filter/searchRule") if r.get("description", "").startswith(MARK)]
+        fdirty = False
+        for vid, n in nets.items():
+            desc = f"{MARK} vlan {vid}"
+            if not any(r["description"] == desc for r in rules):
+                api.change("firewall/filter/addRule", {"rule": {
+                    "enabled": "1", "action": "pass", "quick": "1", "interface": ifname[vid], "direction": "in",
+                    "ipprotocol": "inet", "protocol": "any", "source_net": ifname[vid],
+                    "destination_net": "any", "description": desc}})
+                fdirty = True
+        for r in rules:
+            if r["description"].split()[-1] not in nets:
+                api.change(f"firewall/filter/delRule/{r['uuid']}")
+                fdirty = True
+        if fdirty:
+            api.change("firewall/filter/apply")
+        # 5. take down networks no longer on the site (our VLAN devices only)
+        gone = [v for v in vlans if v.get("descr", "").startswith(MARK)
+                and not (v["if"] == trunk and str(v["tag"]) in nets)]
+        for v in gone:
+            api.php("unassign", device=v["vlanif"])
+            api.change(f"interfaces/vlan_settings/delItem/{v['uuid']}")
+        if gone:
+            api.change("interfaces/vlan_settings/reconfigure")
+
+    # ------------------------------------------------------------------
+    # site network status
+    # ------------------------------------------------------------------
+    def network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:
+        raw = self.raw(dev)
+        trunk = self.ctl.cfg(dev).get("trunk") or ""
+        out = {}
+        for vid, n in nets.items():
+            if not n["subnet"]:
+                out[vid] = ("n/a", "no subnet: the router is not involved")
+                continue
+            if not trunk:
+                out[vid] = ("error", "no trunk port set")
+                continue
+            v = next((v for v in raw.get("vlans", []) if v["if"] == trunk and str(v["tag"]) == vid), None)
+            if not v:
+                out[vid] = ("missing", f"no VLAN {vid} on {trunk}")
+                continue
+            row = next((r for r in raw.get("interfaces", []) if r.get("device") == v["vlanif"]), None)
+            want = ipaddress.IPv4Interface(n["subnet"])
+            have = {str(a.get("ipaddr")) for a in (row or {}).get("ipv4", [])}
+            if not row or not row.get("identifier"):
+                out[vid] = ("missing", f"{v['vlanif']} not assigned")
+                continue
+            if str(want) not in have:
+                out[vid] = ("pending", f"{row['identifier']} has {', '.join(sorted(have)) or 'no address'}")
+                continue
+            parts = [f"{v['vlanif']}={row['identifier']} {want}"]
+            if n["dhcp"]:
+                r = next((r for r in raw.get("ranges", []) if r["description"] == f"{MARK} vlan {vid}"), None)
+                if not r or (r.get("start_addr"), r.get("end_addr")) != (n["dhcp"]["start"], n["dhcp"]["end"]):
+                    out[vid] = ("pending", "DHCP range missing or different")
+                    continue
+                parts.append(f"DHCP {n['dhcp']['start']}-{n['dhcp']['end']}")
+            if not any(r["description"] == f"{MARK} vlan {vid}" for r in raw.get("rules", [])):
+                out[vid] = ("pending", "firewall rule missing")
+                continue
+            out[vid] = ("ok", ", ".join(parts))
+        return out

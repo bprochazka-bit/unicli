@@ -599,6 +599,232 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(st.get_device("ac:8b:a9:00:00:01")["driver"], "unifi")
 
 
+class FakeEAP:
+    """Just enough of an EAP670 in standalone mode."""
+
+    def __init__(self):
+        self.rows = {r: [self.row(1, "home", "secret-1"), self.row(2, "home-iot", "secret-2")] for r in (0, 1)}
+        self.vlan = {}
+        self.writes = []
+
+    @staticmethod
+    def row(key, name, pw):
+        return {"key": key, "ssidname": name, "vlanid": 0, "ssidbcast": 1, "guest": 0, "portal": 0,
+                "securityMode": 3, "psk_version": 2, "psk_cipher": 3, "psk_key": pw, "psk_key_update": 0,
+                "limit": False}
+
+    def device(self):
+        return {"deviceName": "EAP670-X", "deviceModel": "EAP670", "firmwareVersion": "1.0.9", "mac": "F0-A7-31-00-00-01",
+                "uptime": "1 days 01:00:00", "cpu": 5, "memory": 50,
+                "lan_port_list": [{"status": "2500Mbps - FD", "name": "LAN Port"}]}
+
+    def ssids(self, r):
+        return [dict(x) for x in self.rows[r]]
+
+    def radios(self):
+        return {0: {"status": "on", "channel": 0, "txpower": 25}, 1: {"status": "on", "channel": 0, "txpower": 28}}
+
+    def clients(self):
+        return [{"MAC": "AA-BB-CC-00-00-01", "IP": "10.99.0.100", "SSID": "unicli-test", "Radio": 1}]
+
+    def read(self, name, **kw):
+        return {"rx_bytes": 10, "tx_bytes": 20}
+
+    def load(self, name, **kw):
+        assert name == "wireless.vlan"
+        return [{"ssidname": s["ssidname"], "band": r, "vlan": int(bool(self.vlan.get((s["ssidname"], r)))),
+                 "vlan_id": self.vlan.get((s["ssidname"], r), 0)} for r in (0, 1) for s in self.rows[r]]
+
+    def ssid_insert(self, r, row, index):
+        self.writes.append(("insert", r, row["ssidname"]))
+        self.rows[r].append({**row, "key": max(x["key"] for x in self.rows[r]) + 1})
+
+    def ssid_update(self, r, row, index):
+        self.writes.append(("update", r, row["ssidname"]))
+        self.rows[r][index] = row
+
+    def ssid_remove(self, r, key):
+        self.writes.append(("remove", r, key))
+        self.rows[r] = [x for x in self.rows[r] if x["key"] != key]
+
+    def call(self, name, operation, **kw):
+        assert (name, operation) == ("wireless.vlan", "save")
+        self.writes.append(("vlans",))
+        names, bands = kw["ssidName"].split("\n"), kw["band"].split("\n")
+        for n, b, v, vid in zip(names, bands, kw["vlan"].split("\n"), kw["vlan_id"].split("\n")):
+            self.vlan[(n, int(b))] = int(vid) if v == "1" else 0
+        return {"success": True}
+
+    def logout(self):
+        pass
+
+
+class FakeOPNsense:
+    """Just enough of the OPNsense API and the assignment helper."""
+
+    def __init__(self):
+        self.vlans, self.assigned, self.ranges, self.rules = [], {}, [], []
+        self.listen = ["lan"]
+        self.calls = []
+
+    def call(self, path, data=None):
+        if path == "interfaces/overview/interfacesInfo":
+            return {"rows": [{"device": "igc1", "is_physical": True, "status": "up", "media": "2500Base-T <full-duplex>",
+                              "identifier": "opt1", "description": "WLAN", "ipv4": []}] + [
+                {"device": dev, "identifier": n, "ipv4": [{"ipaddr": f"{a['ipaddr']}/{a['subnet']}"}]}
+                for n, a in self.assigned.items() for dev in [a["device"]]]}
+        if path == "interfaces/vlan_settings/searchItem":
+            return {"rows": [dict(v) for v in self.vlans]}
+        if path == "dnsmasq/settings/get":
+            return {"dnsmasq": {"interface": {k: {"selected": 1} for k in self.listen}}}
+        if path == "dnsmasq/settings/searchRange":
+            return {"rows": [dict(r) for r in self.ranges]}
+        if path == "firewall/filter/searchRule":
+            return {"rows": [dict(r) for r in self.rules]}
+        if path == "diagnostics/system/systemInformation":
+            return {"name": "fw", "versions": ["OPNsense 25.7"]}
+        if path in ("diagnostics/system/systemTime", "diagnostics/system/systemResources",
+                    "diagnostics/traffic/interface"):
+            return {}
+        if path == "diagnostics/interface/getArp":
+            return []
+        raise AssertionError(path)
+
+    def rows(self, path):
+        return self.call(path)["rows"]
+
+    def change(self, path, data=None):
+        self.calls.append(path.split("/")[-1] if "/del" not in path else path.split("/")[-2])
+        if path == "interfaces/vlan_settings/addItem":
+            v = data["vlan"]
+            self.vlans.append({"uuid": f"v{v['tag']}", "if": v["if"], "tag": v["tag"], "descr": v["descr"],
+                               "vlanif": f"vlan0{len(self.vlans) + 1}"})
+        elif path.startswith("interfaces/vlan_settings/delItem/"):
+            self.vlans = [v for v in self.vlans if v["uuid"] != path.split("/")[-1]]
+        elif path == "dnsmasq/settings/set":
+            self.listen = data["dnsmasq"]["interface"].split(",")
+        elif path == "dnsmasq/settings/addRange":
+            self.ranges.append({**data["range"], "uuid": f"r{len(self.ranges)}"})
+        elif path.startswith("dnsmasq/settings/delRange/"):
+            self.ranges = [r for r in self.ranges if r["uuid"] != path.split("/")[-1]]
+        elif path == "firewall/filter/addRule":
+            self.rules.append({**data["rule"], "uuid": f"f{len(self.rules)}"})
+        elif path.startswith("firewall/filter/delRule/"):
+            self.rules = [r for r in self.rules if r["uuid"] != path.split("/")[-1]]
+        return {"result": "saved"}
+
+    def php(self, op, **a):
+        self.calls.append(op)
+        if op == "assign":
+            n = next((k for k, v in self.assigned.items() if v["device"] == a["device"]),
+                     f"opt{len(self.assigned) + 4}")
+            self.assigned[n] = {"device": a["device"], "ipaddr": a["ipaddr"], "subnet": a["subnet"], "descr": a["descr"]}
+            return {"ok": True, "name": n}
+        if op == "unassign":
+            self.assigned = {k: v for k, v in self.assigned.items() if v["device"] != a["device"]}
+            return {"ok": True}
+        raise AssertionError(op)
+
+
+class SiteNetworkTest(unittest.TestCase):
+    """VLANs defined once and converged on router, switch and access point."""
+
+    SW = "ac:8b:a9:00:00:42"
+
+    def setUp(self):
+        import tempfile
+        from unicli.controller import Controller
+        from unicli.settings import Settings
+        from unicli.store import Store
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        st = Settings(state_dir=self.tmp.name, inform_host="10.0.0.1", drivers=["unifi", "opnsense", "omada-eap"])
+        self.store = Store(st.db_path)
+        self.addCleanup(self.store.close)
+        self.ctl = ctl = Controller(st, self.store)
+        self.eap, self.opn = FakeEAP(), FakeOPNsense()
+        ctl.drivers["omada-eap"].connect = lambda *a: self.eap
+        ctl.drivers["opnsense"].api = lambda host: self.opn
+        # run background jobs inline
+        from unicli.drivers import base
+        self._orig = base.run_in_thread
+        base.run_in_thread = lambda fn, *a: fn(*a)
+        self.addCleanup(setattr, base, "run_in_thread", self._orig)
+        ctl.store.upsert_device(self.SW, state="adopted", last_seen=__import__("time").time(), last_inform=json.dumps(
+            {"port_table": [{"port_idx": i, "port_poe": False} for i in range(1, 5)]}))
+        self.ap = ctl.api_adopt("10.0.0.20", "admin", "pw", driver="omada-eap")["mac"]
+        self.fw = "a8:b8:e0:00:00:01"
+        ctl.store.upsert_device(self.fw, driver="opnsense", state="adopted", ip="10.0.0.1")
+        ctl.drivers["opnsense"].changed(self.fw)
+
+    def status(self, vid):
+        return {d["role"]: (d["state"], d["detail"]) for d in self.ctl.api_network_status()[str(vid)]["devices"]}
+
+    def test_validation(self):
+        from unicli import networks
+        from unicli.controller import APIError
+        n = networks.validate({"20": {"name": "iot", "subnet": "10.20.0.1/24"}})
+        self.assertEqual(n["20"]["dhcp"], {"start": "10.20.0.100", "end": "10.20.0.199"})
+        for bad in ({"1": {}}, {"20": {"subnet": "10.20.0.0/24"}}, {"20": {"subnet": "10.20.0.1/24"},
+                    "30": {"subnet": "10.20.0.129/25"}}, {"20": {"ssids": [{"name": "x", "passphrase": "short"}]}},
+                    {"20": {"subnet": "10.20.0.1/24", "dhcp": {"start": "10.20.0.1", "end": "10.20.0.9"}}},
+                    {"20": {"ssids": [{"name": "a"}]}, "30": {"ssids": [{"name": "a"}]}}):
+            with self.assertRaises(APIError, msg=bad):
+                networks.validate(bad)
+        self.assertEqual(networks.public({"5": {"ssids": [{"passphrase": "x"}]}})["5"]["ssids"][0]["passphrase"],
+                         "(set)")
+
+    def test_converge_and_take_down(self):
+        ctl, opn, eap = self.ctl, self.opn, self.eap
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
+        ctl.api_network_set(99, "test", "10.99.0.1/24",
+                            ssids=[{"name": "unicli-test", "passphrase": "test-pass-99"}])
+        ctl.api_network_set(20, "iot", ssids=[{"name": "home-iot"}])  # existing SSID, switch + AP only
+        # router: VLAN device, assignment, DHCP, firewall
+        self.assertEqual([(v["if"], v["tag"]) for v in opn.vlans], [("igc1", "99")])
+        self.assertEqual(list(opn.assigned.values())[0]["ipaddr"], "10.99.0.1")
+        self.assertEqual((opn.ranges[0]["start_addr"], opn.ranges[0]["end_addr"]), ("10.99.0.100", "10.99.0.199"))
+        self.assertIn(opn.ranges[0]["interface"], opn.listen)
+        self.assertEqual(opn.rules[0]["source_net"], opn.ranges[0]["interface"])
+        # switch: both VLANs in its configuration
+        self.assertEqual(sorted(ctl.cfg(self.store.get_device(self.SW))["vlans"]), ["1", "20", "99"])
+        # AP: new SSID on both bands, both SSIDs on their VLANs, passphrase kept
+        self.assertEqual(eap.vlan[("unicli-test", 0)], 99)
+        self.assertEqual(eap.vlan[("home-iot", 1)], 20)
+        self.assertEqual(eap.vlan.get(("home", 0)), 0)
+        self.assertEqual(eap.rows[1][1]["psk_key"], "secret-2")
+        st = self.status(99)
+        self.assertEqual((st["router"][0], st["ap"][0]), ("ok", "ok"), st)
+        self.assertEqual(self.status(20)["router"][0], "n/a")
+        self.assertNotIn("test-pass-99", json.dumps(ctl.api_networks()))
+        self.assertNotIn("secret", json.dumps(ctl.api_raw(self.ap)))
+        # nothing to do the second time
+        eap.writes.clear()
+        opn.calls.clear()
+        for drv, mac in ((ctl.drivers["omada-eap"], self.ap), (ctl.drivers["opnsense"], self.fw)):
+            drv.apply(self.store.get_device(mac))
+        self.assertEqual((eap.writes, opn.calls), ([], []))
+        # taking the networks down undoes only what unicli did
+        ctl.api_network_remove(99)
+        ctl.api_network_remove(20)
+        self.assertEqual((opn.vlans, opn.assigned, opn.ranges, opn.rules), ([], {}, [], []))
+        self.assertEqual([r["ssidname"] for r in eap.rows[0]], ["home", "home-iot"])
+        self.assertEqual(eap.vlan[("home-iot", 0)], 0)
+        self.assertEqual(sorted(ctl.cfg(self.store.get_device(self.SW))["vlans"]), ["1"])
+        self.assertEqual(ctl.api_network_status(), {})
+
+    def test_router_needs_trunk_and_ap_needs_passphrase(self):
+        from unicli.controller import APIError
+        ctl = self.ctl
+        ctl.api_network_set(30, "cams", "10.30.0.1/24", ssids=[{"name": "new-ssid"}])
+        fw, ap = self.store.get_device(self.fw), self.store.get_device(self.ap)
+        self.assertIn("trunk", fw["provision_error"])
+        self.assertIn("passphrase", ap["provision_error"])
+        self.assertTrue(ctl._synced(self.ap)[1].startswith("rejected"))
+        with self.assertRaises(APIError):
+            ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc9"})
+
+
 class CryptTest(unittest.TestCase):
     def test_known_hash(self):  # factory ubnt/ubnt hash from the device
         self.assertEqual(sha512_crypt("ubnt", "9f.islzc"),

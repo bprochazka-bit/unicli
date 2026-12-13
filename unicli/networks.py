@@ -1,0 +1,135 @@
+"""Site networks: VLANs defined once for the whole site.
+
+Each network is pushed to every adopted device in the form that device
+needs (see Driver.site_role):
+
+  router  a VLAN interface on its trunk port with the gateway address,
+          a DHCP range and a firewall rule letting the VLAN out
+  switch  the VLAN in the device configuration; it is carried on every
+          port whose "tagged" setting is "all" (the default)
+  ap      the SSIDs listed for the network, on that VLAN
+
+Stored as the "networks" setting::
+
+    {"99": {"name": "test",
+            "subnet": "10.99.0.1/24",            # router address/prefix; null: no router part
+            "dhcp": {"start": "10.99.0.100", "end": "10.99.0.199"},   # null: no DHCP
+            "ssids": [{"name": "unicli-test", "passphrase": "...",
+                       "bands": ["2g", "5g"], "hidden": false}]}}
+
+VLAN 1 is the untagged default network and is not listed here.
+An SSID without a passphrase must already exist on the access points; it
+keeps its own security settings and is only moved onto the VLAN.
+"""
+
+from __future__ import annotations
+
+import copy
+import ipaddress
+import re
+
+from .errors import APIError
+
+BANDS = ("2g", "5g")
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,31}$")
+
+
+def validate(nets: dict) -> dict:
+    """Check and normalise the whole set of site networks."""
+    if not isinstance(nets, dict):
+        raise APIError("networks must be an object keyed by VLAN id")
+    out: dict = {}
+    ssid_names: dict[str, int] = {}
+    subnets: list[tuple[int, ipaddress.IPv4Network]] = []
+    for key, net in nets.items():
+        try:
+            vid = int(key)
+        except (TypeError, ValueError):
+            raise APIError(f"bad VLAN id {key!r}") from None
+        if not 2 <= vid <= 4094:
+            raise APIError(f"VLAN id {vid} out of range 2-4094")
+        if not isinstance(net, dict):
+            raise APIError(f"VLAN {vid}: expected an object")
+        unknown = set(net) - {"name", "subnet", "dhcp", "ssids"}
+        if unknown:
+            raise APIError(f"VLAN {vid}: unknown settings {', '.join(sorted(unknown))}")
+        name = str(net.get("name") or f"vlan{vid}")
+        if not _NAME_RE.match(name):
+            raise APIError(f"VLAN {vid}: name may use letters, digits, space, _ . - (max 32)")
+        n: dict = {"name": name, "subnet": None, "dhcp": None, "ssids": []}
+        if net.get("subnet"):
+            try:
+                iface = ipaddress.IPv4Interface(net["subnet"])
+            except ValueError:
+                raise APIError(f"VLAN {vid}: subnet must be the router address and prefix, "
+                               "e.g. 10.20.0.1/24") from None
+            if iface.ip in (iface.network.network_address, iface.network.broadcast_address) \
+                    or iface.network.prefixlen > 30:
+                raise APIError(f"VLAN {vid}: {iface} is not a usable router address")
+            for other, onet in subnets:
+                if onet.overlaps(iface.network):
+                    raise APIError(f"VLAN {vid}: {iface.network} overlaps VLAN {other}")
+            subnets.append((vid, iface.network))
+            n["subnet"] = str(iface)
+            d = net.get("dhcp", True)
+            if d is True or d == {}:
+                d = default_dhcp(iface)
+            if d:
+                if not isinstance(d, dict) or set(d) - {"start", "end"}:
+                    raise APIError(f"VLAN {vid}: dhcp must be true, false or {{start, end}}")
+                try:
+                    lo, hi = ipaddress.IPv4Address(d["start"]), ipaddress.IPv4Address(d["end"])
+                except (KeyError, ValueError):
+                    raise APIError(f"VLAN {vid}: dhcp needs start and end addresses") from None
+                if not (lo in iface.network and hi in iface.network and lo <= hi) or iface.ip in (lo, hi) \
+                        or lo <= iface.ip <= hi:
+                    raise APIError(f"VLAN {vid}: DHCP range must be inside {iface.network} "
+                                   f"and exclude the router address")
+                n["dhcp"] = {"start": str(lo), "end": str(hi)}
+        elif net.get("dhcp"):
+            raise APIError(f"VLAN {vid}: DHCP needs a subnet")
+        for s in net.get("ssids") or []:
+            if not isinstance(s, dict) or set(s) - {"name", "passphrase", "bands", "hidden"}:
+                raise APIError(f"VLAN {vid}: an SSID is {{name, passphrase, bands, hidden}}")
+            sname = str(s.get("name") or "")
+            if not 1 <= len(sname.encode()) <= 32 or any(c in sname for c in "\n\r\t\"\\"):
+                raise APIError(f"VLAN {vid}: SSID name must be 1-32 bytes")
+            if sname in ssid_names:
+                raise APIError(f"SSID {sname!r} is on VLAN {ssid_names[sname]} already")
+            ssid_names[sname] = vid
+            pw = s.get("passphrase")
+            if pw is not None and (not 8 <= len(pw) <= 63 or not pw.isprintable()):
+                raise APIError(f"SSID {sname}: passphrase must be 8-63 printable characters")
+            bands = s.get("bands") or list(BANDS)
+            if isinstance(bands, str):
+                bands = [b.strip() for b in bands.split(",") if b.strip()]
+            if not bands or any(b not in BANDS for b in bands):
+                raise APIError(f"SSID {sname}: bands are {', '.join(BANDS)}")
+            n["ssids"].append({"name": sname, "passphrase": pw, "bands": sorted(set(bands)),
+                               "hidden": bool(s.get("hidden"))})
+        out[str(vid)] = n
+    return dict(sorted(out.items(), key=lambda kv: int(kv[0])))
+
+
+def default_dhcp(iface: ipaddress.IPv4Interface) -> dict | None:
+    """The middle of the subnet, away from the router address: .100-.199 in a /24."""
+    net = iface.network
+    hosts = net.num_addresses - 2
+    if hosts < 4:
+        return None
+    if net.prefixlen == 24:
+        lo, hi = net.network_address + 100, net.network_address + 199
+    else:
+        lo, hi = net.network_address + max(2, hosts // 4), net.network_address + max(3, hosts * 3 // 4)
+    if lo <= iface.ip <= hi:  # keep the router address outside the pool
+        lo = iface.ip + 1
+    return {"start": str(lo), "end": str(hi)}
+
+
+def public(nets: dict) -> dict:
+    """Networks without passphrases, for listing."""
+    out = copy.deepcopy(nets)
+    for n in out.values():
+        for s in n["ssids"]:
+            s["passphrase"] = "(set)" if s.get("passphrase") else None
+    return out

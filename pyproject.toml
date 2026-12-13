@@ -14,4 +14,4 @@ uniclid = "unicli.server:main"
 unicli = "unicli.cli:main"
 
 [tool.setuptools]
-packages = ["unicli", "unicli.tui", "unicli.drivers", "unicli.drivers.unifi"]
+packages = ["unicli", "unicli.tui", "unicli.drivers", "unicli.drivers.unifi", "unicli.drivers.opnsense", "unicli.drivers.omada_eap"]

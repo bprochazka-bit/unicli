@@ -1,0 +1,283 @@
+"""TP-Link Omada access points in standalone mode (tested: EAP670 on
+firmware 1.0.9): the access point part of the site networks.
+
+For every SSID listed in a site network the driver makes sure the SSID
+exists on the bands asked for and is on the network's VLAN.  SSIDs it
+creates are removed again when they leave the site networks; SSIDs that
+already existed are only moved back off the VLAN.  Other SSIDs and every
+other setting are left alone.
+
+Changing SSIDs makes the access point restart its radios: every Wi-Fi
+client reconnects (a few seconds).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+
+from ...errors import APIError
+from ..base import PushDriver, port_status
+from .client import EAPClient, EAPError
+
+BAND = {"2g": 0, "5g": 1}
+BAND_NAME = {0: "2g", 1: "5g"}
+SECRET_FIELDS = ("psk_key", "wpa_key", "acct_key")
+
+
+def _mac(s: str) -> str:
+    return s.replace("-", ":").lower()
+
+
+def _uptime(s: str | None) -> int | None:
+    m = re.match(r"(\d+) days? (\d+):(\d+):(\d+)", s or "")
+    if not m:
+        return None
+    d, h, mi, se = (int(x) for x in m.groups())
+    return ((d * 24 + h) * 60 + mi) * 60 + se
+
+
+def _redact(rows: list[dict]) -> list[dict]:
+    return [{k: ("(set)" if k in SECRET_FIELDS and v else v) for k, v in r.items()} for r in rows]
+
+
+class OmadaEAPDriver(PushDriver):
+    name = "omada-eap"
+    title = "Omada access point"
+    site_role = "ap"
+    capabilities = frozenset({"locate"})
+    default_login = ("admin", "admin")
+    poll_interval = 30
+
+    def __init__(self, ctl):
+        super().__init__(ctl)
+        self._clients: dict[str, EAPClient] = {}
+
+    def connect(self, host: str, username: str, password: str):
+        return EAPClient(host, username, password)
+
+    def client(self, dev: dict):
+        key = (dev["ip"], dev["adopt_user"], dev["adopt_pass"])
+        c = self._clients.get(dev["mac"])
+        if c is None or c[0] != key:
+            c = (key, self.connect(*key))
+            self._clients[dev["mac"]] = c
+        return c[1]
+
+    def stop(self) -> None:
+        for _, c in self._clients.values():
+            c.logout()
+
+    # ------------------------------------------------------------------
+    # adoption and status
+    # ------------------------------------------------------------------
+    def adopt(self, dev, host, username, password) -> dict:
+        if not host:
+            raise APIError("give the access point's address")
+        username = username or self.default_login[0]
+        password = password or self.default_login[1]
+        c = self.connect(host, username, password)
+        try:
+            info = c.device()
+        except EAPError as e:
+            raise APIError(f"{host}: {e}") from None
+        finally:
+            c.logout()
+        mac = _mac(info.get("mac", ""))
+        if not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
+            raise APIError(f"{host} did not report its MAC address")
+        with self.ctl.lock:
+            cur = self.store.get_device(mac)
+            if cur and cur["state"] == "adopted":
+                raise APIError(f"{mac} is already adopted")
+            self.store.upsert_device(mac, driver=self.name, state="adopted", ip=host, adopted_at=time.time(),
+                                     model=info.get("deviceModel"), model_display=info.get("deviceModel"),
+                                     version=info.get("firmwareVersion"), name=info.get("deviceName"),
+                                     adopt_user=username, adopt_pass=password, desired_cfg=None,
+                                     cfgversion=None, provision_error=None)
+            self.store.event(mac, "adopted", f"{info.get('deviceModel')} at {host} (standalone mode)")
+            self.ctl.cond.notify_all()
+        self.changed(mac)
+        return {"mac": mac}
+
+    def poll(self, dev: dict) -> tuple[dict, dict]:
+        c = self.client(dev)
+        info = c.device()
+        raw = {
+            "device": info,
+            "radios": {str(r): v for r, v in c.radios().items()},
+            "ssids": {str(r): _redact(c.ssids(r)) for r in (0, 1)},
+            "vlans": c.load("wireless.vlan"),
+            "clients": c.clients(),
+            "lan": c.read("status.traffic.lan"),
+        }
+        return raw, {"version": info.get("firmwareVersion"), "model": info.get("deviceModel"),
+                     "model_display": info.get("deviceModel"), "hostname": info.get("deviceName")}
+
+    def info(self, dev: dict) -> dict:
+        raw = self.raw(dev)
+        d = raw.get("device", {})
+        vl = {(v["ssidname"], v["band"]): v["vlan_id"] if v.get("vlan") else None for v in raw.get("vlans", [])}
+        ssids: dict[str, dict] = {}
+        for r, rows in raw.get("ssids", {}).items():
+            for s in rows:
+                e = ssids.setdefault(s["ssidname"], {"name": s["ssidname"], "bands": [], "vlan": None,
+                                                     "hidden": not s.get("ssidbcast")})
+                e["bands"].append(BAND_NAME.get(int(r), r))
+                e["vlan"] = vl.get((s["ssidname"], int(r))) or e["vlan"]
+        radios = {BAND_NAME.get(int(r), r): {"enabled": v.get("status") == "on", "channel": v.get("channel") or "auto",
+                                             "tx_power": v.get("txpower")} for r, v in raw.get("radios", {}).items()}
+        return {"hostname": d.get("deviceName"), "uptime": _uptime(d.get("uptime")), "cpu": d.get("cpu"),
+                "mem": d.get("memory"), "netmask": d.get("subnetMask"), "ssids": list(ssids.values()),
+                "radios": radios, "wifi_clients": len(raw.get("clients", []))}
+
+    def ports(self, dev: dict) -> list[dict]:
+        raw = self.raw(dev)
+        out = []
+        lan = raw.get("lan", {})
+        for i, p in enumerate(raw.get("device", {}).get("lan_port_list", []), 1):
+            st = p.get("status", "")
+            m = re.match(r"(\d+)Mbps - (FD|HD)", st)
+            out.append(port_status(port=i, name=p.get("name"), enabled=True, up=bool(m),
+                                   speed=int(m.group(1)) if m else 0, full_duplex=bool(m and m.group(2) == "FD"),
+                                   uplink=True, **({k: lan.get(k) for k in (
+                                       "rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_errors",
+                                       "tx_errors", "rx_dropped", "tx_dropped")} if i == 1 else {})))
+        return out
+
+    def clients(self, dev: dict, ports: list[dict]) -> list[dict]:
+        raw = self.raw(dev)
+        vl = {(v["ssidname"], v["band"]): v["vlan_id"] if v.get("vlan") else 1 for v in raw.get("vlans", [])}
+        return [{"mac": _mac(c["MAC"]), "ip": c.get("IP") or None, "port": None,
+                 "vlan": vl.get((c.get("SSID"), c.get("Radio")), 1)} for c in raw.get("clients", []) if c.get("MAC")]
+
+    # ------------------------------------------------------------------
+    # configuration: the SSIDs of the site networks
+    # ------------------------------------------------------------------
+    def default_config(self, dev: dict) -> dict:
+        return {"name": dev.get("name") or "ap"}
+
+    def validate(self, cfg: dict, dev: dict) -> dict:
+        if not isinstance(cfg, dict) or set(cfg) - {"name"}:
+            raise APIError("access point configuration has only a name; SSIDs come from the site networks")
+        return {"name": str(cfg.get("name") or "")}
+
+    def _plan(self) -> dict[tuple[str, int], dict]:
+        plan = {}
+        for vid, n in self.ctl.networks().items():
+            for s in n["ssids"]:
+                for b in s["bands"]:
+                    plan[(s["name"], BAND[b])] = {"vid": int(vid), "passphrase": s.get("passphrase"),
+                                                  "hidden": s.get("hidden", False)}
+        return plan
+
+    def desired_version(self, dev: dict) -> str | None:
+        plan = {f"{k[0]}@{k[1]}": {**v, "passphrase": hashlib.sha256((v["passphrase"] or "").encode()).hexdigest()}
+                for k, v in sorted(self._plan().items())}
+        return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:16]
+
+    def _owned(self, mac: str) -> dict:
+        return self.store.get_setting(f"eap_owned:{mac}") or {"created": [], "moved": []}
+
+    def apply(self, dev: dict) -> None:
+        c = self.client(dev)
+        mac = dev["mac"]
+        plan = self._plan()
+        owned = self._owned(mac)
+        created = {tuple(x) for x in owned["created"]}
+        moved = {tuple(x) for x in owned["moved"]}
+        rows = {r: c.ssids(r) for r in (0, 1)}
+        # 1. SSIDs: create missing ones, update passphrase/visibility
+        for (name, radio), want in sorted(plan.items()):
+            cur = next((s for s in rows[radio] if s["ssidname"] == name), None)
+            bcast = 0 if want["hidden"] else 1
+            if cur is None:
+                if not want["passphrase"]:
+                    raise EAPError(f"SSID {name!r} does not exist on the {BAND_NAME[radio]} band; "
+                                   "give a passphrase to create it")
+                tmpl = dict(rows[radio][0]) if rows[radio] else {}
+                row = {k: v for k, v in tmpl.items() if k != "key"}
+                row.update(ssidname=name, ssidbcast=bcast, guest=0, portal=0, securityMode=3,
+                           psk_version=row.get("psk_version", 2), psk_cipher=row.get("psk_cipher", 3),
+                           psk_key=want["passphrase"], psk_key_update=0, vlanid=0, limit="false")
+                c.ssid_insert(radio, row, len(rows[radio]))
+                created.add((name, radio))
+            else:
+                changes = {}
+                if want["passphrase"] and cur.get("psk_key") != want["passphrase"]:
+                    changes["psk_key"] = want["passphrase"]
+                if int(cur.get("ssidbcast", 1)) != bcast:
+                    changes["ssidbcast"] = bcast
+                if changes:
+                    idx = rows[radio].index(cur)
+                    c.ssid_update(radio, {**cur, **changes}, idx)
+                if (name, radio) not in created:
+                    moved.add((name, radio))
+        # 2. SSIDs created by unicli that left the site networks
+        for (name, radio) in sorted(created - set(plan)):
+            cur = next((s for s in c.ssids(radio) if s["ssidname"] == name), None)
+            if cur is not None:
+                c.ssid_remove(radio, cur["key"])
+            created.discard((name, radio))
+        self.store.set_setting(f"eap_owned:{mac}", {"created": sorted(created), "moved": sorted(moved)})
+        # 3. VLANs, all SSIDs in one request (as the VLAN page does)
+        vlans = c.load("wireless.vlan")
+        new, changed = [], False
+        for v in vlans:
+            key = (v["ssidname"], v["band"])
+            vlan, vid = int(v.get("vlan") or 0), int(v.get("vlan_id") or 0)
+            if key in plan:
+                vlan, vid = 1, plan[key]["vid"]
+            elif key in moved:
+                vlan, vid = 0, 0
+            if (vlan, vid) != (int(v.get("vlan") or 0), int(v.get("vlan_id") or 0)):
+                changed = True
+            new.append((v["ssidname"], v["band"], vlan, vid))
+        if changed:
+            c.call("wireless.vlan", operation="save", ssidName="\n".join(x[0] for x in new),
+                   band="\n".join(str(x[1]) for x in new), vlan="\n".join(str(x[2]) for x in new),
+                   vlan_id="\n".join(str(x[3]) for x in new))
+        moved = {k for k in moved if k in plan}
+        self.store.set_setting(f"eap_owned:{mac}", {"created": sorted(created), "moved": sorted(moved)})
+        # 4. read back
+        vlans = {(v["ssidname"], v["band"]): v for v in c.load("wireless.vlan")}
+        for key, want in plan.items():
+            v = vlans.get(key)
+            if not v or not v.get("vlan") or int(v.get("vlan_id") or 0) != want["vid"]:
+                raise EAPError(f"SSID {key[0]} ({BAND_NAME[key[1]]}) is not on VLAN {want['vid']} after saving")
+
+    # ------------------------------------------------------------------
+    # commands and status
+    # ------------------------------------------------------------------
+    def network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:
+        raw = self.raw(dev)
+        vlans = {(v["ssidname"], v["band"]): v for v in raw.get("vlans", [])}
+        out = {}
+        for vid, n in nets.items():
+            if not n["ssids"]:
+                out[vid] = ("n/a", "no SSIDs on this network")
+                continue
+            bad, good = [], []
+            for s in n["ssids"]:
+                for b in s["bands"]:
+                    v = vlans.get((s["name"], BAND[b]))
+                    if v is None:
+                        bad.append(f"{s['name']} ({b}) missing")
+                    elif not v.get("vlan") or int(v.get("vlan_id") or 0) != int(vid):
+                        bad.append(f"{s['name']} ({b}) on VLAN {v.get('vlan_id') if v.get('vlan') else 'none'}")
+                    else:
+                        good.append(f"{s['name']} ({b})")
+            out[vid] = ("pending", "; ".join(bad)) if bad else ("ok", ", ".join(good))
+        return out
+
+    def expand(self, dev: dict, cmd: dict) -> list[dict]:
+        # commands are carried out at once; nothing is queued
+        try:
+            if cmd["action"] == "locate":
+                self.client(dev).locate(cmd.get("on", True))
+        except EAPError as e:
+            raise APIError(str(e)) from None
+        self.store.event(dev["mac"], "command", f"locate {'on' if cmd.get('on', True) else 'off'}")
+        return []

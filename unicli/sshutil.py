@@ -67,8 +67,10 @@ class SSHError(Exception):
 class DeviceSSH:
     """Thin paramiko wrapper. Use as a context manager."""
 
-    def __init__(self, host: str, username: str, password: str, port: int = 22, timeout: float = 10):
+    def __init__(self, host: str, username: str, password: str | None, port: int = 22, timeout: float = 10,
+                 key_filename: str | None = None):
         self.host, self.username, self.password, self.port, self.timeout = host, username, password, port, timeout
+        self.key_filename = key_filename
         self.client = None
 
     def __enter__(self):
@@ -80,6 +82,7 @@ class DeviceSSH:
         c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         try:
             c.connect(self.host, port=self.port, username=self.username, password=self.password,
+                      key_filename=self.key_filename,
                       look_for_keys=False, allow_agent=False, timeout=self.timeout,
                       banner_timeout=self.timeout, auth_timeout=self.timeout)
         except Exception as e:
@@ -93,6 +96,17 @@ class DeviceSSH:
         _, out, err = self.client.exec_command("{ " + cmd + "\n} </dev/null", timeout=timeout)
         data = out.read().decode(errors="replace") + err.read().decode(errors="replace")
         return out.channel.recv_exit_status(), data
+
+    def run_plain(self, cmd: str, stdin: bytes | None = None, timeout: float = 60) -> tuple[int, str, str]:
+        """Run a command as given (any login shell), optionally feeding stdin.
+        Returns (status, stdout, stderr)."""
+        sin, out, err = self.client.exec_command(cmd, timeout=timeout)
+        if stdin is not None:
+            sin.write(stdin)
+        sin.channel.shutdown_write()
+        o = out.read().decode(errors="replace")
+        e = err.read().decode(errors="replace")
+        return out.channel.recv_exit_status(), o, e
 
     def __exit__(self, *exc):
         if self.client:

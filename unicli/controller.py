@@ -18,7 +18,7 @@ import shutil
 import threading
 import time
 
-from . import devcfg, drivers, sitekey, sshutil
+from . import devcfg, drivers, networks, sitekey, sshutil
 from .drivers.base import ACTIONS, Driver
 from .errors import APIError
 from .settings import Settings
@@ -106,13 +106,19 @@ class Controller:
             return json.loads(dev["desired_cfg"])
         return self.driver_for(dev).default_config(dev)
 
+    def networks(self) -> dict:
+        """The site networks (see unicli/networks.py)."""
+        return self.store.get_setting("networks") or {}
+
     def desired_version(self, dev: dict) -> str | None:
         if dev["state"] != "adopted":
             return None
         return self.driver_for(dev).desired_version(dev)
 
     def is_online(self, dev: dict) -> bool:
-        return bool(dev.get("last_seen")) and time.time() - dev["last_seen"] < self.s.offline_after
+        drv = self.drivers.get(dev.get("driver") or drivers.DEFAULT)
+        limit = max(self.s.offline_after, 2.5 * getattr(drv, "poll_interval", 0))  # polled devices
+        return bool(dev.get("last_seen")) and time.time() - dev["last_seen"] < limit
 
     # ------------------------------------------------------------------
     # called by drivers
@@ -175,13 +181,12 @@ class Controller:
 
     def _collect(self, dev: dict, drv: Driver, ports: list[dict], now: float) -> None:
         mac = dev["mac"]
-        for p in ports:
-            for c in p["macs"]:
-                self.store.execute(
-                    "INSERT INTO clients(mac, device, port, vlan, ip, first_seen, last_seen) VALUES (?,?,?,?,?,?,?) "
-                    "ON CONFLICT(mac, device) DO UPDATE SET port=excluded.port, vlan=excluded.vlan, "
-                    "ip=COALESCE(excluded.ip, clients.ip), last_seen=excluded.last_seen",
-                    (c.get("mac"), mac, p["port"], c.get("vlan"), c.get("ip"), now, now))
+        for c in drv.clients(dev, ports):
+            self.store.execute(
+                "INSERT INTO clients(mac, device, port, vlan, ip, first_seen, last_seen) VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(mac, device) DO UPDATE SET port=excluded.port, vlan=excluded.vlan, "
+                "ip=COALESCE(excluded.ip, clients.ip), last_seen=excluded.last_seen",
+                (c.get("mac"), mac, c.get("port"), c.get("vlan"), c.get("ip"), now, now))
         if now - (dev.get("last_stats") or 0) < self.s.stats_interval:
             return
         rows = [(now, mac, p["port"], int(bool(p["up"])), p["speed"],
@@ -256,12 +261,139 @@ class Controller:
             "pending_commands": len(self.store.pending_commands()),
             "discovery": any(d.discovering for d in self.drivers.values()),
             "drivers": list(self.drivers),
+            "site_networks": len(self.networks()),
             "site_key": self.site.fingerprint if self.site else None,
         }
 
     def api_drivers(self) -> list[dict]:
-        return [{"name": d.name, "title": d.title, "capabilities": sorted(d.capabilities),
+        return [{"name": d.name, "title": d.title, "role": d.site_role, "capabilities": sorted(d.capabilities),
                  "discovering": d.discovering} for d in self.drivers.values()]
+
+    # -- site networks -----------------------------------------------------
+    def api_networks(self) -> dict:
+        return networks.public(self.networks())
+
+    def api_network_set(self, vlan: int, name: str | None = None, subnet: str | None = None,
+                        dhcp=None, ssids: list | None = None, merge: bool = True) -> dict:
+        """Add or change a site network. With merge, fields not given keep
+        their value and ssids are added to (or replace, by name) the
+        network's SSIDs."""
+        cur = self.networks()
+        key = str(int(vlan))
+        old = cur.get(key, {})
+        new = dict(old) if merge else {}
+        if name is not None:
+            new["name"] = name
+        if subnet is not None:
+            new["subnet"] = subnet or None
+            if not subnet:
+                new["dhcp"] = None
+        if dhcp is not None:
+            new["dhcp"] = dhcp
+        elif key not in cur and new.get("subnet"):
+            new["dhcp"] = True
+        if ssids is not None:
+            have = {s["name"]: s for s in (new.get("ssids") or [])} if merge else {}
+            for s in ssids:
+                prev = have.get(s.get("name"), {})
+                have[s.get("name")] = {**prev, **{k: v for k, v in s.items() if v is not None}}
+            new["ssids"] = list(have.values())
+        return self._set_networks({**cur, key: new}, f"VLAN {key} " + ("changed" if old else "added"))
+
+    def api_network_remove_ssid(self, vlan: int, ssid: str) -> dict:
+        cur = self.networks()
+        key = str(int(vlan))
+        if key not in cur:
+            raise APIError(f"VLAN {key} is not a site network")
+        ss = [s for s in cur[key]["ssids"] if s["name"] != ssid]
+        if len(ss) == len(cur[key]["ssids"]):
+            raise APIError(f"SSID {ssid!r} is not on VLAN {key}")
+        return self._set_networks({**cur, key: {**cur[key], "ssids": ss}}, f"SSID {ssid} removed from VLAN {key}")
+
+    def api_network_remove(self, vlan: int) -> dict:
+        cur = self.networks()
+        key = str(int(vlan))
+        if key not in cur:
+            raise APIError(f"VLAN {key} is not a site network")
+        return self._set_networks({k: v for k, v in cur.items() if k != key}, f"VLAN {key} removed")
+
+    def _set_networks(self, nets: dict, what: str) -> dict:
+        old = self.networks()
+        nets = networks.validate(nets)
+        # switches: the VLAN in each adopted switch's configuration
+        plans = []
+        for d in self.store.devices():
+            drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+            if d["state"] != "adopted" or not drv or drv.site_role != "switch":
+                continue
+            cfg = self.cfg(d)
+            for vid, n in nets.items():
+                cfg["vlans"].setdefault(vid, {})["name"] = n["name"]
+            for vid in set(old) - set(nets):
+                if vid in cfg["vlans"]:
+                    for pidx, p in cfg["ports"].items():
+                        if p.get("native_vlan") == int(vid):
+                            raise APIError(f"VLAN {vid} is the native VLAN of port {pidx} on "
+                                           f"{d['name'] or d['mac']}; change that port first")
+                        if isinstance(p.get("tagged"), list) and int(vid) in p["tagged"]:
+                            p["tagged"].remove(int(vid))
+                    del cfg["vlans"][vid]
+            try:
+                plans.append((d, drv, drv.validate(cfg, d)))
+            except (devcfg.ConfigError, APIError) as e:
+                raise APIError(f"{d['name'] or d['mac']}: {e}") from None
+        with self.lock:
+            self.store.set_setting("networks", nets)
+            self.store.event(None, "network", what)
+            for d, drv, cfg in plans:
+                if json.dumps(cfg, sort_keys=True) != json.dumps(self.cfg(d), sort_keys=True):
+                    self.store.upsert_device(d["mac"], desired_cfg=json.dumps(cfg))
+            self.cond.notify_all()
+        for d in self.store.devices():
+            drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+            if d["state"] == "adopted" and drv and drv.site_role:
+                drv.changed(d["mac"])
+        return {"networks": networks.public(nets)}
+
+    def api_network_status(self) -> dict:
+        """Per site network, each adopted device's part of it."""
+        nets = self.networks()
+        res = {vid: {"name": n["name"], "devices": [], "converged": True} for vid, n in nets.items()}
+        for d in self.store.devices():
+            drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+            if d["state"] != "adopted" or not drv or not drv.site_role:
+                continue
+            if drv.site_role == "switch":
+                states = self._switch_network_state(d, drv, nets)
+            else:
+                states = drv.network_state(d, nets)
+                ok, why = self._synced(d["mac"])
+                if not ok:
+                    states = {vid: (st if st != "ok" else "pending", detail if st != "ok" else why)
+                              for vid, (st, detail) in states.items()}
+            for vid in nets:
+                st, detail = states.get(vid, ("missing", "?"))
+                if not self.is_online(d) and st == "ok":
+                    st, detail = "unknown", "device offline"
+                res[vid]["devices"].append({"mac": d["mac"], "name": d["name"], "role": drv.site_role,
+                                            "state": st, "detail": detail})
+                if st not in ("ok", "n/a"):
+                    res[vid]["converged"] = False
+        return res
+
+    def _switch_network_state(self, d: dict, drv: Driver, nets: dict) -> dict:
+        cfg = self.cfg(d)
+        ok, why = self._synced(d["mac"])
+        out = {}
+        for vid in nets:
+            if vid not in cfg.get("vlans", {}):
+                out[vid] = ("missing", "VLAN not in the switch configuration")
+                continue
+            trunk = [p for p, pc in sorted(cfg["ports"].items(), key=lambda kv: int(kv[0]))
+                     if devcfg.port_vlan_membership(cfg, p).get(int(vid))]
+            ports = ",".join(trunk) or "no ports"
+            out[vid] = ("ok", f"ports {ports}") if ok else ("pending", why)
+        return out
 
     def _summary(self, d: dict) -> dict:
         drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)

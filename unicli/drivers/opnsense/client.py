@@ -1,0 +1,163 @@
+"""OPNsense access: the REST API (key and secret, HTTPS basic auth) and,
+for the one thing the API cannot do in 25.7 (assigning an interface), a
+PHP helper run over SSH that does what Interfaces > Assignments does."""
+
+from __future__ import annotations
+
+import base64
+import json
+import ssl
+import urllib.error
+import urllib.request
+
+from ...sshutil import DeviceSSH, SSHError
+
+
+class OPNsenseError(Exception):
+    pass
+
+
+def read_key_file(path: str) -> tuple[str, str]:
+    """The key file OPNsense downloads: key=... and secret=... lines."""
+    vals = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                vals[k] = v
+    except OSError as e:
+        raise OPNsenseError(f"{path}: {e.strerror}") from None
+    if not vals.get("key") or not vals.get("secret"):
+        raise OPNsenseError(f"{path}: expected key= and secret= lines")
+    return vals["key"], vals["secret"]
+
+
+# Runs on the router as root: php reads it from stdin, the JSON request is
+# argv[1] (base64).  Only interfaces whose description starts with
+# "unicli_" are changed or removed.
+ASSIGN_PHP = r"""<?php
+require_once("config.inc");
+require_once("interfaces.inc");
+require_once("util.inc");
+require_once("filter.inc");
+require_once("system.inc");
+global $config;
+$a = json_decode(base64_decode($argv[1]), true);
+function find_if($dev) {
+    global $config;
+    foreach ($config['interfaces'] as $n => $i) {
+        if (isset($i['if']) && $i['if'] === $dev) { return $n; }
+    }
+    return null;
+}
+$out = ['ok' => true];
+if ($a['op'] === 'list') {
+    $out['interfaces'] = [];
+    foreach ($config['interfaces'] as $n => $i) {
+        $out['interfaces'][$n] = ['if' => $i['if'] ?? '', 'descr' => $i['descr'] ?? '',
+            'enable' => isset($i['enable']), 'ipaddr' => $i['ipaddr'] ?? '', 'subnet' => $i['subnet'] ?? ''];
+    }
+} elseif ($a['op'] === 'assign') {
+    $n = find_if($a['device']);
+    if ($n !== null && strpos($config['interfaces'][$n]['descr'] ?? '', 'unicli_') !== 0) {
+        $out = ['ok' => false, 'error' => "{$a['device']} is already assigned as $n by someone else"];
+    } else {
+        if ($n === null) {
+            for ($i = 1; !empty($config['interfaces']["opt$i"]); $i++);
+            $n = "opt$i";
+            $config['interfaces'][$n] = [];
+        }
+        $c = &$config['interfaces'][$n];
+        $c['if'] = $a['device'];
+        $c['descr'] = preg_replace('/[^a-z_0-9]/i', '', $a['descr']);
+        $c['enable'] = '1';
+        $c['ipaddr'] = $a['ipaddr'];
+        $c['subnet'] = (string)$a['subnet'];
+        unset($c);
+        write_config("unicli: {$a['device']} assigned as $n ({$a['ipaddr']}/{$a['subnet']})");
+        interface_configure(false, $n, true);
+        system_routing_configure(false, [$n]);
+        filter_configure();
+        $out['name'] = $n;
+    }
+} elseif ($a['op'] === 'unassign') {
+    $n = find_if($a['device']);
+    if ($n !== null) {
+        if (strpos($config['interfaces'][$n]['descr'] ?? '', 'unicli_') !== 0) {
+            $out = ['ok' => false, 'error' => "$n was not assigned by unicli"];
+        } else {
+            unset($config['interfaces'][$n]['enable']);
+            interface_reset($n);
+            unset($config['interfaces'][$n]);
+            write_config("unicli: {$a['device']} ($n) unassigned");
+            filter_configure();
+            $out['name'] = $n;
+        }
+    }
+} else {
+    $out = ['ok' => false, 'error' => 'unknown op'];
+}
+echo json_encode($out), "\n";
+"""
+
+
+class OPNsense:
+    def __init__(self, host: str, key_file: str, ssh_user: str = "root", ssh_key: str = "", timeout: float = 20):
+        self.host = host
+        self.key, self.secret = read_key_file(key_file)
+        self.ssh_user, self.ssh_key, self.timeout = ssh_user, ssh_key, timeout
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE  # self-signed web GUI certificate
+        self.ctx = ctx
+
+    # -- REST --------------------------------------------------------------
+    def call(self, path: str, data: dict | None = None):
+        auth = base64.b64encode(f"{self.key}:{self.secret}".encode()).decode()
+        body = json.dumps(data).encode() if data is not None else None
+        headers = {"Authorization": "Basic " + auth}
+        if body is not None:
+            headers["Content-Type"] = "application/json"  # OPNsense answers 400 to it on a GET
+        req = urllib.request.Request(f"https://{self.host}/api/{path}", data=body,
+                                     method="POST" if data is not None else "GET", headers=headers)
+        try:
+            with urllib.request.urlopen(req, context=self.ctx, timeout=self.timeout) as r:
+                raw = r.read()
+        except urllib.error.HTTPError as e:
+            msg = {401: "API key rejected", 403: "API user lacks the privilege for this page"}.get(e.code, "")
+            raise OPNsenseError(f"{path}: HTTP {e.code} {msg}".strip()) from None
+        except (urllib.error.URLError, OSError) as e:
+            raise OPNsenseError(f"{self.host}: {getattr(e, 'reason', e)}") from None
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise OPNsenseError(f"{path}: unexpected answer {raw[:80]!r}") from None
+
+    def change(self, path: str, data: dict | None = None) -> dict:
+        """A POST that must report success (OPNsense answers 200 with
+        result=failed and validation messages on errors)."""
+        r = self.call(path, data if data is not None else {})
+        if isinstance(r, dict) and (r.get("result") == "failed" or r.get("status") == "failed"):
+            raise OPNsenseError(f"{path}: {r.get('validations') or r}")
+        return r
+
+    def rows(self, path: str) -> list[dict]:
+        return self.call(path).get("rows", [])
+
+    # -- SSH ---------------------------------------------------------------
+    def php(self, op: str, **args) -> dict:
+        if not self.ssh_key:
+            raise OPNsenseError("no SSH key configured (opnsense_ssh_key)")
+        arg = base64.b64encode(json.dumps({"op": op, **args}).encode()).decode()
+        try:
+            with DeviceSSH(self.host, self.ssh_user, None, key_filename=self.ssh_key, timeout=10) as s:
+                rc, out, err = s.run_plain(f"/usr/local/bin/php -- {arg}", stdin=ASSIGN_PHP.encode(), timeout=120)
+        except SSHError as e:
+            raise OPNsenseError(f"SSH: {e}") from None
+        lines = [ln for ln in out.splitlines() if ln.startswith("{")]
+        if rc != 0 or not lines:
+            raise OPNsenseError(f"assignment helper failed (rc {rc}): {(err or out).strip()[:300]}")
+        res = json.loads(lines[-1])
+        if not res.get("ok"):
+            raise OPNsenseError(res.get("error", "assignment helper failed"))
+        return res

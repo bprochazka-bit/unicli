@@ -68,6 +68,7 @@ class ListView:
 # VLANs
 # ======================================================================
 class VlansView(ListView):
+    switch_only = True
     name = "VLANs"
     hints = [("↑↓", "vlan"), ("a", "add"), ("⏎", "rename"), ("x", "delete"), ("m", "mgmt vlan")]
     help = [("↑↓", "select a VLAN"), ("a", "add a VLAN"), ("Enter / e", "rename the VLAN"),
@@ -196,6 +197,7 @@ STP_PRIORITIES = [(p, str(p)) for p in range(0, 61441, 4096)]
 
 
 class SwitchView(ListView):
+    switch_only = True
     name = "Switch"
     hints = [("↑↓", "item"), ("⏎", "edit / run")]
     help = [("↑↓", "select a setting or action"), ("Enter / e", "edit the setting, or run the action")]
@@ -476,6 +478,7 @@ class SwitchView(ListView):
 # Security: 802.1X and ACLs
 # ======================================================================
 class SecurityView(ListView):
+    switch_only = True
     name = "Security"
     hints = [("↑↓", "item"), ("⏎", "edit"), ("a", "add rule"), ("x", "delete"), ("+/-", "move")]
     help = [("↑↓", "select 802.1X or an ACL rule"), ("Enter / e", "edit"), ("a", "add an ACL rule"),
@@ -985,5 +988,73 @@ class EventsView(ListView):
             draw_event(self.s, ry, 2, w - 3, e, show_device=self.all, names=names)
 
 
-__all__ = ["VlansView", "SwitchView", "SecurityView", "DevicesView", "StatsView", "EventsView",
+class SiteView(EventsView):
+    """Site networks: each VLAN and every device's part of it (read-only;
+    change them with `unicli site`)."""
+    name = "Site"
+    hints = [("↑↓", "scroll")]
+    help = [("↑↓ PgUp PgDn", "scroll"),
+            ("", "site VLANs are changed with: unicli site add|set|remove VLAN ...")]
+    COLORS = {"ok": "ok", "n/a": "dim", "pending": "warn", "unknown": "warn", "missing": "err", "error": "err"}
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.status: dict = {}
+        self.lines: list = []
+
+    def count(self) -> int:
+        return len(self.lines)
+
+    def key(self, ch) -> bool:
+        return self.move(ch)
+
+    def maybe_load(self) -> None:
+        if self.loading or time.time() - self.loaded_at < 4:
+            return
+        self.loading = True
+
+        def work():
+            try:
+                self.status = self.app.call("network_status")
+            except Exception as e:  # noqa: BLE001
+                self.app.say(f"site: {e}", C.err)
+            finally:
+                self.loaded_at = time.time()
+                self.loading = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def draw(self, y: int, h: int, w: int) -> None:
+        self.maybe_load()
+        st = self.status
+        if not st:
+            self.s.put(y + 1, 2, "no site networks" if self.loaded_at else "loading…", C.dim)
+            self.s.put(y + 2, 2, "add one with: unicli site add VLAN NAME --subnet ADDRESS/PREFIX "
+                                 "[--ssid NAME --passphrase -]", C.dim, maxw=w - 4)
+            return
+        lines = []
+        for vid, n in st.items():
+            lines.append(("head", vid, n))
+            for d in n["devices"]:
+                lines.append(("dev", vid, d))
+            lines.append(("gap", vid, None))
+        self.lines = lines
+        rows = h - 1
+        self.sel = min(self.sel, max(0, len(lines) - 1))
+        top = max(0, min(self.sel - rows // 2, len(lines) - rows))
+        for i, (kind, vid, item) in enumerate(lines[top:top + rows]):
+            ry = y + 1 + i
+            if kind == "head":
+                ok = item["converged"]
+                x = self.s.put(ry, 2, f"VLAN {vid}", C.title)
+                x = self.s.put(ry, x + 1, item["name"], C.text)
+                self.s.put(ry, x + 2, "✓ converged" if ok else "✗ not converged", C.ok if ok else C.err)
+            elif kind == "dev":
+                attr = getattr(C, self.COLORS.get(item["state"], "text"))
+                self.s.put(ry, 4, f"{item['role']:<7}", C.dim)
+                self.s.put(ry, 12, (item["name"] or item["mac"])[:24], C.text)
+                self.s.put(ry, 38, f"{item['state']:<8}", attr)
+                self.s.put(ry, 48, item["detail"] or "", C.dim, maxw=w - 50)
+
+
+__all__ = ["VlansView", "SwitchView", "SecurityView", "DevicesView", "StatsView", "EventsView", "SiteView",
            "summarize_port_stats", "BACKSPACE"]

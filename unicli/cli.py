@@ -295,12 +295,100 @@ def cmd_status(app: App):
         print(f"{k:18} {fmt_dur(v) if k == 'uptime' else v}")
 
 
+def _site_converge(app: App, what: str) -> None:
+    """Wait for every device with a part in the site networks."""
+    devs = [d for d in app.be.call("devices") if d["state"] == "adopted"]
+    roles = {x["name"]: x["role"] for x in app.be.call("drivers")}
+    devs = [d for d in devs if roles.get(d["driver"])]
+    if app.a.no_wait and not app.ondemand:
+        app.note(f"{what}: queued")
+        return
+    app.note(f"{what}: applying to {len(devs)} device(s)...")
+    end = time.time() + max(app.a.timeout, 180)
+    res = {d["mac"]: app.be.call("wait", device=d["mac"], timeout=max(5, end - time.time()), kick=True)
+           for d in devs}
+    for d in devs:
+        r = res.get(d["mac"]) or {}
+        if not r.get("ok"):
+            app.rc = EXIT_UNCONFIRMED
+            app.note(f"  {d['name'] or d['mac']}: {r.get('status', 'no answer')}")
+
+
+def _site_status(app: App, only: str | None = None) -> None:
+    st = app.be.call("network_status")
+    if only is not None:
+        st = {k: v for k, v in st.items() if k == str(only)}
+    if app.out(st):
+        return
+    if not st:
+        print("no site networks; add one with: unicli site add VLAN NAME --subnet ADDRESS/PREFIX", file=sys.stderr)
+        return
+    for vid, n in st.items():
+        mark = "converged" if n["converged"] else "NOT converged"
+        print(f"VLAN {vid} {n['name']}: {mark}")
+        table([["", d["role"], d["name"] or d["mac"], d["state"], d["detail"]] for d in n["devices"]],
+              ["", "ROLE", "DEVICE", "STATE", "DETAIL"])
+    if any(not n["converged"] for n in st.values()):
+        app.rc = app.rc or EXIT_UNCONFIRMED
+
+
+def cmd_site(app: App):
+    a = app.a
+    if a.action == "list":
+        nets = app.be.call("networks")
+        if app.out(nets):
+            return
+        rows = []
+        for vid, n in nets.items():
+            d = n["dhcp"]
+            ss = ", ".join(f"{s['name']}({'+'.join(s['bands'])}{', hidden' if s['hidden'] else ''})"
+                           for s in n["ssids"])
+            rows.append([vid, n["name"], n["subnet"] or "-", f"{d['start']}-{d['end']}" if d else "-", ss or "-"])
+        table(rows, ["VLAN", "NAME", "ROUTER", "DHCP", "SSIDS"])
+        return
+    if a.action == "status":
+        _site_status(app, a.vid)
+        return
+    if a.vid is None:
+        raise APIError("give a VLAN id")
+    if a.action == "remove":
+        if a.ssid:
+            r = app.be.call("network_remove_ssid", vlan=a.vid, ssid=a.ssid)
+        else:
+            r = app.be.call("network_remove", vlan=a.vid)
+    else:
+        if a.action == "add" and not a.name:
+            raise APIError("give a name: unicli site add VLAN NAME ...")
+        dhcp = None
+        if a.dhcp is not None:
+            if a.dhcp in ("off", "no", "none"):
+                dhcp = False
+            elif a.dhcp in ("on", "yes", "auto"):
+                dhcp = True
+            else:
+                lo, _, hi = a.dhcp.partition("-")
+                dhcp = {"start": lo, "end": hi}
+        ssids = None
+        if a.ssid:
+            pw = a.passphrase
+            if pw == "-":
+                import getpass
+                pw = getpass.getpass(f"passphrase for {a.ssid}: ")
+            ssids = [{"name": a.ssid, "passphrase": pw, "bands": a.bands, "hidden": a.hidden or None}]
+        r = app.be.call("network_set", vlan=a.vid, name=a.name, subnet=a.subnet, dhcp=dhcp, ssids=ssids)
+    _site_converge(app, f"VLAN {a.vid}")
+    if app.a.json:
+        print(json.dumps({**r, "status": app.be.call("network_status")}, indent=2, default=str))
+        return
+    _site_status(app, a.vid if a.action != "remove" or a.ssid else None)
+
+
 def cmd_drivers(app: App):
     ds = app.be.call("drivers")
     if app.out(ds):
         return
-    table([[d["name"], d["title"], "yes" if d["discovering"] else "no", " ".join(d["capabilities"])]
-           for d in ds], ["DRIVER", "DEVICES", "LISTENING", "CAPABILITIES"])
+    table([[d["name"], d["title"], d["role"] or "-", "yes" if d["discovering"] else "no",
+            " ".join(d["capabilities"])] for d in ds], ["DRIVER", "DEVICES", "SITE ROLE", "LISTENING", "CAPABILITIES"])
 
 
 def _device_rows(devs):
@@ -422,7 +510,10 @@ def cmd_clients(app: App):
 def cmd_adopt(app: App):
     r = app.be.call("adopt", device=app.a.device, username=app.a.username, password=app.a.password,
                     driver=app.a.driver)
-    app.note(f"adopting {r['mac']} -> {r['inform_url']}" + (f"  [{r['ssh']}]" if r.get("ssh") else ""))
+    if r.get("inform_url"):
+        app.note(f"adopting {r['mac']} -> {r['inform_url']}" + (f"  [{r['ssh']}]" if r.get("ssh") else ""))
+    else:
+        app.note(f"adopted {r['mac']}" + (f"; {r['note']}" if r.get("note") else ""))
     app.finish(r, "adopt", timeout=max(app.a.timeout, 120))
 
 
@@ -920,6 +1011,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("device", help="MAC, IP, name or unique prefix")
     p.add_argument("vid", type=int, nargs="?", help="VLAN id 2-4094")
     p.add_argument("--name", help="VLAN name")
+
+    p = add("site", cmd_site, "site-wide VLANs: router interface, switch VLAN and SSIDs at once", dev=False)
+    p.add_argument("action", choices=["list", "status", "add", "set", "remove"], help="what to do")
+    p.add_argument("vid", type=int, nargs="?", help="VLAN id 2-4094")
+    p.add_argument("name", nargs="?", help="add/set: network name")
+    p.add_argument("--subnet", help="router address and prefix, e.g. 10.20.0.1/24 ('' removes the router part)")
+    p.add_argument("--dhcp", help="START-END, on (default range) or off")
+    p.add_argument("--ssid", help="add/set: an SSID on this VLAN; remove: take only this SSID off")
+    p.add_argument("--passphrase", help="WPA2 passphrase for --ssid ('-' asks); needed to create an SSID")
+    p.add_argument("--bands", help="2g,5g (default both)")
+    p.add_argument("--hidden", action="store_true", help="do not broadcast the SSID")
 
     p = add("config", cmd_config, "show/set/load device configuration", dev=False)
     p.add_argument("action", choices=["show", "set", "load", "provision"], help="what to do")

@@ -26,7 +26,12 @@ socket_group = ""
 # site_adopt = true
 
 # Vendor drivers to run (`unicli drivers` lists them).
-# drivers = ["unifi"]
+# drivers = ["unifi", "opnsense", "omada-eap"]
+
+# OPNsense: API key file (as downloaded) and SSH key for interface assignment.
+# opnsense_api_file = "/etc/unicli/opnsense-api.txt"
+# opnsense_ssh_key = "/etc/unicli/opnsense_ssh"
+# opnsense_ssh_user = "root"
 
 [dhcp]
 # Serve DHCP (and the "unifi" DNS name) on `interface`. Enable this only

@@ -100,6 +100,7 @@ def describe(cmd: dict) -> str:
 class Driver:
     name = ""            # stored in devices.driver
     title = ""           # shown to people
+    site_role: str | None = None  # "router", "switch" or "ap": its part of the site networks
     capabilities: frozenset[str] = frozenset()
     poe_modes: tuple[str, ...] = devcfg.POE_MODES
     max_lags = devcfg.MAX_LAGS
@@ -219,6 +220,16 @@ class Driver:
         """Ask the device to catch up now. Returns whether that was possible."""
         return False
 
+    def clients(self, dev: dict, ports: list[dict]) -> list[dict]:
+        """Learned clients: dicts with mac, port, vlan, ip."""
+        return [{**c, "port": p["port"]} for p in ports for c in p["macs"]]
+
+    # -- site networks (unicli/networks.py) --------------------------------
+    def network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:
+        """VLAN id -> (state, detail) for this device's part of each site
+        network; state is ok, pending, missing or error."""
+        return {}
+
     def ssh_candidates(self, dev: dict) -> list[tuple[str, str]]:
         c = self.ctl.device_creds()
         cands = [(c["username"], c["password"])]
@@ -233,3 +244,124 @@ def run_in_thread(fn, *args) -> threading.Thread:
     t = threading.Thread(target=fn, args=args, daemon=True)
     t.start()
     return t
+
+
+class PushDriver(Driver):
+    """A driver that connects to its devices: status is polled every
+    poll_interval seconds (service mode) or on kick, and configuration is
+    applied in a background job whenever it changes.
+
+    Subclasses implement poll(dev) -> (raw, fields) and apply(dev), and
+    a desired_version that covers everything apply() pushes."""
+
+    poll_interval = 30
+    retry_interval = 120
+
+    def __init__(self, ctl):
+        super().__init__(ctl)
+        self._jobs: set[str] = set()
+        self._again: dict[str, bool] = {}
+        self._last_poll: dict[str, float] = {}
+        self._last_try: dict[str, float] = {}
+        self._jlock = threading.Lock()
+        self._queued: set[str] = set()  # sync requested, job not started yet
+
+    def poll(self, dev: dict) -> tuple[dict, dict]:
+        raise NotImplementedError
+
+    def apply(self, dev: dict) -> None:
+        raise NotImplementedError
+
+    def _job(self, mac: str, sync: bool) -> None:
+        with self._jlock:
+            if mac in self._jobs:
+                self._again[mac] = self._again.get(mac, False) or sync
+                return
+            self._jobs.add(mac)
+        try:
+            while True:
+                self._run(mac, sync)
+                with self._jlock:
+                    if mac not in self._again:
+                        self._jobs.discard(mac)
+                        break
+                    sync = self._again.pop(mac)
+        except BaseException:
+            with self._jlock:
+                self._jobs.discard(mac)
+                self._again.pop(mac, None)
+            raise
+        finally:
+            with self.ctl.lock:
+                self.ctl.cond.notify_all()
+
+    def _run(self, mac: str, sync: bool) -> None:
+        import logging
+        import time
+        log = logging.getLogger("unicli")
+        ctl, store = self.ctl, self.store
+        self._queued.discard(mac)
+        dev = store.get_device(mac)
+        if not dev or dev["state"] != "adopted":
+            return
+        if sync:
+            want = self.desired_version(dev)
+            if want and dev.get("cfgversion") != want:
+                self._last_try[mac] = time.time()
+                try:
+                    self.apply(dev)
+                except Exception as e:  # noqa: BLE001
+                    msg = str(e) or e.__class__.__name__
+                    log.warning("%s: applying configuration failed: %s", mac, msg)
+                    with ctl.lock:
+                        if dev.get("provision_error") != msg:
+                            store.event(mac, "provision_failed", msg)
+                        store.upsert_device(mac, provision_error=msg)
+                else:
+                    with ctl.lock:
+                        store.upsert_device(mac, cfgversion=want, provisioned_at=time.time(), provision_error=None)
+                        store.event(mac, "provisioned", f"configuration {want} in place")
+        self._last_poll[mac] = time.time()
+        try:
+            raw, fields = self.poll(store.get_device(mac))
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: status poll failed: %s", mac, e)
+            return
+        with ctl.lock:
+            ctl.observe(mac, raw, **fields)
+
+    def changed(self, mac: str) -> None:
+        self._queued.add(mac)
+        run_in_thread(self._job, mac, True)
+
+    def kick(self, dev: dict) -> bool:
+        run_in_thread(self._job, dev["mac"], True)
+        return True
+
+    def provision(self, dev: dict) -> None:
+        self.store.upsert_device(dev["mac"], cfgversion=None)
+
+    def tick(self) -> None:
+        import time
+        now = time.time()
+        for dev in self.store.devices():
+            if dev.get("driver") != self.name or dev["state"] != "adopted":
+                continue
+            mac = dev["mac"]
+            if now - self._last_poll.get(mac, 0) < self.poll_interval:
+                continue
+            want = self.desired_version(dev)
+            sync = bool(want and dev.get("cfgversion") != want
+                        and now - self._last_try.get(mac, 0) >= self.retry_interval)
+            self._last_poll[mac] = now
+            run_in_thread(self._job, mac, sync)
+
+    def sync_status(self, dev: dict) -> tuple[bool, str]:
+        want = self.desired_version(dev)
+        if dev["mac"] in self._jobs or dev["mac"] in self._queued:
+            return False, "applying"
+        if want and dev.get("cfgversion") != want:
+            if dev.get("provision_error"):
+                return False, "rejected: " + dev["provision_error"]
+            return False, "provisioning"
+        return True, "in sync"

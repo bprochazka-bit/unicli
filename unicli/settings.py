@@ -43,6 +43,11 @@ class Settings:
     site_adopt: bool = True
     # Vendor drivers to run (see unicli/drivers).
     drivers: list = field(default_factory=lambda: ["unifi"])
+    # OPNsense driver: API key file as OPNsense downloads it, and the SSH
+    # key used to assign interfaces (the API cannot).
+    opnsense_api_file: str = "/etc/unicli/opnsense-api.txt"
+    opnsense_ssh_key: str = "/etc/unicli/opnsense_ssh"
+    opnsense_ssh_user: str = "root"
     dhcp: DHCPSettings = field(default_factory=DHCPSettings)
 
     @property

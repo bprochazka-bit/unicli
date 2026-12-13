@@ -1,7 +1,8 @@
 # UniCLI
 
 A Linux-native replacement for the UniFi Network controller, aimed at
-UniFi switches. It adopts devices, provisions their configuration (ports,
+UniFi switches, that also brings an OPNsense router and Omada access points
+into the same VLAN plan (see "Site networks"). It adopts devices, provisions their configuration (ports,
 VLANs, PoE, STP, LLDP, SNMP, syslog, NTP, SSH login), runs device commands
 (locate, reboot, PoE power-cycle, firmware upgrade, factory reset), and
 collects status, port statistics, learned client MACs and events.
@@ -218,7 +219,7 @@ mirror and 802.1X roles), details and connected clients for the selected
 port, and recent events.
 
 Everything the CLI can change can also be done from the TUI. It is
-organised in tabs (Tab / Shift-Tab, or F1-F7):
+organised in tabs (Tab / Shift-Tab, or F1-F8):
 
 | Tab | Shows | Does |
 |---|---|---|
@@ -229,6 +230,10 @@ organised in tabs (Tab / Shift-Tab, or F1-F7):
 | Devices | every device the controller knows, adopted or not | Enter manages an adopted device or adopts a new one; `s` scans the network |
 | Stats | stored history for 1h/6h/24h/7d (←→) | CPU, memory, PoE, and per-port uptime, average/peak rates, errors |
 | Events | the full event log | `a` toggles this device / all devices |
+| Site | every site VLAN and each router, switch and access point's part of it | read-only; change site VLANs with `unicli site` |
+
+VLANs, Switch and Security are switch settings: with a router or an access
+point selected they point to the Site tab instead.
 
 **Several devices.** The TUI shows one device at a time; its name is on the
 second line, with `(2/3 [ ])` when more are adopted. Press `[` and `]` on
@@ -269,11 +274,62 @@ and settings a device's driver does not support are refused with a clear
 error before anything is queued.
 
 A driver either answers devices that contact the controller (UniFi's
-inform) or connects to the devices itself (planned for switches managed
-over SSH and SNMP, such as TP-Link Omada/JetStream in standalone mode).
-`unicli/drivers/base.py` describes the interface. `unicli adopt
---driver NAME IP` adopts a device that has not been discovered yet with a
-driver other than the default one.
+inform) or connects to the devices itself and polls them. `unicli/drivers/base.py`
+describes the interface. `unicli adopt --driver NAME IP` adopts a device
+that has not been discovered yet with a driver other than the default one.
+
+| Driver | Devices | How | Site role |
+|---|---|---|---|
+| `unifi` | UniFi switches | inform protocol, SSH for adoption | switch |
+| `opnsense` | OPNsense routers (tested 25.7) | REST API; SSH to assign interfaces | router |
+| `omada-eap` | TP-Link Omada access points in standalone mode (tested EAP670, fw 1.0.9) | the web interface's JSON API | access point |
+
+**OPNsense.** Create an API key (System > Access > Users, a user with
+rights for Interfaces, VLANs, Firewall, Dnsmasq and Diagnostics) and put
+the downloaded file at `opnsense_api_file` (default
+`/etc/unicli/opnsense-api.txt`, mode 600). OPNsense 25.7 has no API for
+Interfaces > Assignments, so UniCLI assigns VLAN interfaces over SSH with
+OPNsense's own PHP functions, as the Assignments page does: enable Secure
+Shell with root login and key-only authentication, and add the public half
+of `opnsense_ssh_key` (default `/etc/unicli/opnsense_ssh`; create it with
+`ssh-keygen -t ed25519 -N "" -f /etc/unicli/opnsense_ssh`) to root's
+authorized keys. Then `unicli adopt --driver opnsense ROUTER-IP` and
+`unicli config set ROUTER trunk=PORT` (the port VLANs are carried on).
+UniCLI only touches objects it created (marked "unicli"); every change is
+in OPNsense's configuration history.
+
+**Omada access points** must be in standalone mode (not managed by an
+Omada controller): `unicli adopt --driver omada-eap AP-IP -u admin -p PASSWORD`.
+UniCLI manages only the SSIDs of the site networks; other SSIDs and
+settings are left alone. Changing SSIDs restarts the radios, so Wi-Fi
+clients reconnect for a few seconds.
+
+### Site networks
+
+A site network is a VLAN defined once for the whole site. UniCLI gives
+every adopted device its part:
+
+* **router:** a VLAN interface on the trunk port with the router address,
+  a DHCP range (dnsmasq) and a firewall rule letting the VLAN's clients
+  out (to anywhere; tighten it in OPNsense if needed)
+* **switches:** the VLAN in their configuration; ports whose tagged
+  setting is "all" (the default) carry it
+* **access points:** the network's SSIDs, on that VLAN
+
+```
+unicli site add 20 iot --subnet 10.20.0.1/24            # DHCP .100-.199 by default
+unicli site set 20 --ssid home-iot                     # move an existing SSID onto VLAN 20
+unicli site add 99 test --subnet 10.99.0.1/24 --ssid test-ssid --passphrase -   # create one ('-' asks)
+unicli site set 20 --dhcp 10.20.0.50-10.20.0.99
+unicli site list
+unicli site status            # per VLAN: each device's part, "converged" when all are in place
+unicli site remove 99 --ssid test-ssid                   # take one SSID off
+unicli site remove 99         # take the network down everywhere
+```
+
+`site add/set/remove` wait until every device has applied the change and
+then print the status; the exit status is 3 if something did not converge.
+The TUI's Site tab shows the same status.
 
 ### Shared site key (optional)
 
@@ -422,12 +478,15 @@ disassembling `mcad`/`ubntconf` (MIPS16):
 ```
 unicli/controller.py  vendor-neutral core: devices, command queue, stats, API
 unicli/devcfg.py      vendor-neutral configuration model and validation
+unicli/networks.py    site networks (VLANs for router, switches and APs at once)
 unicli/drivers/       vendor drivers; base.py is the interface
   unifi/__init__.py   UniFi driver: inform handling, adoption, provisioning
   unifi/inform.py     inform packet codec (AES-CBC/GCM, zlib, snappy)
   unifi/discovery.py  UDP 10001 discovery
   unifi/syscfg.py     configuration -> system_cfg / mgmt_cfg
   unifi/ssh.py        UniFi SSH helpers (set-inform, DHCP guard)
+  opnsense/           OPNsense driver: REST client, SSH assignment helper
+  omada_eap/          Omada access point driver: web API client
 unicli/server.py      inform HTTP server, control socket, uniclid
 unicli/cli.py         unicli (service client / on-demand runtime)
 unicli/shell.py       interactive shell and tab completion

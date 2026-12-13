@@ -32,6 +32,7 @@ PROVISION_QUIET = 180  # a provisioning device may not inform for this long
 class UniFiDriver(Driver):
     name = "unifi"
     title = "UniFi"
+    site_role = "switch"
     capabilities = frozenset({
         "locate", "reboot", "reset", "upgrade", "power_cycle", "clear_counters", "poe", "vlans",
         "lags", "mirror", "dot1x", "acl", "static_ip", "ssh_login",
