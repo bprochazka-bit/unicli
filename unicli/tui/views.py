@@ -1,0 +1,989 @@
+"""VLANs, Switch, Security, Devices, Stats and Events tabs."""
+
+from __future__ import annotations
+
+import curses
+import os
+import threading
+import time
+
+from ..cli import _acl_rule_text, fmt_bytes, fmt_dur
+from .common import C, fmt_rate, parse_ports, ports_text, vlan_color
+from .forms import BACKSPACE, ENTER, Confirm, Field, Form, Message, heading, info
+from .ports import draw_event, port_membership
+
+
+class ListView:
+    """A tab whose content is a list of selectable rows."""
+    name = ""
+    hints: list = []
+    help: list = []
+
+    def __init__(self, app):
+        self.app = app
+        self.sel = 0
+
+    @property
+    def m(self):
+        return self.app.m
+
+    @property
+    def s(self):
+        return self.app.s
+
+    def count(self) -> int:
+        return 0
+
+    def move(self, ch) -> bool:
+        n = self.count()
+        if not n:
+            return False
+        if ch in (curses.KEY_DOWN, "j"):
+            self.sel = min(n - 1, self.sel + 1)
+        elif ch in (curses.KEY_UP, "k"):
+            self.sel = max(0, self.sel - 1)
+        elif ch in (curses.KEY_NPAGE,):
+            self.sel = min(n - 1, self.sel + 10)
+        elif ch in (curses.KEY_PPAGE,):
+            self.sel = max(0, self.sel - 10)
+        elif ch in (curses.KEY_HOME, "g"):
+            self.sel = 0
+        elif ch in (curses.KEY_END, "G"):
+            self.sel = n - 1
+        else:
+            return False
+        return True
+
+    def need_cfg(self, y: int) -> bool:
+        if self.m.adopted and self.m.cfg:
+            if self.m.cfg_error:
+                self.s.put(y, 2, "stored configuration is invalid: " + self.m.cfg_error, C.err)
+            return True
+        self.s.put(y + 1, 2, "No adopted device selected." if self.m.device else "No device selected.", C.dim)
+        self.s.put(y + 2, 2, "Adopt or choose one in the Devices tab.", C.dim)
+        return False
+
+
+# ======================================================================
+# VLANs
+# ======================================================================
+class VlansView(ListView):
+    name = "VLANs"
+    hints = [("↑↓", "vlan"), ("a", "add"), ("⏎", "rename"), ("x", "delete"), ("m", "mgmt vlan")]
+    help = [("↑↓", "select a VLAN"), ("a", "add a VLAN"), ("Enter / e", "rename the VLAN"),
+            ("x / Del", "delete the VLAN"), ("m", "make it the management VLAN")]
+
+    def vids(self) -> list[int]:
+        return sorted(int(v) for v in (self.m.cfg.get("vlans") or {}))
+
+    def count(self) -> int:
+        return len(self.vids())
+
+    def key(self, ch) -> bool:
+        if self.move(ch):
+            return True
+        if not (self.m.adopted and self.m.cfg):
+            return False
+        vids = self.vids()
+        vid = vids[min(self.sel, len(vids) - 1)] if vids else None
+        names = self.m.cfg["vlans"]
+        if ch == "a":
+            def add(v):
+                try:
+                    n = int(v["vid"])
+                except ValueError:
+                    return "VLAN id must be a number"
+                if not 2 <= n <= 4094:
+                    return "VLAN id must be 2-4094"
+                if n in vids:
+                    return f"VLAN {n} already exists"
+                return self.app.change(f"vlan {n}", "set_vlan", device=self.m.mac, vlan=n,
+                                       name=v["name"].strip() or None)
+            self.app.overlay = Form("add VLAN", [Field("vid", "VLAN id", "", "int"), Field("name", "name", "")],
+                                    add, width=56, note="Ports set to 'tag all VLANs' carry the new VLAN tagged. "
+                                    "Make it untagged on access ports in the Ports tab.")
+        elif ch in ENTER or ch == "e":
+            if vid is None:
+                return True
+            self.app.overlay = Form(
+                f"rename VLAN {vid}", [Field("name", "name", (names[str(vid)] or {}).get("name", ""))],
+                lambda v: self.app.change(f"vlan {vid}", "set_vlan", device=self.m.mac, vlan=vid,
+                                          name=v["name"].strip() or None), width=56)
+        elif ch in ("x", curses.KEY_DC):
+            if vid is None:
+                return True
+            if vid == int(self.m.cfg.get("management_vlan", 1)):
+                self.app.say("the management VLAN cannot be deleted", C.warn)
+                return True
+            self.app.overlay = Confirm(
+                "delete VLAN", [f"Delete VLAN {vid} and remove it from every port?"],
+                lambda: self.app.change(f"delete vlan {vid}", "set_vlan", device=self.m.mac, vlan=vid, remove=True))
+        elif ch == "m":
+            if vid is None or vid == int(self.m.cfg.get("management_vlan", 1)):
+                return True
+            self.app.overlay = Confirm(
+                "management VLAN",
+                [f"Move the switch's own management address to VLAN {vid}?",
+                 "The controller must be reachable on that VLAN (tagged on the uplink, with DHCP or a "
+                 "static address there), or the switch will be cut off and need a factory reset."],
+                lambda: self.app.change("management vlan", "set", device=self.m.mac, key="management_vlan",
+                                        value=vid), word="move", danger=True)
+        else:
+            return False
+        return True
+
+    def draw(self, y: int, h: int, w: int) -> None:
+        if not self.need_cfg(y):
+            return
+        cfg = self.m.cfg
+        vids = self.vids()
+        self.sel = min(self.sel, max(0, len(vids) - 1))
+        ports = sorted(cfg["ports"], key=int)
+        member = {p: port_membership(cfg, p) for p in ports}
+        mgmt = int(cfg.get("management_vlan", 1))
+        clients: dict[int, int] = {}
+        for c in self.m.clients:
+            if c.get("vlan") is not None and not c.get("uplink"):
+                clients[int(c["vlan"])] = clients.get(int(c["vlan"]), 0) + 1
+        hdr = f"  {'VLAN':>5}  {'NAME':<16} {'UNTAGGED':<14} {'TAGGED':<14} {'CLIENTS':>7}  "
+        self.s.put(y, 0, hdr, C.dim | curses.A_UNDERLINE)
+        self.s.put(y, len(hdr), "MGMT", C.dim | curses.A_UNDERLINE)
+        table_h = min(len(vids), max(3, (h - 4) // 2))
+        top = max(0, self.sel - table_h + 1)
+        for i, v in enumerate(vids[top:top + table_h]):
+            ry = y + 1 + i
+            sel = top + i == self.sel
+            untag = ports_text(int(p) for p in ports if member[p].get(v) == "untagged") or "-"
+            tag = ports_text(int(p) for p in ports if member[p].get(v) == "tagged") or "-"
+            name = (cfg["vlans"][str(v)] or {}).get("name", "")
+            base = C.sel if sel else C.text
+            if sel:
+                self.s.put(ry, 0, " " * w, C.sel)
+            self.s.put(ry, 2, f"{v:>5}", base if sel else vlan_color(v))
+            self.s.put(ry, 9, f"{name[:16]:<16} {untag[:14]:<14} {tag[:14]:<14} {clients.get(v, 0):>7}", base)
+            if v == mgmt:
+                self.s.put(ry, len(hdr), "◆ mgmt", base if sel else C.accent)
+        # membership matrix
+        my = y + table_h + 2
+        if my + 3 > y + h:
+            return
+        self.s.put(my, 0, "  membership", C.heading)
+        self.s.put(my, 15, "U untagged   T tagged   · not a member", C.dim)
+        col0 = 24
+        cw = 3 if col0 + 3 * len(ports) <= w else 2
+        for j, p in enumerate(ports):
+            self.s.put(my + 1, col0 + j * cw, p.rjust(cw - 1), C.dim)
+        rows = y + h - my - 2
+        for i, v in enumerate(vids[top:top + max(0, rows)]):
+            ry = my + 2 + i
+            name = (cfg["vlans"][str(v)] or {}).get("name", "")
+            self.s.put(ry, 2, f"{v:>5} {name[:14]}", C.accent if top + i == self.sel else C.text)
+            for j, p in enumerate(ports):
+                mode = member[p].get(v)
+                cx = col0 + j * cw + cw - 2
+                if mode == "untagged":
+                    self.s.put(ry, cx, "U", vlan_color(v) | curses.A_REVERSE)
+                elif mode == "tagged":
+                    self.s.put(ry, cx, "T", vlan_color(v))
+                else:
+                    self.s.put(ry, cx, "·", C.down)
+
+
+# ======================================================================
+# Switch settings and device actions
+# ======================================================================
+STP_PRIORITIES = [(p, str(p)) for p in range(0, 61441, 4096)]
+
+
+class SwitchView(ListView):
+    name = "Switch"
+    hints = [("↑↓", "item"), ("⏎", "edit / run")]
+    help = [("↑↓", "select a setting or action"), ("Enter / e", "edit the setting, or run the action")]
+
+    def items(self) -> list[tuple]:
+        """(label, summary, handler, kind) where kind is heading|setting|action|danger."""
+        cfg, d = self.m.cfg, self.m.device
+        net = cfg.get("network") or {"mode": "dhcp"}
+        stp = cfg.get("stp") or {}
+        snmp = cfg.get("snmp") or {}
+        sl = cfg.get("syslog") or {}
+        lags = cfg.get("lags") or {}
+        mirror = cfg.get("mirror")
+        return [
+            ("Settings", "", None, "heading"),
+            ("General", f"name {cfg.get('name')} · LEDs {'on' if cfg.get('led', True) else 'off'}",
+             self.form_general, "setting"),
+            ("Management address", "DHCP" if net["mode"] == "dhcp" else
+             f"static {net['ip']} via {net.get('gateway')}", self.form_network, "setting"),
+            ("Spanning tree", (f"{stp.get('version', 'rstp').upper()} priority {stp.get('priority', 32768)}"
+                               if stp.get("enabled", True) else "off"), self.form_stp, "setting"),
+            ("LLDP / jumbo frames", f"LLDP {'on' if cfg.get('lldp', True) else 'off'} · "
+             f"jumbo {'on' if cfg.get('jumbo') else 'off'}", self.form_switching, "setting"),
+            ("SNMP", f"on, community {snmp.get('community', 'public')}" if snmp.get("enabled") else "off",
+             self.form_snmp, "setting"),
+            ("Syslog / NTP", f"syslog {sl.get('host') or 'off'} · NTP {', '.join(cfg.get('ntp') or []) or 'off'}",
+             self.form_logging, "setting"),
+            ("Link aggregation", ", ".join(f"lag{k}: {ports_text(v['ports'])}" for k, v in sorted(lags.items()))
+             or "none", self.form_lags, "setting"),
+            ("Port mirroring", f"port {mirror['source']} → port {mirror['destination']}" if mirror else "off",
+             self.form_mirror, "setting"),
+            ("Actions", "", None, "heading"),
+            ("Locate", "flashing" if d.get("locating") else "flash the LEDs to find the switch",
+             self.app.toggle_locate, "action"),
+            ("Re-send configuration", "force a full provision", self.act_provision, "action"),
+            ("Reboot", "restart the switch (a few minutes)", self.act_reboot, "action"),
+            ("Upgrade firmware", f"running {d.get('version') or '?'}", self.form_upgrade, "action"),
+            ("SSH login", "show the login pushed to devices", self.act_ssh, "action"),
+            ("Forget", "factory-reset the switch and remove it", self.act_forget, "danger"),
+        ]
+
+    def count(self) -> int:
+        return len(self.items()) if self.m.cfg else 0
+
+    def key(self, ch) -> bool:
+        if not (self.m.adopted and self.m.cfg):
+            return False
+        items = self.items()
+        if ch in (curses.KEY_DOWN, "j", curses.KEY_UP, "k"):
+            step = 1 if ch in (curses.KEY_DOWN, "j") else -1
+            i = self.sel
+            for _ in range(len(items)):
+                i = (i + step) % len(items)
+                if items[i][3] != "heading":
+                    break
+            self.sel = i
+            return True
+        if ch in ENTER or ch == "e":
+            item = items[self.sel] if self.sel < len(items) else None
+            if item and item[2]:
+                item[2]()
+            return True
+        return False
+
+    def draw(self, y: int, h: int, w: int) -> None:
+        if not self.need_cfg(y):
+            return
+        items = self.items()
+        if items[self.sel][3] == "heading":
+            self.sel += 1
+        lw = 24
+        for i, (label, summary, _, kind) in enumerate(items[:h]):
+            ry = y + i
+            if kind == "heading":
+                self.s.put(ry, 2, label, C.heading)
+                continue
+            sel = i == self.sel
+            if sel:
+                self.s.put(ry, 0, " " * w, C.sel)
+            attr = C.sel if sel else (C.err if kind == "danger" else C.text)
+            self.s.put(ry, 2, ("▸ " if sel else "  ") + label, attr)
+            self.s.put(ry, 4 + lw, summary, C.sel if sel else C.dim, maxw=w - lw - 6)
+
+    # -- settings forms --------------------------------------------------
+    def _cfg_form(self, title: str, fields: list, apply, note: str = "", width: int = 64) -> None:
+        def submit(v):
+            return self.app.update_config(title.lower(), lambda cfg: apply(cfg, v))
+        self.app.overlay = Form(title, fields, submit, width=width, note=note)
+
+    def form_general(self) -> None:
+        cfg = self.m.cfg
+
+        def apply(c, v):
+            c["name"], c["led"] = v["name"].strip(), v["led"]
+        self._cfg_form("General", [Field("name", "device name", cfg.get("name", "")),
+                                   Field("led", "status LEDs", cfg.get("led", True), "bool")], apply)
+
+    def form_network(self) -> None:
+        net = self.m.cfg.get("network") or {"mode": "dhcp"}
+        dns = net.get("dns") or []
+        static = lambda v: v["mode"] == "static"  # noqa: E731
+
+        def apply(c, v):
+            if v["mode"] == "dhcp":
+                c["network"] = {"mode": "dhcp"}
+            else:
+                c["network"] = {"mode": "static", "ip": v["ip"].strip(), "gateway": v["gateway"].strip(),
+                                "dns": [d.strip() for d in (v["dns1"], v["dns2"]) if d.strip()]}
+        self._cfg_form("Management address", [
+            Field("mode", "address", net["mode"], "choice", [("dhcp", "DHCP"), ("static", "static")]),
+            Field("ip", "address/prefix", net.get("ip", ""), help="e.g. 10.77.0.20/24", visible=static),
+            Field("gateway", "gateway", net.get("gateway", ""), visible=static,
+                  help="required: without a reachable gateway the switch refuses configuration"),
+            Field("dns1", "DNS server", dns[0] if dns else "", visible=static),
+            Field("dns2", "DNS server 2", dns[1] if len(dns) > 1 else "", visible=static),
+        ], apply, note="The switch moves to the new address and keeps informing this controller. "
+                       "Going from static back to DHCP needs working device SSH.")
+
+    def form_stp(self) -> None:
+        stp = self.m.cfg.get("stp") or {}
+
+        def apply(c, v):
+            c["stp"] = {"enabled": v["enabled"], "version": v["version"], "priority": v["priority"]}
+        self._cfg_form("Spanning tree", [
+            Field("enabled", "enabled", stp.get("enabled", True), "bool"),
+            Field("version", "protocol", stp.get("version", "rstp"), "choice", [("rstp", "RSTP"), ("stp", "STP")],
+                  visible=lambda v: v["enabled"]),
+            Field("priority", "bridge priority", int(stp.get("priority", 32768)), "choice", STP_PRIORITIES,
+                  visible=lambda v: v["enabled"], help="lowest priority becomes the root bridge"),
+        ], apply)
+
+    def form_switching(self) -> None:
+        cfg = self.m.cfg
+
+        def apply(c, v):
+            c["lldp"], c["jumbo"] = v["lldp"], v["jumbo"]
+        self._cfg_form("LLDP / jumbo frames", [
+            Field("lldp", "LLDP", cfg.get("lldp", True), "bool"),
+            Field("jumbo", "jumbo frames", cfg.get("jumbo", False), "bool", help="allow frames up to ~9 KB"),
+        ], apply)
+
+    def form_snmp(self) -> None:
+        snmp = self.m.cfg.get("snmp") or {}
+        on = lambda v: v["enabled"]  # noqa: E731
+
+        def apply(c, v):
+            c["snmp"] = {"enabled": v["enabled"], "community": v["community"].strip() or "public",
+                         "location": v["location"].strip(), "contact": v["contact"].strip()}
+        self._cfg_form("SNMP", [
+            Field("enabled", "SNMP v2c", snmp.get("enabled", False), "bool"),
+            Field("community", "community", snmp.get("community", "public"), visible=on),
+            Field("location", "location", snmp.get("location", ""), visible=on),
+            Field("contact", "contact", snmp.get("contact", ""), visible=on),
+        ], apply)
+
+    def form_logging(self) -> None:
+        cfg = self.m.cfg
+        sl = cfg.get("syslog") or {}
+        ntp = cfg.get("ntp") or []
+
+        def apply(c, v):
+            port = v["port"].strip() or "514"
+            if not port.isdigit() or not 1 <= int(port) <= 65535:
+                raise ValueError("syslog port must be 1-65535")
+            c["syslog"] = {"host": v["host"].strip(), "port": int(port)}
+            c["ntp"] = [s.strip() for s in (v["ntp1"], v["ntp2"]) if s.strip()]
+        self._cfg_form("Syslog / NTP", [
+            heading("Remote syslog"),
+            Field("host", "server", sl.get("host", ""), help="empty: no remote logging"),
+            Field("port", "port", str(sl.get("port", 514)), "int"),
+            heading("Time"),
+            Field("ntp1", "NTP server", ntp[0] if ntp else ""),
+            Field("ntp2", "NTP server 2", ntp[1] if len(ntp) > 1 else ""),
+        ], apply)
+
+    def form_lags(self) -> None:
+        lags = self.m.cfg.get("lags") or {}
+
+        def apply(c, v):
+            out = {}
+            for i in range(1, 5):
+                text = v[f"lag{i}"].strip()
+                if text:
+                    try:
+                        out[str(i)] = {"ports": parse_ports(text)}
+                    except ValueError:
+                        raise ValueError(f"lag {i}: ports must look like 2,3 or 5-8") from None
+            c["lags"] = out
+        self._cfg_form("Link aggregation", [
+            Field(f"lag{i}", f"lag {i} ports", ports_text(lags[str(i)]["ports"]) if str(i) in lags else "",
+                  help="e.g. 2,3 or 5-8; empty removes the LAG") for i in range(1, 5)],
+            apply, note="LACP (active). Member ports must have the same VLAN settings, "
+                        "and the other end must be configured for LACP too.")
+
+    def form_mirror(self) -> None:
+        m = self.m.cfg.get("mirror")
+        ports = [(int(p), f"port {p}") for p in sorted(self.m.cfg["ports"], key=int)]
+        on = lambda v: v["enabled"]  # noqa: E731
+
+        def apply(c, v):
+            c["mirror"] = {"source": v["source"], "destination": v["destination"]} if v["enabled"] else None
+        self._cfg_form("Port mirroring", [
+            Field("enabled", "mirroring", bool(m), "bool"),
+            Field("source", "copy traffic of", m["source"] if m else ports[1][0] if len(ports) > 1 else 1,
+                  "choice", ports, visible=on, help="both directions are copied"),
+            Field("destination", "to port", m["destination"] if m else ports[-1][0], "choice", ports,
+                  visible=on, help="the analyser port; it stops switching normal traffic"),
+        ], apply)
+
+    # -- actions ---------------------------------------------------------
+    def act_provision(self) -> None:
+        self.app.command("provision", "provision")
+
+    def act_reboot(self) -> None:
+        self.app.overlay = Confirm("reboot", ["Reboot the switch?",
+                                              "Traffic stops until it is back, usually a few minutes."],
+                                   lambda: self.app.command("reboot", "reboot", follow=False), danger=True)
+
+    def act_ssh(self) -> None:
+        try:
+            r = self.app.call("ssh_creds")
+        except Exception as e:  # noqa: BLE001
+            self.app.say(str(e), C.err)
+            return
+        self.app.overlay = Message("SSH login on managed devices", [
+            ("username   " + r["username"], C.text), ("password   " + r["password"], C.accent), "",
+            ("set by this controller at adoption; ubnt/ubnt no longer works", C.dim)])
+
+    def act_forget(self) -> None:
+        mac = self.m.mac
+        name = self.m.device.get("name") or mac
+
+        def go():
+            try:
+                self.app.call("forget", device=mac, reset=True)
+            except Exception as e:  # noqa: BLE001
+                return str(e)
+            self.app.say(f"factory reset queued for {name}; it is removed once the switch receives it", C.warn)
+            self.app.poller.wake.set()
+            return None
+        self.app.overlay = Confirm("forget device", [
+            f"Factory-reset {name} and remove it from this controller?",
+            "All its settings are erased. It comes back as a new, unadopted device."],
+            go, word="forget", danger=True)
+
+    def form_upgrade(self) -> None:
+        d = self.m.device
+
+        def submit(v):
+            src = v["source"].strip()
+            if not src:
+                return "give a file path or URL"
+            params = {"sha256": v["sha256"].strip() or None}
+            if v["kind"] == "file":
+                path = os.path.expanduser(src)
+                if not os.path.isfile(path):
+                    return f"no such file: {path}"
+                params["file"] = os.path.abspath(path)
+            else:
+                if not src.startswith(("http://", "https://")):
+                    return "URL must start with http:// or https://"
+                params["url"] = src
+            self.app.overlay = Confirm("upgrade firmware", [
+                f"Flash {os.path.basename(src)} to {d.get('name')} (running {d.get('version')})?",
+                "The switch downloads the image, verifies it, flashes it and reboots. "
+                "Expect several minutes without traffic."],
+                lambda: self.app.command("upgrade", "upgrade", follow=False, **params), danger=True)
+            return None
+        self.app.overlay = Form("Upgrade firmware", [
+            Field("kind", "source", "file", "choice", [("file", "local file (served by the controller)"),
+                                                       ("url", "URL the switch can reach")]),
+            Field("source", "path / URL", ""),
+            Field("sha256", "SHA-256 (optional)", "", help="checked before sending (file) or by the switch (URL)"),
+        ], submit, width=72, submit_label="next")
+
+
+# ======================================================================
+# Security: 802.1X and ACLs
+# ======================================================================
+class SecurityView(ListView):
+    name = "Security"
+    hints = [("↑↓", "item"), ("⏎", "edit"), ("a", "add rule"), ("x", "delete"), ("+/-", "move")]
+    help = [("↑↓", "select 802.1X or an ACL rule"), ("Enter / e", "edit"), ("a", "add an ACL rule"),
+            ("x / Del", "delete the rule"), ("+ / -", "move the rule up / down")]
+
+    def rows(self) -> list[tuple]:
+        acl = self.m.cfg.get("acl") or {"ip": [], "mac": []}
+        return ([("dot1x", None)] + [("ip", i) for i in range(len(acl.get("ip", [])))]
+                + [("mac", i) for i in range(len(acl.get("mac", [])))])
+
+    def count(self) -> int:
+        return len(self.rows()) if self.m.cfg else 0
+
+    def key(self, ch) -> bool:
+        if self.move(ch):
+            return True
+        if not (self.m.adopted and self.m.cfg):
+            return False
+        rows = self.rows()
+        kind, idx = rows[min(self.sel, len(rows) - 1)]
+        if ch in ENTER or ch == "e":
+            self.form_dot1x() if kind == "dot1x" else self.form_rule(kind, idx)
+        elif ch == "a":
+            self.form_rule(kind if kind != "dot1x" else "ip", None, after=idx)
+        elif ch in ("x", curses.KEY_DC) and kind != "dot1x":
+            rule = self.m.cfg["acl"][kind][idx]
+
+            def delete():
+                return self.app.update_config("acl", lambda c: c["acl"][kind].pop(idx))
+            self.app.overlay = Confirm("delete ACL rule", [f"Delete {kind} rule {idx + 1}?",
+                                                           _acl_rule_text(kind, rule)], delete)
+        elif ch in ("+", "-", "K", "J") and kind != "dot1x":
+            step = -1 if ch in ("+", "K") else 1
+            n = len(self.m.cfg["acl"][kind])
+            j = idx + step
+            if 0 <= j < n:
+                def swap(c):
+                    lst = c["acl"][kind]
+                    lst[idx], lst[j] = lst[j], lst[idx]
+                if not self.app.update_config("acl order", swap):
+                    self.sel += step
+        else:
+            return False
+        return True
+
+    def form_dot1x(self) -> None:
+        d = self.m.cfg.get("dot1x") or {}
+        r = (d.get("radius") or []) + [{}, {}]
+        vlans = [(None, "none")] + [(int(v), f"{v} {(n or {}).get('name', '')}".strip())
+                                    for v, n in sorted(self.m.cfg["vlans"].items(), key=lambda kv: int(kv[0]))]
+        on = lambda v: v["enabled"]  # noqa: E731
+        fields = [Field("enabled", "802.1X", d.get("enabled", False), "bool")]
+        for i in (0, 1):
+            fields += [
+                heading(f"RADIUS server {i + 1}" + (" (optional)" if i else "")),
+                Field(f"ip{i}", "address", r[i].get("ip", ""), visible=on),
+                Field(f"secret{i}", "shared secret", r[i].get("secret", ""), "secret", visible=on),
+                Field(f"auth{i}", "auth port", str(r[i].get("auth_port", 1812)), "int", visible=on),
+                Field(f"acct{i}", "accounting port", str(r[i].get("acct_port", 1813)), "int", visible=on),
+            ]
+        fields += [
+            heading("Behaviour"),
+            Field("guest", "guest VLAN", d.get("guest_vlan"), "choice", vlans, visible=on,
+                  help="VLAN for clients without 802.1X"),
+            Field("dynvlan", "RADIUS-assigned VLANs", d.get("dynamic_vlan", False), "bool", visible=on),
+            info("Ports default to 'no authentication'; choose per-port modes in the Ports tab."),
+        ]
+
+        def apply(c, v):
+            servers = []
+            for i in (0, 1):
+                if v[f"ip{i}"].strip():
+                    servers.append({"ip": v[f"ip{i}"].strip(), "secret": v[f"secret{i}"],
+                                    "auth_port": int(v[f"auth{i}"] or 1812), "acct_port": int(v[f"acct{i}"] or 1813)})
+            c["dot1x"] = {"enabled": v["enabled"], "radius": servers, "guest_vlan": v["guest"],
+                          "dynamic_vlan": v["dynvlan"]}
+        self.app.overlay = Form("802.1X", fields, lambda v: self.app.update_config("802.1X", lambda c: apply(c, v)),
+                                width=64)
+
+    def form_rule(self, kind: str, idx: int | None, after: int | None = None) -> None:
+        acl = self.m.cfg.get("acl") or {"ip": [], "mac": []}
+        r = acl[kind][idx] if idx is not None else {"action": "deny"}
+        editing = idx is not None
+        is_ip = lambda v: v["kind"] == "ip"  # noqa: E731
+        is_mac = lambda v: v["kind"] == "mac"  # noqa: E731
+        l4 = lambda v: v["kind"] == "ip" and v["proto"] != "ip"  # noqa: E731
+        fields = [
+            Field("kind", "rule type", kind, "choice", [("ip", "IP"), ("mac", "MAC")] if not editing
+                  else [(kind, kind.upper())]),
+            Field("action", "action", r.get("action", "deny"), "choice", [("deny", "deny"), ("permit", "permit")]),
+            Field("proto", "protocol", r.get("proto", "ip"), "choice", [("ip", "any IP"), ("tcp", "TCP"),
+                                                                       ("udp", "UDP")], visible=is_ip),
+            Field("src", "source", r.get("src", "any") if kind == "ip" else "any", visible=is_ip,
+                  help="any, an address, or address/prefix"),
+            Field("src_port", "source port", r.get("src_port", "any"), visible=l4, help="any, N or N-M"),
+            Field("dst", "destination", r.get("dst", "any") if kind == "ip" else "any", visible=is_ip,
+                  help="any, an address, or address/prefix"),
+            Field("dst_port", "destination port", r.get("dst_port", "any"), visible=l4, help="any, N or N-M"),
+            Field("msrc", "source MAC", r.get("src", "any") if kind == "mac" else "any", visible=is_mac),
+            Field("msrc_mask", "source mask", r.get("src_mask", "") if kind == "mac" else "", visible=is_mac,
+                  help="empty: exact match"),
+            Field("mdst", "destination MAC", r.get("dst", "any") if kind == "mac" else "any", visible=is_mac),
+            Field("mdst_mask", "destination mask", r.get("dst_mask", "") if kind == "mac" else "",
+                  visible=is_mac, help="empty: exact match"),
+            Field("ethertype", "ethertype", r.get("ethertype", "") if kind == "mac" else "", visible=is_mac,
+                  help="e.g. 0x86dd; empty: any"),
+            Field("vlan", "VLAN", str(r.get("vlan", "")) if kind == "mac" else "", "int", visible=is_mac,
+                  help="empty: any"),
+            info("Rules apply to every port, first match wins; unmatched traffic is permitted."),
+        ]
+
+        def build(v) -> dict:
+            if v["kind"] == "ip":
+                rule = {"action": v["action"], "proto": v["proto"], "src": v["src"].strip() or "any",
+                        "dst": v["dst"].strip() or "any"}
+                if v["proto"] != "ip":
+                    rule["src_port"] = v["src_port"].strip() or "any"
+                    rule["dst_port"] = v["dst_port"].strip() or "any"
+                return rule
+            rule = {"action": v["action"], "src": v["msrc"].strip() or "any", "dst": v["mdst"].strip() or "any"}
+            for k, f in (("src_mask", "msrc_mask"), ("dst_mask", "mdst_mask"), ("ethertype", "ethertype"),
+                         ("vlan", "vlan")):
+                if v[f].strip():
+                    rule[k] = v[f].strip()
+            return rule
+
+        def apply(c, v):
+            c.setdefault("acl", {"ip": [], "mac": []})
+            lst = c["acl"].setdefault(v["kind"], [])
+            if editing:
+                lst[idx] = build(v)
+            else:
+                pos = (after + 1) if (after is not None and v["kind"] == kind) else len(lst)
+                lst.insert(pos, build(v))
+        self.app.overlay = Form(("edit" if editing else "add") + " ACL rule", fields,
+                                lambda v: self.app.update_config("acl", lambda c: apply(c, v)), width=66)
+
+    def draw(self, y: int, h: int, w: int) -> None:
+        if not self.need_cfg(y):
+            return
+        cfg = self.m.cfg
+        d = cfg.get("dot1x") or {}
+        rows = self.rows()
+        self.sel = min(self.sel, len(rows) - 1)
+        sel = self.sel == 0
+        if sel:
+            self.s.put(y, 0, " " * w, C.sel)
+        x = self.s.put(y, 2, "▸ 802.1X " if sel else "  802.1X ", C.sel if sel else C.heading)
+        state = "enabled" if d.get("enabled") else "disabled"
+        self.s.put(y, x + 1, state, C.sel if sel else (C.ok if d.get("enabled") else C.dim))
+        cy = y + 1
+        if d.get("enabled"):
+            for r in d.get("radius", []):
+                self.s.put(cy, 6, f"RADIUS {r['ip']}  auth {r['auth_port']}  acct {r['acct_port']}", C.text)
+                cy += 1
+            self.s.put(cy, 6, f"guest VLAN {d.get('guest_vlan') or '-'} · RADIUS VLANs "
+                              f"{'on' if d.get('dynamic_vlan') else 'off'}", C.text)
+            cy += 1
+            modes: dict[str, list] = {}
+            for p, pc in sorted(cfg["ports"].items(), key=lambda kv: int(kv[0])):
+                modes.setdefault(pc.get("dot1x", "force_authorized"), []).append(int(p))
+            self.s.put(cy, 6, " · ".join(f"{m}: {ports_text(ps)}" for m, ps in modes.items()), C.dim, maxw=w - 8)
+            cy += 1
+        cy += 1
+        self.s.put(cy, 2, "Access control lists", C.heading)
+        self.s.put(cy, 24, "all ports · first match wins · unmatched traffic is permitted", C.dim, maxw=w - 25)
+        cy += 1
+        self.s.put(cy, 2, f"  {'#':>3}  {'TYPE':<5} RULE", C.dim | curses.A_UNDERLINE)
+        cy += 1
+        if len(rows) == 1:
+            self.s.put(cy, 6, "no rules; press a to add one", C.dim)
+        avail = y + h - cy
+        top = max(0, self.sel - avail) if self.sel > 0 else 0
+        for i, (kind, idx) in enumerate(rows[1:][top:top + avail]):
+            ri = 1 + top + i
+            r = cfg["acl"][kind][idx]
+            s = ri == self.sel
+            if s:
+                self.s.put(cy, 0, " " * w, C.sel)
+            self.s.put(cy, 2, f"{'▸' if s else ' '} {idx + 1:>3}  {kind:<5}", C.sel if s else C.text)
+            self.s.put(cy, 14, _acl_rule_text(kind, r), C.sel if s else (C.err if r["action"] == "deny" else C.ok),
+                       maxw=w - 16)
+            cy += 1
+
+
+# ======================================================================
+# Devices
+# ======================================================================
+class DevicesView(ListView):
+    name = "Devices"
+    hints = [("↑↓", "device"), ("⏎", "manage / adopt"), ("s", "scan")]
+    help = [("↑↓", "select a device"), ("Enter", "manage it (adopted) or adopt it (new)"),
+            ("s", "scan the network for devices (~12 s)"), ("x", "remove a non-adopted device from the list"),
+            ("[ ]", "previous / next adopted device, from any tab")]
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.scanning = False
+
+    def count(self) -> int:
+        return len(self.m.all_devices)
+
+    def key(self, ch) -> bool:
+        if self.move(ch):
+            return True
+        devs = self.m.all_devices
+        d = devs[min(self.sel, len(devs) - 1)] if devs else None
+        if ch in ENTER or ch == "e":
+            if not d:
+                return True
+            if d["state"] == "adopted":
+                self.app.select_device(d["mac"])
+                self.app.goto("Ports")
+            else:
+                self.form_adopt(d)
+        elif ch == "s":
+            self.scan()
+        elif ch in ("x", curses.KEY_DC) and d:
+            if d["state"] == "adopted":
+                self.app.say("use Switch → Forget to remove an adopted device", C.warn)
+            else:
+                self.app.overlay = Confirm("remove device", [f"Remove {d['mac']} from the list?"],
+                                           lambda: self._remove(d["mac"]))
+        else:
+            return False
+        return True
+
+    def _remove(self, mac: str) -> str | None:
+        try:
+            self.app.call("forget", device=mac, reset=False)
+        except Exception as e:  # noqa: BLE001
+            return str(e)
+        self.app.poller.wake.set()
+        return None
+
+    def scan(self) -> None:
+        if self.scanning:
+            return
+        self.scanning = True
+
+        def work():
+            self.app.say("scanning for devices (12 s)...", C.warn, sticky=True)
+            try:
+                found = self.app.call("discover", timeout=12)
+                self.app.say(f"scan finished: {len(found)} device(s) answered", C.ok)
+            except Exception as e:  # noqa: BLE001
+                self.app.say(f"scan failed: {e}", C.err)
+            finally:
+                self.scanning = False
+                self.app.poller.wake.set()
+        threading.Thread(target=work, daemon=True).start()
+
+    def form_adopt(self, d: dict) -> None:
+        def submit(v):
+            mac = d["mac"]
+
+            def work():
+                self.app.say(f"adopting {mac}...", C.warn, sticky=True)
+                try:
+                    r = self.app.call("adopt", device=mac, username=v["user"], password=v["password"])
+                    self.app.say(f"adopting {mac}: waiting for the device...", C.warn, sticky=True)
+                    w = self.app.call("wait", device=mac, timeout=300, kick=True)
+                    if w.get("ok"):
+                        self.app.say(f"{mac} adopted and configured", C.ok)
+                        self.app.select_device(mac)
+                    else:
+                        self.app.say(f"{mac}: {w.get('status')} ({r.get('note', '')})", C.warn)
+                except Exception as e:  # noqa: BLE001
+                    self.app.say(f"adopt {mac}: {e}", C.err)
+                finally:
+                    self.app.poller.wake.set()
+            threading.Thread(target=work, daemon=True).start()
+            return None
+        self.app.overlay = Form(f"adopt {d.get('model_display') or d.get('model') or ''} {d['mac']}", [
+            info(f"at {d.get('ip') or '?'}, firmware {d.get('version') or '?'}"),
+            Field("user", "SSH username", "ubnt", help="factory default ubnt/ubnt"),
+            Field("password", "SSH password", "ubnt", "secret"),
+            info("A device already informing this controller is adopted without SSH."),
+        ], submit, width=64, submit_label="adopt")
+
+    def draw(self, y: int, h: int, w: int) -> None:
+        devs = self.m.all_devices
+        hdr = f"    {'MAC':<17}  {'NAME':<18} {'MODEL':<15} {'IP':<15} {'FIRMWARE':<13} {'STATE':<9} STATUS"
+        self.s.put(y, 0, hdr.ljust(w), C.dim | curses.A_UNDERLINE)
+        if not devs:
+            self.s.put(y + 2, 4, "No devices known. Press s to scan the network.", C.dim)
+            return
+        self.sel = min(self.sel, len(devs) - 1)
+        for i, d in enumerate(devs[:h - 3]):
+            ry = y + 1 + i
+            sel = i == self.sel
+            if sel:
+                self.s.put(ry, 0, " " * w, C.sel)
+            base = C.sel if sel else C.text
+            cur = d["mac"] == self.m.mac
+            self.s.put(ry, 1, "▶" if cur else " ", base if sel else C.accent)
+            state = d["state"] + ("" if d.get("in_sync") in (None, True) else "*")
+            self.s.put(ry, 4, f"{d['mac']:<17}  {(d.get('name') or '')[:18]:<18} "
+                              f"{(d.get('model_display') or d.get('model') or '')[:15]:<15} "
+                              f"{(d.get('ip') or '-'):<15} {(d.get('version') or '-')[:13]:<13} ", base)
+            sa = base if sel else (C.ok if d["state"] == "adopted" else C.warn)
+            x = self.s.put(ry, 4 + 17 + 2 + 19 + 16 + 16 + 14, f"{state:<9} ", sa)
+            if d.get("online"):
+                status, attr = "online " + fmt_dur(d.get("uptime")), C.ok
+            elif d.get("last_discovered") and not d.get("last_seen"):
+                status, attr = "seen " + _ago(d["last_discovered"]), C.warn
+            else:
+                status, attr = "offline", C.err
+            self.s.put(ry, x, status, base if sel else attr)
+        ny = y + min(len(devs), h - 3) + 2
+        if ny < y + h:
+            msg = ("scanning..." if self.scanning else
+                   "▶ = the device the other tabs show.  Enter manages an adopted device or adopts a new one.")
+            self.s.put(ny, 4, msg, C.dim, maxw=w - 6)
+
+
+def _ago(t: float) -> str:
+    return fmt_dur(time.time() - t) + " ago"
+
+
+# ======================================================================
+# Stats
+# ======================================================================
+WINDOWS = [("1h", 3600), ("6h", 21600), ("24h", 86400), ("7d", 604800)]
+
+
+def summarize_port_stats(rows: list[dict]) -> dict[int, dict]:
+    """Per-port averages/peaks from stored samples (rates in bits/s)."""
+    by_port: dict[int, list] = {}
+    for r in rows:
+        by_port.setdefault(r["port"], []).append(r)
+    out = {}
+    for port, rs in sorted(by_port.items()):
+        rx, tx, err = [], [], 0
+        for a, b in zip(rs, rs[1:]):
+            dt = b["ts"] - a["ts"]
+            if dt <= 0 or a["rx_bytes"] is None or b["rx_bytes"] is None:
+                continue
+            drx, dtx = b["rx_bytes"] - a["rx_bytes"], b["tx_bytes"] - a["tx_bytes"]
+            if drx < 0 or dtx < 0:
+                continue
+            rx.append(drx * 8 / dt)
+            tx.append(dtx * 8 / dt)
+            err += max(0, (b["rx_errors"] or 0) + (b["tx_errors"] or 0) - (a["rx_errors"] or 0) - (a["tx_errors"] or 0))
+        out[port] = {"up": 100 * sum(r["up"] for r in rs) / len(rs),
+                     "rx_avg": sum(rx) / len(rx) if rx else None, "rx_max": max(rx) if rx else None,
+                     "tx_avg": sum(tx) / len(tx) if tx else None, "tx_max": max(tx) if tx else None,
+                     "errors": err, "rx_total": rs[-1]["rx_bytes"], "tx_total": rs[-1]["tx_bytes"],
+                     "samples": len(rs)}
+    return out
+
+
+class StatsView(ListView):
+    name = "Stats"
+    hints = [("←→", "window"), ("r", "reload")]
+    help = [("← →", "change the time window (1h, 6h, 24h, 7d)"), ("r", "reload")]
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.win = 0
+        self.data: dict | None = None
+        self.loaded_at = 0.0
+        self.loading = False
+        self.key_for = None
+
+    def key(self, ch) -> bool:
+        if ch in (curses.KEY_RIGHT, "l"):
+            self.win = min(len(WINDOWS) - 1, self.win + 1)
+        elif ch in (curses.KEY_LEFT, "h"):
+            self.win = max(0, self.win - 1)
+        elif ch == "r":
+            pass
+        else:
+            return False
+        self.loaded_at = 0
+        return True
+
+    def maybe_load(self) -> None:
+        want = (self.m.mac, self.win)
+        if self.loading or not self.m.mac or (want == self.key_for and time.time() - self.loaded_at < 30):
+            return
+        self.loading = True
+
+        def work():
+            try:
+                d = self.app.call("stats", device=want[0], since=WINDOWS[want[1]][1])
+                self.data, self.key_for = d, want
+            except Exception as e:  # noqa: BLE001
+                self.app.say(f"stats: {e}", C.err)
+            finally:
+                self.loaded_at = time.time()
+                self.loading = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def draw(self, y: int, h: int, w: int) -> None:
+        self.maybe_load()
+        x = self.s.put(y, 2, "window ", C.dim)
+        for i, (label, _) in enumerate(WINDOWS):
+            x = self.s.put(y, x, f" {label} ", C.tab_active if i == self.win else C.tab) + 1
+        if self.app.be.mode == "on-demand":
+            self.s.put(y, x + 2, "on-demand: samples exist only while a controller was running", C.dim)
+        d = self.data if self.key_for == (self.m.mac, self.win) else None
+        if d is None:
+            self.s.put(y + 2, 4, "loading..." if self.loading else "no data", C.dim)
+            return
+        dev = d.get("device") or []
+        cy = y + 2
+        if dev:
+            span = dev[-1]["ts"] - dev[0]["ts"]
+            self.s.put(cy, 2, f"{len(dev)} samples over {fmt_dur(span)}", C.dim)
+            cy += 1
+            for label, key, unit, scale in (("cpu", "cpu", "%", 100), ("mem", "mem", "%", 100),
+                                            ("PoE", "poe_budget_used", "W", self.m.device.get("total_max_power") or 0)):
+                vals = [r[key] for r in dev if r.get(key) is not None]
+                if not vals:
+                    continue
+                avg, mx = sum(vals) / len(vals), max(vals)
+                self.s.put(cy, 4, f"{label:<4}", C.text)
+                if scale:
+                    self.s.hbar(cy, 9, 20, avg / scale, C.ok)
+                self.s.put(cy, 31, f"avg {avg:6.1f}{unit}   max {mx:6.1f}{unit}", C.text)
+                cy += 1
+            cy += 1
+        ps = summarize_port_stats(d.get("ports") or [])
+        if not ps:
+            self.s.put(cy, 4, "no port samples in this window", C.dim)
+            return
+        top = max((v["rx_avg"] or 0) + (v["tx_avg"] or 0) for v in ps.values()) or 1
+        bar_w = max(0, w - 86)
+        hdr = f"  {'PORT':>4} {'UP':>5}  {'RX AVG':>8} {'RX PEAK':>8} {'TX AVG':>8} {'TX PEAK':>8} {'ERR':>5}" \
+              f"  {'RX TOTAL':>9} {'TX TOTAL':>9}"
+        self.s.put(cy, 0, hdr + ("  AVERAGE LOAD" if bar_w > 8 else ""), C.dim | curses.A_UNDERLINE)
+        cy += 1
+        names = {p["port"]: p.get("name") for p in self.m.ports}
+        for port, v in ps.items():
+            if cy >= y + h:
+                break
+            line = (f"  {port:>4} {v['up']:>4.0f}%  {fmt_rate(v['rx_avg']):>8} {fmt_rate(v['rx_max']):>8} "
+                    f"{fmt_rate(v['tx_avg']):>8} {fmt_rate(v['tx_max']):>8} {v['errors']:>5}  "
+                    f"{fmt_bytes(v['rx_total']):>9} {fmt_bytes(v['tx_total']):>9}")
+            self.s.put(cy, 0, line, C.text)
+            if bar_w > 8:
+                load = ((v["rx_avg"] or 0) + (v["tx_avg"] or 0)) / top
+                self.s.hbar(cy, len(line) + 2, min(bar_w, 30), load, C.g1000)
+                if names.get(port):
+                    self.s.put(cy, len(line) + 4 + min(bar_w, 30), names[port], C.dim, maxw=w - len(line) - 36)
+            cy += 1
+
+
+# ======================================================================
+# Events
+# ======================================================================
+class EventsView(ListView):
+    name = "Events"
+    hints = [("↑↓", "scroll"), ("a", "all devices")]
+    help = [("↑↓ PgUp PgDn", "scroll"), ("a", "toggle: this device / all devices and the controller")]
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.all = False
+        self.events: list[dict] = []
+        self.loaded_at = 0.0
+        self.loading = False
+
+    def count(self) -> int:
+        return len(self.events)
+
+    def key(self, ch) -> bool:
+        if self.move(ch):
+            return True
+        if ch == "a":
+            self.all = not self.all
+            self.loaded_at = 0
+            self.sel = 0
+            return True
+        return False
+
+    def maybe_load(self) -> None:
+        if self.loading or time.time() - self.loaded_at < 4:
+            return
+        self.loading = True
+        mac, everything = self.m.mac, self.all
+
+        def work():
+            try:
+                ev = self.app.call("events", limit=500, device=None if everything or not mac else mac)
+                self.events = sorted(ev, key=lambda e: e["id"], reverse=True)
+            except Exception as e:  # noqa: BLE001
+                self.app.say(f"events: {e}", C.err)
+            finally:
+                self.loaded_at = time.time()
+                self.loading = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def draw(self, y: int, h: int, w: int) -> None:
+        self.maybe_load()
+        scope = "all devices and the controller" if self.all else (self.m.device.get("name") or "this device")
+        self.s.put(y, 2, f"{len(self.events)} events · {scope}", C.dim)
+        names = {d["mac"]: d.get("name") or d["mac"] for d in self.m.all_devices}
+        rows = h - 2
+        self.sel = min(self.sel, max(0, len(self.events) - 1))
+        top = max(0, min(self.sel - rows // 2, len(self.events) - rows))
+        for i, e in enumerate(self.events[top:top + rows]):
+            ry = y + 2 + i
+            if top + i == self.sel:
+                self.s.put(ry, 0, "▸", C.accent)
+            draw_event(self.s, ry, 2, w - 3, e, show_device=self.all, names=names)
+
+
+__all__ = ["VlansView", "SwitchView", "SecurityView", "DevicesView", "StatsView", "EventsView",
+           "summarize_port_stats", "BACKSPACE"]

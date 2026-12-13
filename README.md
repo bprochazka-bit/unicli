@@ -116,7 +116,7 @@ unicli locate usw [--off] | reboot usw | power-cycle usw 2 | clear-counters usw 
 unicli upgrade usw --file US.rtl838x.bin   # served by the controller, or --url
 unicli forget usw                     # factory-resets the device and removes it
 
-unicli tui [usw]                      # live front-panel view (see below)
+unicli tui [usw]                      # full-screen view and editor (see below)
 unicli stats usw [--port 1] [--since 6h]
 unicli events [usw] [-n 100]
 unicli ssh-creds [--username admin --password ...]   # login pushed to devices
@@ -156,12 +156,34 @@ chips, the native VLAN solid; live RX/TX rates with sparkline history; LAG,
 mirror and 802.1X roles), details and connected clients for the selected
 port, and recent events.
 
-Keys: arrows/Tab/1-9 select a port, Enter shows details, `L` toggles
-locate, `p` power-cycles PoE on the port (after a confirmation), `c`
-clears its counters, `[` `]` switch devices, `r` refreshes, `?` shows help,
-`q` quits. The layout adapts down to 80×24. It uses only the standard
-library (curses). In on-demand mode the controller runs inside the TUI, so
-the devices keep informing it for as long as it is open.
+Everything the CLI can change can also be done from the TUI. It is
+organised in tabs (Tab / Shift-Tab, or F1-F7):
+
+| Tab | Shows | Does |
+|---|---|---|
+| Ports | front panel, port table, details, events | Enter edits the port: name, enabled, PoE, speed, isolation, 802.1X mode, and VLANs (per VLAN untagged / tagged / not a member, or "tag all"). `L` locate, `p` PoE power-cycle, `c` clear counters, `i` details on small screens |
+| VLANs | VLAN list and a VLAN × port membership grid | `a` add, Enter rename, `x` delete, `m` move management to the VLAN |
+| Switch | each setting with its current value | edit name/LEDs, management address (DHCP/static), STP, LLDP/jumbo, SNMP, syslog/NTP, LAGs, mirroring; actions: locate, re-send configuration, reboot, firmware upgrade (file or URL), show the SSH login, forget |
+| Security | 802.1X and the ACL rules | edit 802.1X and its RADIUS servers; `a` add an IP or MAC rule, Enter edit, `x` delete, `+`/`-` reorder |
+| Devices | every device the controller knows, adopted or not | Enter manages an adopted device or adopts a new one; `s` scans the network |
+| Stats | stored history for 1h/6h/24h/7d (←→) | CPU, memory, PoE, and per-port uptime, average/peak rates, errors |
+| Events | the full event log | `a` toggles this device / all devices |
+
+**Several devices.** The TUI shows one device at a time; its name is on the
+second line, with `(2/3 [ ])` when more are adopted. Press `[` and `]` on
+any tab to go to the previous/next one. Or open the Devices tab, pick one
+with ↑↓ and press Enter. `unicli tui NAME` starts on a given device.
+
+Changes are made in pop-up forms. Enter saves, Esc cancels, ←→ or space
+cycles a choice, and typing edits text (^U clears it). The controller
+validates the change exactly as it does for the CLI. If something is wrong
+the form stays open with the reason. Otherwise the footer shows
+"applying..." until the switch confirms ("applied ✓"). Destructive actions
+ask first; changing the management VLAN and forgetting a device need a
+typed word. `?` lists the keys for the current tab, `r` refreshes, `q`
+quits. The layout adapts down to 80×24. It uses only the standard library
+(curses). In on-demand mode the controller runs inside the TUI, so the
+devices keep informing it for as long as it is open.
 
 On adoption the controller creates a random SSH password for the devices
 (`unicli ssh-creds` shows it). After that the factory `ubnt/ubnt` login
@@ -277,7 +299,8 @@ unicli/devcfg.py      config model -> system_cfg / mgmt_cfg
 unicli/controller.py  state machine, command queue, stats, API
 unicli/server.py      inform HTTP server, control socket, uniclid
 unicli/cli.py         unicli (service client / on-demand runtime)
-unicli/tui.py         unicli tui (curses front-panel view)
+unicli/tui/           unicli tui: app.py (tabs, main loop), model.py (polling),
+                      ports.py, views.py (tabs), forms.py (dialogs), common.py
 unicli/dhcp.py        dnsmasq for the management network
 unicli/store.py       SQLite state (/var/lib/unicli/state.db)
 unicli/sshutil.py     SSH helpers, SHA-512 crypt

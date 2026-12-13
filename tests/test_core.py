@@ -226,6 +226,57 @@ class TuiTest(unittest.TestCase):
         self.assertEqual((fmt_rate(None), fmt_rate(950), fmt_rate(2500), fmt_rate(1.5e9)), ("-", "950", "2.5k", "1.5G"))
 
 
+class TuiEditorTest(unittest.TestCase):
+    def test_port_vlan_changes(self):
+        from unicli.tui.ports import port_vlan_changes
+        vids = [1, 20, 30]
+        self.assertEqual(port_vlan_changes({"v1": "untagged", "v20": "tagged", "v30": "excluded"}, vids),
+                         {"native_vlan": 1, "tagged": [20]})
+        self.assertEqual(port_vlan_changes({"tag_all": True, "v1": "untagged"}, vids),
+                         {"native_vlan": 1, "tagged": "all"})
+        self.assertEqual(port_vlan_changes({"v1": "excluded", "v20": "tagged", "v30": "tagged"}, vids),
+                         {"native_vlan": None, "tagged": [20, 30]})
+        self.assertEqual(port_vlan_changes({"v1": "untagged"}, vids), {"native_vlan": 1, "tagged": "none"})
+        with self.assertRaises(ValueError):
+            port_vlan_changes({"v1": "untagged", "v20": "untagged"}, vids)
+
+    def test_vlan_rows_changed(self):
+        from unicli.tui.ports import vlan_rows_changed
+        v = {"tag_all": False, "v1": "untagged", "v20": "untagged"}
+        vlan_rows_changed(v, "v20", [1, 20])
+        self.assertEqual((v["v1"], v["v20"]), ("excluded", "untagged"))
+        v = {"tag_all": True, "v1": "excluded", "v20": "untagged"}
+        vlan_rows_changed(v, "tag_all", [1, 20])
+        self.assertEqual(v["v1"], "tagged")
+
+    def test_ports_text(self):
+        from unicli.tui.common import parse_ports, ports_text
+        self.assertEqual(ports_text([1, 2, 3, 5, 7, 8]), "1-3,5,7-8")
+        self.assertEqual(parse_ports("1-3, 5"), [1, 2, 3, 5])
+        with self.assertRaises(ValueError):
+            parse_ports("x")
+
+    def test_stats_summary(self):
+        from unicli.tui.views import summarize_port_stats
+        rows = [{"port": 1, "ts": t, "up": 1, "rx_bytes": b, "tx_bytes": 2 * b, "rx_errors": 0, "tx_errors": e}
+                for t, b, e in ((0, 0, 0), (10, 1000, 1), (20, 500, 1), (30, 1500, 3))]
+        s = summarize_port_stats(rows)[1]
+        self.assertEqual(s["rx_max"], 800)          # 1000 bytes in 10 s; the cleared interval is skipped
+        self.assertEqual(s["errors"], 3)
+        self.assertEqual(s["up"], 100)
+
+    def test_form_wraps_info_and_submits(self):
+        from unicli.tui.forms import ENTER, Field, Form, info
+        got = {}
+        f = Form("t", [info("word " * 30), Field("n", "name", "a"), Field("b", "flag", False, "bool")],
+                 lambda v: got.update(v) or None, width=40)
+        self.assertGreater(sum(1 for x in f.fields if x.kind == "info"), 1)
+        for ch in ("x", ENTER[0]):
+            f.key(ch)
+        self.assertTrue(f.closed)
+        self.assertEqual(got, {"n": "ax", "b": False})
+
+
 class CryptTest(unittest.TestCase):
     def test_known_hash(self):  # factory ubnt/ubnt hash from the device
         self.assertEqual(sha512_crypt("ubnt", "9f.islzc"),
