@@ -1,0 +1,26 @@
+# unifi-native controller configuration
+
+# Address devices use to reach this controller (default: first address of
+# `interface`).
+inform_host = "10.77.0.1"
+inform_port = 8080
+
+# Interface facing the UniFi devices (discovery probes, optional DHCP).
+interface = "enp1s0"
+
+# Seconds between device informs, and between stored statistics samples.
+inform_interval = 10
+stats_interval = 60
+stats_retention_days = 30
+
+# Group allowed to use the service's control socket ("" = root only).
+socket_group = ""
+
+[dhcp]
+# Serve DHCP (and the "unifi" DNS name) on `interface`. Enable this only
+# on a dedicated management network with no other DHCP server.
+enabled = false
+# range_start = "10.77.0.100"
+# range_end = "10.77.0.200"
+lease_time = "infinite"
+dns = true

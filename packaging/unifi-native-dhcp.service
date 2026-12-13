@@ -1,0 +1,16 @@
+[Unit]
+Description=unifi-native management network DHCP/DNS (dnsmasq)
+Documentation=file:///opt/unifi-native/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/unifid dhcp
+Restart=always
+RestartSec=5
+StateDirectory=unifi-native
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,192 @@
+# unifi-native
+
+A Linux-native replacement for the UniFi Network controller, aimed at
+UniFi switches. It adopts devices, provisions their configuration (ports,
+VLANs, PoE, STP, LLDP, SNMP, syslog, NTP, SSH login), runs device commands
+(locate, reboot, PoE power-cycle, firmware upgrade, factory reset), and
+collects status, port statistics, learned client MACs and events.
+
+It is a small Python program (stdlib plus `cryptography` and `paramiko`),
+with no Java, MongoDB or web UI.
+
+Tested against a USW-Lite-8-PoE on firmware 7.1.26.
+
+## Two ways to run it
+
+| | **service mode** | **on-demand mode** |
+|---|---|---|
+| What runs | `unifid` under systemd, always | nothing until you run `unifictl` |
+| Devices | inform every ~10–30 s; state is always current | inform only while a command runs; between runs they go to *Selfrun* and keep switching traffic |
+| Statistics | sampled continuously (default every 60 s, kept 30 days) | one sample per command that contacts the device |
+| Events | port up/down, online/offline, provisioning, … | the same, but only while running |
+| Changes | applied within one inform interval | `unifictl` waits for the device, applies, exits |
+
+`unifictl` decides by itself: if the service's control socket answers, it
+talks to the service; otherwise it starts the controller in-process for the
+duration of the command (`--mode service|on-demand` forces one). Both modes
+share the same state in `/var/lib/unifi-native`, so you can switch between
+them at any time. A lock stops both from running at once.
+
+In on-demand mode `unifictl` makes devices inform right away (it asks
+them to over SSH), so a typical command takes 3–10 s.
+
+## Install
+
+```sh
+sudo ./install.sh                     # installs to /opt/unifi-native, /usr/local/bin, systemd units
+sudoedit /etc/unifi-native/config.toml
+sudo systemctl enable --now unifi-native   # service mode (skip for on-demand only)
+```
+
+`install.sh` installs `python3-cryptography`, `python3-paramiko` and
+`dnsmasq-base` with apt if they are missing. Run it again after you update
+the source.
+
+### Management network
+
+Devices must reach `http://<inform_host>:<inform_port>/inform`. If the
+devices are on their own segment (for example a second NIC), let
+unifi-native serve DHCP and DNS there:
+
+```sh
+sudo nmcli con add type ethernet ifname enp1s0 con-name unifi-mgmt \
+     ipv4.method manual ipv4.addresses 10.77.0.1/24 ipv4.never-default yes
+sudo systemctl enable --now unifi-native-dhcp   # dnsmasq on `interface`
+```
+
+The DHCP server:
+
+* hands out leases with an `infinite` lifetime by default, so devices keep
+  their address while nothing is running (on-demand mode);
+* advertises the controller as the **default gateway**. UniFi firmware
+  pings its gateway, and if nothing answers it marks itself *isolated* and
+  **refuses to apply configuration**. Nothing is routed through this
+  host; the gateway only has to answer ping/ARP;
+* sends DHCP option 43 (vendor `ubnt`) and resolves the name `unifi` to
+  the controller, so factory-reset devices find the controller without
+  SSH.
+
+`unifi-native-dhcp` works in both modes. Alternatively, set
+`[dhcp] enabled = true` so that the service runs dnsmasq itself.
+
+## Usage
+
+```sh
+unifictl discover                       # listen for device announcements (~12 s)
+unifictl adopt ac:8b:a9:6d:18:07        # or an IP; uses ubnt/ubnt over SSH by default
+unifictl devices
+unifictl show usw                       # MAC, IP, name or unique prefix
+unifictl ports usw
+unifictl clients [usw] [--all]          # MACs learned on (non-uplink) ports
+
+unifictl port usw 5 --name printer --poe off
+unifictl port usw 7 --native-vlan 20 --tagged none      # access port on VLAN 20
+unifictl port usw 8 --tagged 20,30                      # trunk: native 1 + 20,30 tagged
+unifictl port usw 3 --disable | --enable | --isolation on | --speed 100-full
+unifictl vlan add usw 20 --name iot ;  unifictl vlan list usw ;  unifictl vlan remove usw 20
+unifictl config show usw > sw.json ; $EDITOR sw.json ; unifictl config load usw -f sw.json
+unifictl config set usw stp.priority=4096 syslog.host='"10.77.0.1"' led=false
+unifictl config provision usw           # force a re-push
+
+unifictl locate usw [--off] | reboot usw | power-cycle usw 2 | clear-counters usw [port]
+unifictl upgrade usw --file US.rtl838x.bin   # served by the controller, or --url
+unifictl forget usw                     # factory-resets the device and removes it
+
+unifictl stats usw [--port 1] [--since 6h]
+unifictl events [usw] [-n 100]
+unifictl ssh-creds [--username admin --password ...]   # login pushed to devices
+unifictl raw usw                        # last inform payload (JSON)
+unifictl -j <command>                   # JSON output
+```
+
+Changes go to the device's *desired configuration* in the controller and
+are pushed as one `system_cfg`. Commands wait until the device has the
+change (`-t` sets the timeout, `--no-wait` returns at once in service mode).
+If a device cannot be reached in on-demand mode, the change stays queued
+and is delivered the next time the controller runs.
+
+On adoption the controller creates a random SSH password for the devices
+(`unifictl ssh-creds` shows it). After that the factory `ubnt/ubnt` login
+no longer works.
+
+## Configuration (`/etc/unifi-native/config.toml`)
+
+See `packaging/config.toml`. Key settings: `inform_host`, `inform_port`,
+`interface`, `inform_interval`, `stats_interval`, `stats_retention_days`,
+`socket_group` (lets non-root users use the service), and `[dhcp]`.
+
+## How it works
+
+* **Inform protocol**: HTTP POST of a `TNBU` packet (40-byte header, then
+  AES-128-CBC or AES-GCM encrypted JSON, zlib- or snappy-compressed).
+  Factory devices use the key `md5("ubnt")`. The controller replies with
+  `noop`, `setparam` (`mgmt_cfg` / `system_cfg`), `cmd`, `reboot`,
+  `upgrade` or `setdefault`. See `unifi_native/inform.py`.
+* **Adoption**: SSH in with the factory login, save the device's factory
+  `default.cfg` and a full `mca-dump`, then `mca-cli-op set-inform`. On the
+  first inform the device gets a new random authkey (it switches to
+  AES-GCM). Once it uses that key, it is provisioned.
+* **Provisioning**: `unifi_native/devcfg.py` renders the desired
+  configuration over the factory baseline. The config version is a hash
+  of the rendered config. The device reports the new version even when it
+  rejects `system_cfg`, so after every push the controller checks over SSH
+  that the device stored exactly what was sent. If not, it logs a
+  `provision_failed` event and does not loop.
+* **Discovery**: devices broadcast on UDP 10001. Firmware 7.x does not
+  answer discovery probes, so `discover` listens instead.
+
+### Firmware behaviour found while building this
+
+These are not documented anywhere; they were found with the device and by
+disassembling `mcad`/`ubntconf` (MIPS16):
+
+* Controller responses must be **encrypted but not compressed**. The
+  firmware ignores the compression flags on replies.
+* `mcad` rejects any `system_cfg` that lacks `users.1.status`,
+  `netconf.1.status` **or `sshd.status`**. Even the factory default config
+  fails this check. The log only says "Unable to write system.cfg or its
+  contents are invalid".
+* `switch.vlan.<n>` is a **list index**. The VLAN id is
+  `switch.vlan.<n>.id`, and entries without `.id` are ignored.
+  `switch.port.<p>.pvid` takes the VLAN id.
+* PoE values are `auto`, `shutdown` (off), `passive24v` and
+  `passthrough`. Anything else silently means `auto`.
+* `ubntconf` applies config as a diff against `/tmp/running.cfg`. The PVID
+  command is only generated when the PVID itself changes.
+* Notification informs (`inform_as_notif`) carry no port table. They are
+  merged over the last full inform.
+* A device with no reachable gateway considers itself isolated and will
+  not apply configuration (see above).
+* After about 90 s without a controller, an adopted device moves to
+  *Selfrun* and keeps working. A reboot takes a few minutes when the
+  device has no internet, because it first tries `ping.ui.com` and a trace
+  upload.
+
+## Limitations
+
+* Switches only (tested on USW-Lite-8-PoE). Access points and gateways
+  are adopted and monitored, but radio and routing settings are not
+  rendered.
+* Device management IP comes from DHCP; static management IPs are not
+  rendered.
+* No link aggregation, port mirroring, 802.1X or ACL settings yet. The
+  firmware supports them (`switch.port.N.lag`, `switch.acl.*`, …).
+* The control socket is local only; there is no web UI or remote API.
+* The inform listener is plain HTTP, as on the stock controller. Payloads
+  are encrypted per device, but keep the management network private.
+
+## Layout
+
+```
+unifi_native/inform.py      packet codec (AES-CBC/GCM, zlib, snappy)
+unifi_native/discovery.py   UDP 10001 discovery
+unifi_native/devcfg.py      config model -> system_cfg / mgmt_cfg
+unifi_native/controller.py  state machine, command queue, stats, API
+unifi_native/server.py      inform HTTP server, control socket, unifid
+unifi_native/cli.py         unifictl (service client / on-demand runtime)
+unifi_native/dhcp.py        dnsmasq for the management network
+unifi_native/store.py       SQLite state (/var/lib/unifi-native/state.db)
+unifi_native/sshutil.py     SSH helpers, SHA-512 crypt
+packaging/                  systemd units, example config
+tests/                      unit tests: python3 -m unittest discover -s tests
+```

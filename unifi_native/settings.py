@@ -1,0 +1,95 @@
+"""Controller settings (/etc/unifi-native/config.toml)."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field, fields
+
+DEFAULT_CONFIG = "/etc/unifi-native/config.toml"
+
+
+@dataclass
+class DHCPSettings:
+    enabled: bool = False
+    range_start: str = ""
+    range_end: str = ""
+    lease_time: str = "infinite"  # devices keep their IP while the controller is off
+    dns: bool = True               # answer "unifi" -> controller, forward the rest
+
+
+@dataclass
+class Settings:
+    # Address devices use to reach the controller. Empty: the address of
+    # `interface`, else the first non-loopback IPv4 address.
+    inform_host: str = ""
+    inform_port: int = 8080
+    listen: str = "0.0.0.0"
+    # Interface the devices live on (discovery probes, DHCP).
+    interface: str = ""
+    state_dir: str = "/var/lib/unifi-native"
+    socket: str = "/run/unifi-native/control.sock"
+    socket_group: str = ""          # group allowed to use the control socket
+    inform_interval: int = 10       # seconds between device informs
+    stats_interval: int = 60        # seconds between stored stat samples
+    stats_retention_days: int = 30
+    offline_after: int = 60         # seconds without inform => offline
+    log_level: str = "info"
+    dhcp: DHCPSettings = field(default_factory=DHCPSettings)
+
+    @property
+    def db_path(self) -> str:
+        return os.path.join(self.state_dir, "state.db")
+
+    @property
+    def lock_path(self) -> str:
+        return os.path.join(self.state_dir, "controller.lock")
+
+    @property
+    def firmware_dir(self) -> str:
+        return os.path.join(self.state_dir, "firmware")
+
+    def resolved_inform_host(self) -> str:
+        if self.inform_host:
+            return self.inform_host
+        addrs = interface_addresses(self.interface or None)
+        if not addrs:
+            raise RuntimeError("cannot determine inform_host; set it in the config file")
+        return addrs[0]
+
+    def inform_url(self) -> str:
+        return f"http://{self.resolved_inform_host()}:{self.inform_port}/inform"
+
+
+def interface_addresses(interface: str | None) -> list[str]:
+    import json
+    import subprocess
+    try:
+        out = subprocess.run(["ip", "-j", "-4", "addr", "show"] + (["dev", interface] if interface else []),
+                             capture_output=True, text=True, timeout=5).stdout
+        return [a["local"] for link in json.loads(out or "[]") if link.get("ifname") != "lo"
+                for a in link.get("addr_info", [])]
+    except Exception:
+        return []
+
+
+def load(path: str | None = None) -> Settings:
+    path = path or os.environ.get("UNIFI_NATIVE_CONFIG", DEFAULT_CONFIG)
+    data: dict = {}
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    s = Settings()
+    known = {f.name for f in fields(Settings)}
+    for k, v in data.items():
+        if k == "dhcp" and isinstance(v, dict):
+            s.dhcp = DHCPSettings(**{dk: dv for dk, dv in v.items() if dk in {f.name for f in fields(DHCPSettings)}})
+        elif k in known:
+            setattr(s, k, v)
+        else:
+            raise ValueError(f"{path}: unknown setting {k!r}")
+    if os.environ.get("UNIFI_NATIVE_STATE_DIR"):
+        s.state_dir = os.environ["UNIFI_NATIVE_STATE_DIR"]
+    if os.environ.get("UNIFI_NATIVE_SOCKET"):
+        s.socket = os.environ["UNIFI_NATIVE_SOCKET"]
+    return s

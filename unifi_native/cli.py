@@ -1,0 +1,653 @@
+"""unifictl: command line client.
+
+If the unifid service is running, requests go over its control socket.
+Otherwise (or with --mode on-demand) the controller runs inside this
+process for the duration of the command: it listens for informs, delivers
+queued changes and commands, refreshes device data, and exits.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import socket
+import sys
+import threading
+import time
+
+from . import __version__
+from .controller import APIError
+from .settings import load
+
+
+# ----------------------------------------------------------------------
+# backends
+# ----------------------------------------------------------------------
+class ServiceBackend:
+    mode = "service"
+
+    def __init__(self, path: str):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(path)
+        self.f = self.sock.makefile("rwb")
+        self.lock = threading.Lock()
+
+    def call(self, method: str, **params):
+        with self.lock:
+            self.f.write(json.dumps({"method": method, "params": params}).encode() + b"\n")
+            self.f.flush()
+            line = self.f.readline()
+        if not line:
+            raise APIError("service closed the connection")
+        resp = json.loads(line)
+        if not resp["ok"]:
+            raise APIError(resp["error"])
+        return resp["result"]
+
+    def close(self):
+        self.sock.close()
+
+
+class OnDemandBackend:
+    mode = "on-demand"
+
+    def __init__(self, settings):
+        from .server import Runtime, dispatch
+        self.rt = Runtime(settings, service=False)
+        self._dispatch = dispatch
+
+    def call(self, method: str, **params):
+        res = self._dispatch(self.rt.controller, method, params)
+        return json.loads(json.dumps(res, default=str))
+
+    def close(self):
+        self.rt.close()
+
+
+def connect(settings, mode: str):
+    if mode in ("auto", "service"):
+        try:
+            return ServiceBackend(settings.socket)
+        except FileNotFoundError:
+            if mode == "service":
+                raise APIError(f"service is not running (no {settings.socket})") from None
+        except ConnectionRefusedError:
+            if mode == "service":
+                raise APIError("service is not running (stale socket)") from None
+        except PermissionError:
+            raise APIError(f"permission denied on {settings.socket} (run as root or join its group)") from None
+    from .server import Busy
+    try:
+        return OnDemandBackend(settings)
+    except Busy as e:
+        raise APIError(f"{e}; is the service running? (use --mode service)") from None
+    except PermissionError as e:
+        raise APIError(f"{e.filename}: permission denied (on-demand mode needs root "
+                       f"or write access to {settings.state_dir})") from None
+
+
+# ----------------------------------------------------------------------
+# formatting
+# ----------------------------------------------------------------------
+def fmt_bytes(n) -> str:
+    if n is None:
+        return "-"
+    n = float(n)
+    for unit in ("B", "K", "M", "G", "T"):
+        if abs(n) < 1024 or unit == "T":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+
+
+def fmt_rate(bps) -> str:
+    if bps is None:
+        return "-"
+    for unit in ("bps", "Kbps", "Mbps", "Gbps"):
+        if bps < 1000 or unit == "Gbps":
+            return f"{bps:.0f}{unit}" if unit == "bps" else f"{bps:.1f}{unit}"
+        bps /= 1000
+
+
+def fmt_ago(ts) -> str:
+    if not ts:
+        return "never"
+    d = time.time() - ts
+    if d < 90:
+        return f"{d:.0f}s ago"
+    if d < 5400:
+        return f"{d / 60:.0f}m ago"
+    if d < 172800:
+        return f"{d / 3600:.0f}h ago"
+    return f"{d / 86400:.0f}d ago"
+
+
+def fmt_dur(s) -> str:
+    if s is None:
+        return "-"
+    s = int(s)
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    return f"{d}d{h:02d}h" if d else f"{h}h{m:02d}m" if h else f"{m}m{s:02d}s"
+
+
+def table(rows: list[list], header: list[str]) -> None:
+    rows = [["-" if c is None else str(c) for c in r] for r in rows]
+    w = [max(len(h), *(len(r[i]) for r in rows)) if rows else len(h) for i, h in enumerate(header)]
+    print("  ".join(h.ljust(w[i]) for i, h in enumerate(header)).rstrip())
+    for r in rows:
+        print("  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip())
+
+
+def parse_since(s: str) -> float:
+    units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+    if s[-1] in units:
+        return float(s[:-1]) * units[s[-1]]
+    return float(s)
+
+
+def parse_bool(s: str) -> bool:
+    if s.lower() in ("1", "on", "yes", "true", "enable", "enabled"):
+        return True
+    if s.lower() in ("0", "off", "no", "false", "disable", "disabled"):
+        return False
+    raise argparse.ArgumentTypeError(f"expected on/off, got {s!r}")
+
+
+def parse_value(s: str):
+    try:
+        return json.loads(s)
+    except ValueError:
+        return s
+
+
+# ----------------------------------------------------------------------
+# helpers that make on-demand mode behave like a live controller
+# ----------------------------------------------------------------------
+class App:
+    def __init__(self, args, be):
+        self.a = args
+        self.be = be
+
+    @property
+    def ondemand(self) -> bool:
+        return self.be.mode == "on-demand"
+
+    def note(self, msg: str) -> None:
+        if not self.a.json:
+            print(msg, file=sys.stderr)
+
+    def refresh(self, devices: list[dict]) -> None:
+        """On-demand: get a fresh inform from each adopted device."""
+        if not self.ondemand or self.a.cached:
+            return
+        targets = [d for d in devices if d["state"] == "adopted"]
+        if not targets:
+            return
+        self.note(f"on-demand: collecting fresh data from {len(targets)} device(s)...")
+        now = time.time()
+        results = {}
+
+        def one(d):
+            results[d["mac"]] = self.be.call("wait", device=d["mac"], timeout=self.a.timeout,
+                                             inform_after=now, kick=True)
+        th = [threading.Thread(target=one, args=(d,)) for d in targets]
+        for t in th:
+            t.start()
+        for t in th:
+            t.join()
+        for d in targets:
+            if not results.get(d["mac"], {}).get("ok"):
+                self.note(f"  {d['name'] or d['mac']}: no response, showing data from {fmt_ago(d['last_seen'])}")
+
+    def deliver(self, mac: str, what: str, timeout: float | None = None) -> bool:
+        """Wait until the device has received queued work."""
+        if self.a.no_wait and not self.ondemand:
+            self.note(f"{what}: queued")
+            return True
+        timeout = timeout or self.a.timeout
+        self.note(f"{what}: waiting for device {mac} (up to {timeout:.0f}s)...")
+        r = self.be.call("wait", device=mac, timeout=timeout, kick=True)
+        if r["ok"]:
+            self.note(f"{what}: done")
+            return True
+        if self.ondemand:
+            self.note(f"{what}: device did not confirm ({r['status']}); the change stays queued and will be "
+                      f"delivered the next time the controller runs")
+        else:
+            self.note(f"{what}: still {r['status']}; the service will keep trying")
+        return False
+
+    def out(self, data) -> bool:
+        if self.a.json:
+            print(json.dumps(data, indent=2, default=str))
+            return True
+        return False
+
+
+# ----------------------------------------------------------------------
+# commands
+# ----------------------------------------------------------------------
+def cmd_status(app: App):
+    st = app.be.call("status")
+    if app.out(st):
+        return
+    for k, v in st.items():
+        print(f"{k:18} {fmt_dur(v) if k == 'uptime' else v}")
+
+
+def _device_rows(devs):
+    return [[d["mac"], d["name"], d["model_display"] or d["model"], d["ip"], d["version"],
+             d["state"] + ("" if d["in_sync"] in (None, True) else "*"),
+             "online" if d["online"] else ("seen " + fmt_ago(d["last_discovered"]) if d["last_discovered"]
+                                           and not d["last_seen"] else "offline"),
+             fmt_dur(d["uptime"]) if d["online"] else "-"] for d in devs]
+
+
+def cmd_devices(app: App):
+    devs = app.be.call("devices")
+    if app.ondemand and not app.a.cached:
+        app.refresh(devs)
+        devs = app.be.call("devices")
+    if app.out(devs):
+        return
+    if not devs:
+        print("no devices known; try 'unifictl discover'")
+        return
+    table(_device_rows(devs), ["MAC", "NAME", "MODEL", "IP", "FIRMWARE", "STATE", "STATUS", "UPTIME"])
+    if any(d["in_sync"] is False for d in devs):
+        print("* configuration not yet applied")
+
+
+def cmd_discover(app: App):
+    devs = app.be.call("discover", timeout=app.a.wait)
+    if app.out(devs):
+        return
+    if not devs:
+        print("no devices answered")
+        return
+    table(_device_rows(devs), ["MAC", "NAME", "MODEL", "IP", "FIRMWARE", "STATE", "STATUS", "UPTIME"])
+    for d in devs:
+        if d["state"] == "pending":
+            print(f"\nadopt with: unifictl adopt {d['mac']}")
+            break
+
+
+def cmd_show(app: App):
+    d = app.be.call("device", device=app.a.device)
+    app.refresh([d])
+    d = app.be.call("device", device=app.a.device)
+    if app.out(d):
+        return
+    order = ["mac", "name", "hostname", "model_display", "model", "serial", "ip", "netmask", "version",
+             "state", "online", "uptime", "cpu", "mem", "ports", "total_max_power", "locating",
+             "in_sync", "cfgversion", "desired_cfgversion", "pending_commands", "inform_url",
+             "first_seen", "adopted_at", "provisioned_at", "last_seen", "last_discovered"]
+    for k in order:
+        v = d.get(k)
+        if k in ("first_seen", "adopted_at", "provisioned_at", "last_seen", "last_discovered"):
+            v = fmt_ago(v) if v else "-"
+        elif k == "uptime":
+            v = fmt_dur(v)
+        print(f"{k:20} {'-' if v is None else v}")
+    u = d.get("uplink")
+    if isinstance(u, dict):
+        print(f"{'uplink':20} port {u.get('port_idx')} {u.get('speed', '')}Mbps "
+              f"{'up' if u.get('up') else 'down'}")
+    elif u:
+        print(f"{'uplink':20} {u}")
+    if d.get("provision_error"):
+        print(f"{'provision_error':20} {d['provision_error']}")
+    for n in d.get("lldp") or []:
+        print(f"{'lldp neighbor':20} port {n.get('local_port_idx')}: {n.get('chassis_id')} "
+              f"{n.get('port_id', '')} {n.get('system_name', '')}")
+
+
+def cmd_ports(app: App):
+    d = app.be.call("device", device=app.a.device)
+    app.refresh([d])
+    ports = app.be.call("ports", device=app.a.device)
+    if app.out(ports):
+        return
+
+    def vl(p):
+        if p["native_vlan"] is None and not p["vlans"]:
+            return "-"
+        t = p["tagged"]
+        tag = "all" if t == "all" else "none" if t in ("none", [], None) else ",".join(map(str, t))
+        return f"{p['native_vlan']}/{tag}"
+
+    rows = []
+    for p in ports:
+        link = "disabled" if p["enabled"] is False else (
+            f"{p['speed']}{'FD' if p['full_duplex'] else 'HD'}" if p["up"] else "down")
+        poe = "-"
+        if p["poe_capable"]:
+            poe = p["poe_mode"] or "?"
+            if p["poe_enable"] and p["poe_power"] not in (None, "0.00"):
+                poe += f" {float(p['poe_power']):.1f}W"
+        rows.append([p["port"], p["name"], link + (" (uplink)" if p["uplink"] else ""), p["stp_state"], poe,
+                     vl(p), p["macs"], fmt_bytes(p["rx_bytes"]), fmt_bytes(p["tx_bytes"]),
+                     (p["rx_errors"] or 0) + (p["tx_errors"] or 0)])
+    table(rows, ["PORT", "NAME", "LINK", "STP", "POE", "VLAN(nat/tag)", "MACS", "RX", "TX", "ERR"])
+
+
+def cmd_clients(app: App):
+    if app.a.device:
+        d = app.be.call("device", device=app.a.device)
+        app.refresh([d])
+    else:
+        app.refresh(app.be.call("devices"))
+    rows = app.be.call("clients", device=app.a.device, max_age=app.a.max_age)
+    if not app.a.all:
+        rows = [r for r in rows if not r["uplink"]]
+    if app.out(rows):
+        return
+    table([[r["mac"], r["ip"], r["device"], r["port"], r["vlan"], fmt_ago(r["first_seen"]),
+            fmt_ago(r["last_seen"])] for r in rows],
+          ["MAC", "IP", "SWITCH", "PORT", "VLAN", "FIRST SEEN", "LAST SEEN"])
+    if not app.a.all:
+        print("(MACs learned on uplink ports hidden; use --all)", file=sys.stderr)
+
+
+def cmd_adopt(app: App):
+    r = app.be.call("adopt", device=app.a.device, username=app.a.username, password=app.a.password)
+    if app.a.json:
+        print(json.dumps(r, indent=2))
+    else:
+        print(f"adopting {r['mac']} -> {r['inform_url']}" + (f"  [{r['ssh']}]" if r.get("ssh") else ""))
+    app.deliver(r["mac"], "adopt", timeout=max(app.a.timeout, 120))
+
+
+def cmd_forget(app: App):
+    r = app.be.call("forget", device=app.a.device, reset=not app.a.keep_config)
+    if r.get("removed"):
+        print(f"{r['mac']} removed")
+        return
+    print(f"factory reset queued for {r['mac']}")
+    app.deliver(r["mac"], "forget")
+
+
+def _simple(method, label):
+    def run(app: App):
+        params = {"device": app.a.device}
+        if method == "locate":
+            params["on"] = not app.a.off
+        if method == "power_cycle":
+            params["port"] = app.a.port
+        if method == "clear_counters":
+            params["port"] = app.a.port
+        r = app.be.call(method, **params)
+        app.deliver(r["mac"], label)
+    return run
+
+
+def cmd_upgrade(app: App):
+    if bool(app.a.url) == bool(app.a.file):
+        raise APIError("give exactly one of --url or --file")
+    f = os.path.abspath(app.a.file) if app.a.file else None
+    r = app.be.call("upgrade", device=app.a.device, url=app.a.url, file=f)
+    app.deliver(r["mac"], "upgrade")
+    print("the device downloads and flashes the firmware, then reboots (several minutes)")
+
+
+def _apply(app: App, r: dict, what: str):
+    if app.a.json:
+        print(json.dumps(r, indent=2))
+    app.deliver(r["mac"], what)
+
+
+def cmd_port(app: App):
+    ch = {}
+    a = app.a
+    if a.name is not None:
+        ch["name"] = a.name
+    if a.enable is not None:
+        ch["enabled"] = a.enable
+    if a.poe is not None:
+        ch["poe"] = a.poe
+    if a.native_vlan is not None:
+        ch["native_vlan"] = None if a.native_vlan == "none" else int(a.native_vlan)
+    if a.tagged is not None:
+        ch["tagged"] = a.tagged if a.tagged in ("all", "none") else [int(x) for x in a.tagged.split(",") if x]
+    if a.isolation is not None:
+        ch["isolation"] = a.isolation
+    if a.speed is not None:
+        ch["speed"] = a.speed
+    if not ch:
+        raise APIError("nothing to change (see unifictl port --help)")
+    r = app.be.call("set_port", device=a.device, port=a.port, changes=ch)
+    _apply(app, r, f"port {a.port}")
+
+
+def cmd_vlan(app: App):
+    a = app.a
+    if a.action == "list":
+        cfg = app.be.call("get_config", device=a.device)
+        if app.out(cfg["vlans"]):
+            return
+        rows = []
+        for vid in sorted(cfg["vlans"], key=int):
+            untag, tag = [], []
+            for pidx, p in sorted(cfg["ports"].items(), key=lambda kv: int(kv[0])):
+                t = p.get("tagged", "all")
+                if p.get("native_vlan") == int(vid):
+                    untag.append(pidx)
+                elif t == "all" or (isinstance(t, list) and int(vid) in t):
+                    tag.append(pidx)
+            rows.append([vid, cfg["vlans"][vid].get("name", ""), ",".join(untag) or "-", ",".join(tag) or "-",
+                         "yes" if int(vid) == int(cfg.get("management_vlan", 1)) else ""])
+        table(rows, ["VLAN", "NAME", "UNTAGGED", "TAGGED", "MGMT"])
+        return
+    if a.vid is None:
+        raise APIError("give a VLAN id")
+    r = app.be.call("set_vlan", device=a.device, vlan=a.vid, name=a.name, remove=a.action == "remove")
+    _apply(app, r, f"vlan {a.vid}")
+
+
+def cmd_config(app: App):
+    a = app.a
+    if a.action == "show":
+        print(json.dumps(app.be.call("get_config", device=a.device), indent=2))
+    elif a.action == "set":
+        if not a.assignments:
+            raise APIError("give key=value pairs, e.g. stp.priority=4096 name=core")
+        r = None
+        for asg in a.assignments:
+            k, _, v = asg.partition("=")
+            r = app.be.call("set", device=a.device, key=k, value=parse_value(v))
+        _apply(app, r, "config")
+    elif a.action == "load":
+        data = json.load(sys.stdin if a.file in (None, "-") else open(a.file))
+        _apply(app, app.be.call("set_config", device=a.device, config=data), "config")
+    elif a.action == "provision":
+        _apply(app, app.be.call("provision", device=a.device), "provision")
+
+
+def cmd_raw(app: App):
+    d = app.be.call("device", device=app.a.device)
+    app.refresh([d])
+    print(json.dumps(app.be.call("raw", device=app.a.device), indent=2))
+
+
+def cmd_stats(app: App):
+    a = app.a
+    st = app.be.call("stats", device=a.device, port=a.port, since=parse_since(a.since))
+    if app.out(st):
+        return
+    dev = st["device"]
+    if dev:
+        cpu = [r["cpu"] for r in dev if r["cpu"] is not None]
+        mem = [r["mem"] for r in dev if r["mem"] is not None]
+        poe = [r["poe_budget_used"] for r in dev if r["poe_budget_used"] is not None]
+        print(f"{len(dev)} samples over {fmt_dur(dev[-1]['ts'] - dev[0]['ts'])}")
+        if cpu:
+            print(f"cpu  avg {sum(cpu) / len(cpu):.1f}%  max {max(cpu):.1f}%")
+        if mem:
+            print(f"mem  avg {sum(mem) / len(mem):.1f}%  max {max(mem):.1f}%")
+        if poe:
+            print(f"poe  avg {sum(poe) / len(poe):.1f}W  max {max(poe):.1f}W")
+        print()
+    by_port: dict[int, list] = {}
+    for r in st["ports"]:
+        by_port.setdefault(r["port"], []).append(r)
+    rows = []
+    for port, rs in sorted(by_port.items()):
+        rates_rx, rates_tx, err = [], [], 0
+        for a0, b0 in zip(rs, rs[1:]):
+            dt = b0["ts"] - a0["ts"]
+            if dt <= 0 or b0["rx_bytes"] is None or a0["rx_bytes"] is None:
+                continue
+            drx, dtx = b0["rx_bytes"] - a0["rx_bytes"], b0["tx_bytes"] - a0["tx_bytes"]
+            if drx < 0 or dtx < 0:
+                continue  # counter reset
+            rates_rx.append(drx * 8 / dt)
+            rates_tx.append(dtx * 8 / dt)
+            err += max(0, (b0["rx_errors"] + b0["tx_errors"]) - (a0["rx_errors"] + a0["tx_errors"]))
+        last = rs[-1]
+        up_pct = 100 * sum(r["up"] for r in rs) / len(rs)
+        rows.append([port, f"{up_pct:.0f}%",
+                     fmt_rate(sum(rates_rx) / len(rates_rx)) if rates_rx else "-",
+                     fmt_rate(max(rates_rx)) if rates_rx else "-",
+                     fmt_rate(sum(rates_tx) / len(rates_tx)) if rates_tx else "-",
+                     fmt_rate(max(rates_tx)) if rates_tx else "-",
+                     err, fmt_bytes(last["rx_bytes"]), fmt_bytes(last["tx_bytes"])])
+    if rows:
+        table(rows, ["PORT", "UP", "RX AVG", "RX PEAK", "TX AVG", "TX PEAK", "NEW ERR", "RX TOTAL", "TX TOTAL"])
+    else:
+        print("no samples in that window" + (" (statistics are recorded continuously only in service mode)"
+                                             if app.ondemand else ""))
+
+
+def cmd_events(app: App):
+    evs = app.be.call("events", limit=app.a.limit, device=app.a.device)
+    if app.out(evs):
+        return
+    for e in evs:
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(e['ts']))}  {e['mac'] or '-':17}  "
+              f"{e['kind']:12} {e['message'] or ''}")
+
+
+def cmd_ssh_creds(app: App):
+    r = app.be.call("ssh_creds", username=app.a.username, password=app.a.password)
+    if app.out(r):
+        return
+    print(f"username: {r['username']}\npassword: {r['password']}")
+    if app.a.username or app.a.password:
+        print("adopted devices are re-provisioned with the new credentials")
+
+
+# ----------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="unifictl", description="Manage UniFi devices without the UniFi controller.")
+    ap.add_argument("-V", "--version", action="version", version=__version__)
+    ap.add_argument("-c", "--config", help="config file (default /etc/unifi-native/config.toml)")
+    ap.add_argument("-m", "--mode", choices=["auto", "service", "on-demand"], default="auto",
+                    help="auto: use the service if it is running, else run on demand (default)")
+    ap.add_argument("-j", "--json", action="store_true", help="JSON output")
+    ap.add_argument("-t", "--timeout", type=float, default=60, help="seconds to wait for devices (default 60)")
+    ap.add_argument("--cached", action="store_true", help="on-demand: show stored data, do not contact devices")
+    ap.add_argument("--no-wait", action="store_true", help="service mode: return once a change is queued")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    sub = ap.add_subparsers(dest="command", metavar="COMMAND")
+
+    def add(name, fn, help_, dev=True, **kw):
+        p = sub.add_parser(name, help=help_, **kw)
+        if dev:
+            p.add_argument("device", help="MAC, IP, name or unique prefix")
+        p.set_defaults(fn=fn)
+        return p
+
+    add("status", cmd_status, "controller status", dev=False)
+    add("devices", cmd_devices, "list known devices", dev=False, aliases=["ls"])
+    p = add("discover", cmd_discover, "scan the network for UniFi devices", dev=False)
+    p.add_argument("-w", "--wait", type=float, default=12,
+                   help="seconds to listen (default 12; devices announce themselves every ~10s)")
+    add("show", cmd_show, "device details")
+    add("ports", cmd_ports, "port status table")
+    p = add("clients", cmd_clients, "MAC addresses learned on switch ports", dev=False)
+    p.add_argument("device", nargs="?")
+    p.add_argument("-a", "--all", action="store_true", help="include MACs learned on uplink ports")
+    p.add_argument("--max-age", type=int, default=300, help="only clients seen in the last N seconds")
+    p = add("adopt", cmd_adopt, "adopt a device (MAC, IP, or name)")
+    p.add_argument("-u", "--username", default="ubnt", help="current SSH user (default ubnt)")
+    p.add_argument("-p", "--password", default="ubnt", help="current SSH password (default ubnt)")
+    p = add("forget", cmd_forget, "factory-reset a device and remove it")
+    p.add_argument("--keep-config", action="store_true", help="only remove it from the controller")
+    p = add("locate", _simple("locate", "locate"), "flash the device LEDs")
+    p.add_argument("--off", action="store_true")
+    add("reboot", _simple("reboot", "reboot"), "reboot a device")
+    p = add("power-cycle", _simple("power_cycle", "power-cycle"), "power-cycle PoE on a port")
+    p.add_argument("port", type=int)
+    p = add("clear-counters", _simple("clear_counters", "clear-counters"), "reset port counters")
+    p.add_argument("port", type=int, nargs="?")
+    p = add("upgrade", cmd_upgrade, "upgrade firmware")
+    p.add_argument("--url", help="firmware URL the device can download")
+    p.add_argument("--file", help="local firmware file; served by the controller")
+
+    p = add("port", cmd_port, "change port settings")
+    p.add_argument("port", type=int)
+    p.add_argument("--name")
+    p.add_argument("--enable", dest="enable", action="store_true", default=None)
+    p.add_argument("--disable", dest="enable", action="store_false")
+    p.add_argument("--poe", choices=["auto", "off", "pasv24", "passthrough"])
+    p.add_argument("--native-vlan", help="untagged VLAN id, or 'none'")
+    p.add_argument("--tagged", help="'all', 'none' or a comma list of VLAN ids")
+    p.add_argument("--isolation", type=parse_bool, metavar="on|off")
+    p.add_argument("--speed", help="auto or e.g. 1000-full, 100-full, 10-half")
+
+    p = add("vlan", cmd_vlan, "list/add/remove VLANs", dev=False)
+    p.add_argument("action", choices=["list", "add", "remove"])
+    p.add_argument("device")
+    p.add_argument("vid", type=int, nargs="?")
+    p.add_argument("--name")
+
+    p = add("config", cmd_config, "show/set/load device configuration", dev=False)
+    p.add_argument("action", choices=["show", "set", "load", "provision"])
+    p.add_argument("device")
+    p.add_argument("assignments", nargs="*", help="set: key=value (dotted keys, JSON values)")
+    p.add_argument("-f", "--file", help="load: JSON file (default stdin)")
+
+    add("raw", cmd_raw, "dump the device's last inform payload")
+    p = add("stats", cmd_stats, "traffic and resource statistics")
+    p.add_argument("--port", type=int)
+    p.add_argument("--since", default="1h", help="window, e.g. 30m, 6h, 7d (default 1h)")
+    p = add("events", cmd_events, "event log", dev=False)
+    p.add_argument("device", nargs="?")
+    p.add_argument("-n", "--limit", type=int, default=50)
+    p = add("ssh-creds", cmd_ssh_creds, "show or change the SSH login pushed to devices", dev=False)
+    p.add_argument("--username")
+    p.add_argument("--password")
+    return ap
+
+
+def main(argv=None) -> int:
+    ap = build_parser()
+    a = ap.parse_args(argv)
+    if not getattr(a, "fn", None):
+        ap.print_help()
+        return 2
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.WARNING,
+                        format="%(levelname)s %(message)s")
+    try:
+        settings = load(a.config)
+        be = connect(settings, a.mode)
+    except (APIError, ValueError, OSError) as e:
+        print(f"unifictl: {e}", file=sys.stderr)
+        return 1
+    try:
+        a.fn(App(a, be))
+        return 0
+    except APIError as e:
+        print(f"unifictl: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        be.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

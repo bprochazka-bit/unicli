@@ -1,0 +1,249 @@
+"""Runtime shared by service and on-demand modes, the inform HTTP server,
+the control socket, and the service daemon entry point (unifid)."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import grp
+import http.server
+import json
+import logging
+import os
+import signal
+import socket
+import socketserver
+import threading
+import time
+
+from . import __version__, dhcp, inform
+from .controller import APIError, Controller
+from .settings import Settings, load
+from .store import Store
+
+log = logging.getLogger("unifi_native")
+
+
+class Busy(Exception):
+    pass
+
+
+# ----------------------------------------------------------------------
+# inform HTTP server
+# ----------------------------------------------------------------------
+class _InformHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "unifi-native/" + __version__
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # route to logging
+        log.debug("http %s " + fmt, self.client_address[0], *args)
+
+    def _reply(self, code: int, body: bytes = b"", ctype: str = "application/x-binary"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path.split("?")[0] != "/inform":
+            return self._reply(404)
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            if not 0 < n <= 4 * 1024 * 1024:
+                return self._reply(400)
+            raw = self.rfile.read(n)
+            resp = self.server.controller.handle_inform(raw, self.client_address[0])
+        except inform.InformError as e:
+            log.warning("bad inform from %s: %s", self.client_address[0], e)
+            return self._reply(400)
+        except Exception:
+            log.exception("inform handling failed")
+            return self._reply(500)
+        if resp is None:
+            return self._reply(404)
+        self._reply(200, resp)
+
+    def do_GET(self):
+        # firmware files for "upgrade --file"
+        if self.path.startswith("/firmware/"):
+            name = os.path.basename(self.path[len("/firmware/"):])
+            path = os.path.join(self.server.controller.s.firmware_dir, name)
+            if name and os.path.isfile(path):
+                size = os.path.getsize(path)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                with open(path, "rb") as f:
+                    while chunk := f.read(65536):
+                        self.wfile.write(chunk)
+                return
+        self._reply(404)
+
+
+class InformServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, controller: Controller):
+        self.controller = controller
+        super().__init__(addr, _InformHandler)
+
+
+# ----------------------------------------------------------------------
+# runtime: lock + store + controller + inform server + discovery
+# ----------------------------------------------------------------------
+class Runtime:
+    def __init__(self, settings: Settings, service: bool):
+        self.s = settings
+        os.makedirs(settings.state_dir, mode=0o700, exist_ok=True)
+        self._lockf = open(settings.lock_path, "a+")
+        try:
+            fcntl.flock(self._lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self._lockf.close()
+            raise Busy("another controller instance owns " + settings.state_dir) from None
+        self._lockf.seek(0)
+        self._lockf.truncate()
+        self._lockf.write(f"{os.getpid()} {'service' if service else 'on-demand'}\n")
+        self._lockf.flush()
+        self.store = Store(settings.db_path)
+        self.controller = Controller(settings, self.store, service=service)
+        try:
+            self.http = InformServer((settings.listen, settings.inform_port), self.controller)
+        except OSError as e:
+            self.store.close()
+            self._lockf.close()
+            raise Busy(f"cannot listen on port {settings.inform_port}: {e.strerror}") from None
+        self._http_thread = threading.Thread(target=self.http.serve_forever, name="inform", daemon=True)
+        self._http_thread.start()
+        if not self.controller.start_discovery():
+            log.warning("discovery port 10001 busy; passive discovery disabled")
+
+    def close(self) -> None:
+        self.controller.stop()
+        self.http.shutdown()
+        self.http.server_close()
+        self.store.close()
+        self._lockf.close()
+
+
+# ----------------------------------------------------------------------
+# control socket
+# ----------------------------------------------------------------------
+def dispatch(ctl: Controller, method: str, params: dict):
+    fn = getattr(ctl, "api_" + method.replace("-", "_"), None)
+    if fn is None:
+        raise APIError(f"unknown method {method}")
+    return fn(**params)
+
+
+class _ControlHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        for line in self.rfile:
+            try:
+                req = json.loads(line)
+                result = dispatch(self.server.controller, req["method"], req.get("params") or {})
+                resp = {"ok": True, "result": result}
+            except (APIError, TypeError, ValueError, KeyError) as e:
+                resp = {"ok": False, "error": str(e)}
+            except Exception as e:  # noqa: BLE001
+                log.exception("control request failed")
+                resp = {"ok": False, "error": f"internal error: {e}"}
+            self.wfile.write(json.dumps(resp, default=str).encode() + b"\n")
+            self.wfile.flush()
+
+
+class ControlServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, path: str, controller: Controller, group: str = ""):
+        self.controller = controller
+        os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+        if os.path.exists(path):
+            os.unlink(path)
+        super().__init__(path, _ControlHandler)
+        if group:
+            os.chown(path, -1, grp.getgrnam(group).gr_gid)
+            os.chmod(path, 0o660)
+        else:
+            os.chmod(path, 0o600)
+
+
+# ----------------------------------------------------------------------
+# service daemon
+# ----------------------------------------------------------------------
+def setup_logging(level: str) -> None:
+    logging.basicConfig(level=getattr(logging, level.upper(), logging.INFO),
+                        format="%(asctime)s %(levelname)s %(message)s" if os.isatty(2)
+                        else "%(levelname)s %(message)s")
+
+
+def run_service(settings: Settings) -> int:
+    try:
+        rt = Runtime(settings, service=True)
+    except Busy as e:
+        log.error("%s", e)
+        return 1
+    ctl = rt.controller
+    ctrl = ControlServer(settings.socket, ctl, settings.socket_group)
+    threading.Thread(target=ctrl.serve_forever, name="control", daemon=True).start()
+    dnsmasq = dhcp.DnsmasqSupervisor(settings) if settings.dhcp.enabled else None
+    if dnsmasq:
+        dnsmasq.start()
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    log.info("unifi-native %s service started; inform URL %s, control socket %s",
+             __version__, settings.inform_url(), settings.socket)
+    ctl.store.event(None, "controller", "service started")
+    last_probe = 0.0
+    while not stop.wait(5):
+        try:
+            ctl.maintenance()
+            if dnsmasq:
+                dnsmasq.check()
+            if ctl.listener and time.time() - last_probe > 60:
+                ctl.listener.probe()  # keeps discovery data fresh
+                last_probe = time.time()
+        except Exception:
+            log.exception("maintenance failed")
+    log.info("stopping")
+    ctl.store.event(None, "controller", "service stopped")
+    if dnsmasq:
+        dnsmasq.stop()
+    ctrl.shutdown()
+    ctrl.server_close()
+    try:
+        os.unlink(settings.socket)
+    except OSError:
+        pass
+    rt.close()
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="unifid", description="unifi-native controller service")
+    ap.add_argument("-c", "--config", help="config file (default /etc/unifi-native/config.toml)")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("run", help="run the controller service (default)")
+    sub.add_parser("dhcp", help="run only the management-network DHCP/DNS server")
+    sub.add_parser("check-config", help="validate the config file and print effective settings")
+    a = ap.parse_args(argv)
+    settings = load(a.config)
+    setup_logging("debug" if a.verbose else settings.log_level)
+    if a.cmd == "check-config":
+        from dataclasses import asdict
+        print(json.dumps(asdict(settings), indent=2))
+        print("inform URL:", settings.inform_url())
+        return 0
+    if a.cmd == "dhcp":
+        return dhcp.run_foreground(settings)
+    return run_service(settings)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
