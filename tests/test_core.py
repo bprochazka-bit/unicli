@@ -525,6 +525,7 @@ class DriverTest(unittest.TestCase):
         from unicli.controller import APIError
         Fake = self.fake_driver()
         ctl = self.controller(("unifi", "fake"))
+        ctl.drivers["unifi"].discover = lambda timeout: None  # no real devices on the test's network
         found = ctl.api_discover(0.1)
         self.assertEqual([(d["mac"], d["driver"], d["state"]) for d in found], [(self.MAC, "fake", "pending")])
         ctl.api_adopt(self.MAC)
@@ -635,15 +636,15 @@ class FakeEAP:
         return [{"ssidname": s["ssidname"], "band": r, "vlan": int(bool(self.vlan.get((s["ssidname"], r)))),
                  "vlan_id": self.vlan.get((s["ssidname"], r), 0)} for r in (0, 1) for s in self.rows[r]]
 
-    def ssid_insert(self, r, row, index):
+    def ssid_insert(self, r, row, index=0):
         self.writes.append(("insert", r, row["ssidname"]))
         self.rows[r].append({**row, "key": max(x["key"] for x in self.rows[r]) + 1})
 
-    def ssid_update(self, r, row, index):
+    def ssid_update(self, r, old, row, index):
         self.writes.append(("update", r, row["ssidname"]))
         self.rows[r][index] = row
 
-    def ssid_remove(self, r, key):
+    def ssid_remove(self, r, key, index):
         self.writes.append(("remove", r, key))
         self.rows[r] = [x for x in self.rows[r] if x["key"] != key]
 
@@ -690,6 +691,10 @@ class FakeOPNsense:
         if path in ("diagnostics/system/systemTime", "diagnostics/system/systemResources",
                     "diagnostics/traffic/interface"):
             return {}
+        if path == "diagnostics/interface/get_interface_statistics":
+            return {"statistics": {"[WLAN] (igc1) / x": {"name": "igc1", "network": "<Link#4>",
+                                                          "received-packets": 10, "sent-packets": 20,
+                                                          "received-bytes": 1000, "sent-bytes": 2000}}}
         if path == "diagnostics/interface/getArp":
             return []
         raise AssertionError(path)
@@ -1167,3 +1172,28 @@ class OPNsenseAssignmentAPITest(unittest.TestCase):
             o.unassign("igc1")
         o.unassign("vlan0.99")
         self.assertNotIn("opt9", [r["identifier"] for r in o.rows_])
+
+
+class EAPWireFormatTest(unittest.TestCase):
+    """SSID list edits go out as the AP's own web page sends them (captured)."""
+
+    def test_insert_and_update(self):
+        from unicli.drivers.omada_eap.client import EAPClient
+        c = object.__new__(EAPClient)
+        sent = []
+        c.call = lambda name, **kw: sent.append((name, kw))
+        c.ssid_insert(0, {"ssidname": "t", "ssidbcast": 1, "guest": 0, "psk_key": "x" * 8,
+                          "psk_version": 2, "psk_cipher": 3, "psk_key_update": 0})
+        stored = {"key": 4, "ssidname": "t", "ssidbcast": 1, "guest": 0, "limit": False, "securityMode": 3,
+                  "psk_version": 2, "psk_cipher": 3, "psk_key": "x" * 8, "psk_key_update": 0, "wpa_version": 0}
+        c.ssid_update(1, stored, {**stored, "ssidbcast": 0}, 3)
+        c.ssid_remove(0, 4, 3)
+        (_, ins), (_, upd), (_, rem) = sent
+        self.assertEqual(rem, {"operation": "remove", "key": 4, "index": 3, "radioID": 0})
+        self.assertEqual({k: ins[k] for k in ("operation", "key", "index", "old", "radioID")},
+                         {"operation": "insert", "key": "add", "index": 0, "old": "add", "radioID": 0})
+        new = json.loads(ins["new"])
+        self.assertTrue(all(isinstance(v, str) for v in new.values()), new)  # numbers crash the AP
+        self.assertEqual((new["securityMode"], new["radioID"], new["limit"], new["psk_key"]), ("3", "0", "", "x" * 8))
+        self.assertEqual((upd["key"], json.loads(upd["old"])["key"], json.loads(upd["new"])["ssidbcast"],
+                          json.loads(upd["new"])["radioID"]), (4, 4, "0", "1"))

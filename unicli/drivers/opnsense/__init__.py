@@ -49,7 +49,17 @@ def _speed(media: str) -> int | None:
 
 
 def _ifdescr(name: str) -> str:
-    return MARK + "_" + re.sub(r"[^a-z0-9_]", "", name.lower().replace(" ", "_").replace("-", "_"))[:20]
+    base = re.sub(r"[^a-z0-9_]", "", name.lower().replace(" ", "_").replace("-", "_"))
+    base = re.sub(rf"^{MARK}_?", "", base) or "net"  # no unicli_unicli_...
+    return MARK + "_" + base[:20]
+
+
+def _vlan_rows(api) -> list[dict]:
+    """VLAN devices; 26.7 shows vlanif as "vlan01 [description]"."""
+    rows = api.rows("interfaces/vlan_settings/searchItem")
+    for v in rows:
+        v["vlanif"] = str(v.get("vlanif") or "").split(" [", 1)[0].strip()
+    return rows
 
 
 class OPNsenseDriver(PushDriver):
@@ -113,12 +123,24 @@ class OPNsenseDriver(PushDriver):
         res = api.call("diagnostics/system/systemResources").get("memory", {})
         ifaces = api.rows("interfaces/overview/interfacesInfo")
         traffic = api.call("diagnostics/traffic/interface").get("interfaces", {})
-        vlans = api.rows("interfaces/vlan_settings/searchItem")
+        vlans = _vlan_rows(api)
         ranges = [r for r in api.rows("dnsmasq/settings/searchRange") if r.get("description", "").startswith(MARK)]
         listen = [k for k, v in api.call("dnsmasq/settings/get")["dnsmasq"]["interface"].items() if v.get("selected")]
         rules = [r for r in api.rows("firewall/filter/searchRule") if r.get("description", "").startswith(MARK)]
         arp = api.call("diagnostics/interface/getArp")
         by_dev = {t.get("device"): t for t in traffic.values()}
+        # per-NIC counters: 26.7's traffic API lists only assigned, enabled
+        # interfaces (so not bridge members); interface statistics list all
+        try:
+            nic = {v.get("name"): v for v in
+                   api.call("diagnostics/interface/get_interface_statistics").get("statistics", {}).values()
+                   if v.get("name") and "Link#" in str(v.get("network", ""))}
+        except OPNsenseError:
+            nic = {}
+        for dev_, v in nic.items():
+            by_dev[dev_] = {"bytes received": v.get("received-bytes"), "bytes transmitted": v.get("sent-bytes"),
+                            "packets received": v.get("received-packets"),
+                            "packets transmitted": v.get("sent-packets")}
         fdb = None  # bridge MAC tables need SSH; retried every 10 minutes after a failure
         if time.time() - self._fdb_fail.get(dev["ip"], 0) > 600:
             try:
@@ -246,7 +268,7 @@ class OPNsenseDriver(PushDriver):
             raise OPNsenseError("no trunk port set: unicli config set ROUTER trunk=<port>")
         api = self.api(dev["ip"])
         # 1. VLAN devices
-        vlans = api.rows("interfaces/vlan_settings/searchItem")
+        vlans = _vlan_rows(api)
         added = False
         for vid, n in nets.items():
             if not any(v["if"] == trunk and str(v["tag"]) == vid for v in vlans):
@@ -255,7 +277,7 @@ class OPNsenseDriver(PushDriver):
                 added = True
         if added:
             api.change("interfaces/vlan_settings/reconfigure")
-            vlans = api.rows("interfaces/vlan_settings/searchItem")
+            vlans = _vlan_rows(api)
         vdev = {vid: next(v["vlanif"] for v in vlans if v["if"] == trunk and str(v["tag"]) == vid) for vid in nets}
         # 2. assignment and address
         ifaces = api.rows("interfaces/overview/interfacesInfo")

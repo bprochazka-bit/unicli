@@ -197,12 +197,11 @@ class OmadaEAPDriver(PushDriver):
                 if not want["passphrase"]:
                     raise EAPError(f"SSID {name!r} does not exist on the {BAND_NAME[radio]} band; "
                                    "give a passphrase to create it")
-                tmpl = dict(rows[radio][0]) if rows[radio] else {}
-                row = {k: v for k, v in tmpl.items() if k != "key"}
-                row.update(ssidname=name, ssidbcast=bcast, guest=0, portal=0, securityMode=3,
-                           psk_version=row.get("psk_version", 2), psk_cipher=row.get("psk_cipher", 3),
-                           psk_key=want["passphrase"], psk_key_update=0, vlanid=0, limit="false")
-                c.ssid_insert(radio, row, len(rows[radio]))
+                tmpl = next((r for r in rows[radio] if int(r.get("securityMode", 0)) == 3), {})
+                row = {"ssidname": name, "ssidbcast": bcast, "guest": 0, "psk_key": want["passphrase"],
+                       "psk_version": tmpl.get("psk_version", 2), "psk_cipher": tmpl.get("psk_cipher", 3),
+                       "psk_key_update": 0}
+                c.ssid_insert(radio, row)
                 created.add((name, radio))
             else:
                 changes = {}
@@ -212,14 +211,15 @@ class OmadaEAPDriver(PushDriver):
                     changes["ssidbcast"] = bcast
                 if changes:
                     idx = rows[radio].index(cur)
-                    c.ssid_update(radio, {**cur, **changes}, idx)
+                    c.ssid_update(radio, cur, {**cur, **changes}, idx)
                 if (name, radio) not in created:
                     moved.add((name, radio))
         # 2. SSIDs created by unicli that left the site networks
         for (name, radio) in sorted(created - set(plan)):
-            cur = next((s for s in c.ssids(radio) if s["ssidname"] == name), None)
+            now = c.ssids(radio)
+            cur = next((s for s in now if s["ssidname"] == name), None)
             if cur is not None:
-                c.ssid_remove(radio, cur["key"])
+                c.ssid_remove(radio, cur["key"], now.index(cur))
             created.discard((name, radio))
         self.store.set_setting(f"eap_owned:{mac}", {"created": sorted(created), "moved": sorted(moved)})
         # 3. VLANs, all SSIDs in one request (as the VLAN page does)

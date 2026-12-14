@@ -8,8 +8,10 @@ The web interface is a single page that calls /data/<name>.json:
     answered with a 404 page.
   * reads: GET or POST with operation=read (forms) or operation=load
     (lists); radio-specific data take radioID (0 = 2.4 GHz, 1 = 5 GHz).
-  * list edits: operation=insert (key=add) / update (key=<key>, index) /
-    remove, with radioID, posted form-encoded with every field of the row.
+  * list edits: operation=insert (key=add, index=0, old=add, new=<row JSON>,
+    all values strings) / update (key, index, old=<row JSON>, new=<row
+    JSON>) / remove (key, index), with radioID, form-encoded as the page
+    sends them.
   * an expired session answers {"success": true, "timeout": true}.
 """
 
@@ -135,14 +137,45 @@ class EAPClient:
         return self.load("status.client.user")
 
     # -- writes ------------------------------------------------------------
-    def ssid_update(self, radio: int, row: dict, index: int) -> None:
-        self.call("wireless.ssids", operation="update", index=index, radioID=radio, **row)
+    # List edits as the web interface's grid editor makes them (captured
+    # from the EAP670's own page): the row goes as JSON in "new", built like
+    # jQuery's serializeArray() -- only the form's live inputs, every value a
+    # string, radioID included -- and the stored row in "old".  Numbers or
+    # booleans in "new" crash the AP's web server.
+    FORM = ("ssidname", "ssidbcast", "securityMode", "radioID", "psk_version", "psk_cipher", "psk_key",
+            "psk_key_update", "wpa_version", "acct_enable", "guest", "limit", "limit_download_unit",
+            "limit_upload_unit")
 
-    def ssid_insert(self, radio: int, row: dict, index: int) -> None:
-        self.call("wireless.ssids", operation="insert", index=index, radioID=radio, **{**row, "key": "add"})
+    @classmethod
+    def form_row(cls, radio: int, row: dict) -> str:
+        """A WPA-Personal SSID as the add/edit form serialises it."""
+        def text(v):
+            if v is True:
+                return "1"
+            if v is False or v is None:
+                return ""
+            return str(v)
+        out = {"ssidname": text(row["ssidname"]), "ssidbcast": text(row.get("ssidbcast", 1)),
+               "securityMode": "3", "radioID": str(radio),
+               "psk_version": text(row.get("psk_version", 2)), "psk_cipher": text(row.get("psk_cipher", 3)),
+               "psk_key": text(row["psk_key"]), "psk_key_update": text(row.get("psk_key_update", 0)),
+               "wpa_version": text(row.get("wpa_version") or 3), "acct_enable": text(row.get("acct_enable", 0)),
+               "guest": text(row.get("guest", 0)), "limit": text(row.get("limit") or False),
+               "limit_download_unit": text(row.get("limit_download_unit") or 1),
+               "limit_upload_unit": text(row.get("limit_upload_unit") or 1)}
+        return json.dumps({k: out[k] for k in cls.FORM}, separators=(",", ":"))
 
-    def ssid_remove(self, radio: int, key) -> None:
-        self.call("wireless.ssids", operation="remove", key=key, radioID=radio)
+    def ssid_update(self, radio: int, old: dict, new: dict, index: int) -> None:
+        self.call("wireless.ssids", operation="update", key=old["key"], index=index, radioID=radio,
+                  old=json.dumps(old, separators=(",", ":")), new=self.form_row(radio, new))
+
+    def ssid_insert(self, radio: int, row: dict, index: int = 0) -> None:
+        self.call("wireless.ssids", operation="insert", key="add", index=0, radioID=radio,
+                  old="add", new=self.form_row(radio, row))
+
+    def ssid_remove(self, radio: int, key, index: int) -> None:
+        # captured: operation=remove&key=4&index=3&radioID=0
+        self.call("wireless.ssids", operation="remove", key=key, index=index, radioID=radio)
 
     def locate(self, on: bool) -> None:
         self.call("led.locate", operation="write", locate="true" if on else "false")
