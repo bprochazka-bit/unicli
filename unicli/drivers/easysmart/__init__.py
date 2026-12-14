@@ -44,6 +44,8 @@ class EasySmartDriver(PushDriver):
     title = "TP-Link Easy Smart switch"
     site_role = "switch"
     capabilities = frozenset({"vlans", "reboot", "static_ip"})
+    template_keys = ("vlans", "management_vlan")  # STP, LLDP, SNMP, ... are left as they are
+    template_port_keys = ("native_vlan", "tagged")
     poe_modes: tuple = ()
     max_lags = 0
     default_login = ("admin", "admin")

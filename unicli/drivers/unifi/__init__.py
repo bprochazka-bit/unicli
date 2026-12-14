@@ -411,7 +411,7 @@ class UniFiDriver(Driver):
         if state == "adopted" and not dev.get("desired_cfg"):
             if "port_table" not in self.raw(dev):
                 return self._noop()  # wait for a full inform before provisioning
-            store.upsert_device(mac, desired_cfg=json.dumps(self.default_config(dev)))
+            store.upsert_device(mac, desired_cfg=json.dumps(ctl.initial_config(dev, self.default_config(dev))))
             dev = store.get_device(mac)
 
         if state != "adopted":

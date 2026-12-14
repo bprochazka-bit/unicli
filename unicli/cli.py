@@ -592,13 +592,92 @@ def cmd_clients(app: App):
 
 
 def cmd_adopt(app: App):
-    r = app.be.call("adopt", device=app.a.device, username=app.a.username, password=app.a.password,
-                    driver=app.a.driver)
-    if r.get("inform_url"):
-        app.note(f"adopting {r['mac']} -> {r['inform_url']}" + (f"  [{r['ssh']}]" if r.get("ssh") else ""))
-    else:
-        app.note(f"adopted {r['mac']}" + (f"; {r['note']}" if r.get("note") else ""))
-    app.finish(r, "adopt", timeout=max(app.a.timeout, 120))
+    """Adopt one or more devices; every adoption is started before waiting."""
+    started = []
+    for dev in app.a.device:
+        try:
+            r = app.be.call("adopt", device=dev, username=app.a.username, password=app.a.password,
+                            driver=app.a.driver, template=app.a.template)
+        except APIError as e:
+            if len(app.a.device) == 1:
+                raise
+            print(f"unicli: {dev}: {e}", file=sys.stderr)
+            app.rc = 1
+            continue
+        if r.get("inform_url"):
+            app.note(f"adopting {r['mac']} -> {r['inform_url']}" + (f"  [{r['ssh']}]" if r.get("ssh") else ""))
+        else:
+            app.note(f"adopted {r['mac']}" + (f"; {r['note']}" if r.get("note") else ""))
+        if r.get("template_applied"):
+            app.note(f"{r['mac']}: template {r['template_applied']} applied" +
+                     "".join(f"\n  warning: {w}" for w in r.get("warnings") or []))
+        elif r.get("template_error"):
+            print(f"unicli: {r['mac']}: template not applied: {r['template_error']}", file=sys.stderr)
+            app.rc = 1
+        elif r.get("template"):
+            app.note(f"{r['mac']}: template {r['template']} will be applied once the device reports its ports")
+        started.append(r)
+    for r in started:
+        app.finish(r, "adopt", timeout=max(app.a.timeout, 120))
+
+
+def cmd_template(app: App):
+    a = app.a
+    if a.action == "list":
+        ts = app.be.call("templates")
+        if app.out(ts):
+            return
+        rows = []
+        for name, t in ts.items():
+            ports = t["config"].get("ports") or {}
+            vl = ",".join(sorted(t["config"].get("vlans") or {}, key=int)) or "-"
+            rows.append([name, t.get("name") or "-", t.get("model") or "-", vl, len(ports),
+                         len(t["pending"]) or "", t["description"]])
+        table(rows, ["TEMPLATE", "NAMES", "SAVED FROM", "VLANS", "PORT RULES", "PENDING", "DESCRIPTION"])
+        return
+    if not a.name:
+        raise APIError(f"template {a.action} needs a template name")
+    if a.action == "show":
+        print(json.dumps(app.be.call("template_get", name=a.name), indent=2))
+    elif a.action == "save":
+        if not a.device:
+            raise APIError("template save NAME DEVICE")
+        r = app.be.call("template_save", name=a.name, device=a.device, description=a.description,
+                        name_pattern=a.names)
+        if not app.out(r):
+            print(f"template {a.name} saved ({len(r['config'].get('ports') or {})} port rules); "
+                  f"see it with: unicli template show {a.name}")
+    elif a.action == "load":
+        try:
+            if a.file in (None, "-"):
+                data = json.load(sys.stdin)
+            else:
+                with open(a.file) as f:
+                    data = json.load(f)
+        except ValueError as e:
+            raise APIError(f"template is not valid JSON: {e}") from None
+        if a.description is not None:
+            data["description"] = a.description
+        if a.names is not None:
+            data["name"] = a.names
+        r = app.be.call("template_set", name=a.name, template=data)
+        if not app.out(r):
+            print(f"template {a.name} saved")
+    elif a.action == "remove":
+        r = app.be.call("template_remove", name=a.name)
+        if not app.out(r):
+            print(f"template {a.name} removed")
+    elif a.action == "apply":
+        if not a.device:
+            raise APIError("template apply NAME DEVICE...")
+        for dev in [a.device] + a.more:
+            r = app.be.call("template_apply", name=a.name, device=dev, dry_run=a.dry_run)
+            for w in r.get("warnings") or []:
+                app.note(f"{dev}: warning: {w}")
+            if a.dry_run:
+                print(json.dumps(r["config"], indent=2))
+                continue
+            _apply(app, r, "template")
 
 
 def cmd_forget(app: App):
@@ -1015,7 +1094,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("device", nargs="?", help="MAC, IP, name or unique prefix (default: all)")
     p.add_argument("-a", "--all", action="store_true", help="include MACs learned on uplink ports")
     p.add_argument("--max-age", type=int, default=300, help="only clients seen in the last N seconds")
-    p = add("adopt", cmd_adopt, "adopt a device (MAC, IP, or name)")
+    p = add("adopt", cmd_adopt, "adopt devices (MAC, IP, or name)", dev=False)
+    p.add_argument("device", nargs="+", help="MAC, IP, name or unique prefix (several allowed)")
+    p.add_argument("-t", "--template", help="apply this template once adopted (see 'unicli template')")
     p.add_argument("-u", "--username", help="current SSH user (default: the factory login, ubnt for UniFi)")
     p.add_argument("-p", "--password", help="current SSH password (default: the factory login)")
     p.add_argument("--driver", help="driver for a device not seen yet, given by IP (default unifi; "
@@ -1113,6 +1194,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("action", choices=["list", "add", "remove"], help="what to do")
     p.add_argument("a", nargs="?", default="", help="DEVICE:PORT (device 'controller' is this host)")
     p.add_argument("b", nargs="?", help="add: the other end, DEVICE:PORT")
+
+    p = add("template", cmd_template, "switch templates: one configuration for many switches", dev=False)
+    p.add_argument("action", choices=["list", "show", "save", "load", "apply", "remove"], help="what to do")
+    p.add_argument("name", nargs="?", help="template name")
+    p.add_argument("device", nargs="?", help="save: the switch to copy; apply: the switch to change")
+    p.add_argument("more", nargs="*", help="apply: more switches")
+    p.add_argument("-d", "--description", help="save/load: a description")
+    p.add_argument("--names", help="save/load: name pattern for adopted switches, e.g. wg-sw-{n} "
+                                   "({n} = next free number, {mac} = end of the MAC)")
+    p.add_argument("-f", "--file", help="load: JSON file (default stdin)")
+    p.add_argument("-n", "--dry-run", action="store_true", help="apply: print the result, change nothing")
 
     p = add("config", cmd_config, "show/set/load device configuration", dev=False)
     p.add_argument("action", choices=["show", "set", "load", "provision"], help="what to do")

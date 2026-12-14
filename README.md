@@ -80,6 +80,7 @@ The DHCP server:
 ```sh
 unicli discover                       # listen for device announcements (~12 s)
 unicli adopt ac:8b:a9:6d:18:07        # or an IP; uses ubnt/ubnt over SSH by default
+unicli adopt -t workgroup MAC MAC ... # several at once, with a template (see Switch templates)
 unicli devices
 unicli show usw                       # MAC, IP, name or unique prefix
 unicli ports usw
@@ -351,6 +352,42 @@ that the access point is behind the router's trunk port. When the path is
 made of trusted links, UniCLI tags the VLAN on those switch ports itself
 (ports set to "all" already carry every VLAN). It only adds; it never
 takes a VLAN off a port on its own.
+
+### Switch templates
+
+A template is one switch configuration (VLANs, port settings, STP, SNMP,
+NTP, ...) applied to many switches. Build one switch the way you want it,
+save it as a template, and adopt the others with it:
+
+```sh
+unicli template save workgroup wg-proto --names wg-sw-{n} -d "workgroup switch"
+unicli template show workgroup                     # the JSON; edit and reload with:
+unicli template load workgroup -f workgroup.json
+unicli adopt --template workgroup 10.0.0.31 10.0.0.32 ac:8b:a9:00:00:33 ...
+unicli template apply workgroup wg-sw-4 --dry-run  # to a switch already adopted
+unicli template list ;  unicli template remove workgroup
+```
+
+Port rules are keyed `"*"` (every port), `"N"`, `"N-M"` or `"N,M"`, and
+the more specific key wins:
+
+```json
+{"description": "workgroup switch", "name": "wg-sw-{n}",
+ "config": {"vlans": {"1": {"name": "default"}, "20": {"name": "iot"}},
+            "stp": {"priority": 32768},
+            "ports": {"*": {"native_vlan": 1, "tagged": [20], "poe": "auto"},
+                      "21-24": {"native_vlan": 20, "tagged": "none"},
+                      "26": {"name": "uplink", "tagged": "all"}}}}
+```
+
+The template is merged onto the switch's own configuration. Settings it
+leaves out stay as they are, and so does a switch's management address,
+since a template never sets a static one. `{n}` in the name pattern is the
+next unused number and `{mac}` is the end of the MAC. A UniFi switch gets
+the template on its first full status report, so its first
+provisioning is already the template. Easy Smart switches get it at
+adoption. Ports a switch doesn't have are skipped with a warning (in
+`unicli events`), so one template can also serve a smaller model.
 
 ### Site networks
 

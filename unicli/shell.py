@@ -415,7 +415,12 @@ class Shell:
         cmd = ctx.get("command")
         if act.choices and not isinstance(act, argparse._SubParsersAction):
             return [str(c) for c in act.choices]
-        if dest == "device":
+        if dest == "template" or (dest == "name" and cmd == "template"):
+            ts = self._cached(("templates",), lambda: self.be.call("templates"), ttl=10) or {}
+            for k, t in ts.items():
+                self.desc[k] = t.get("description") or ""
+            return sorted(ts)
+        if dest == "device" or (dest == "more" and cmd == "template"):
             out = []
             for d in self.devices():
                 name = d.get("name") or ""

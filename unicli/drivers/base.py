@@ -100,6 +100,10 @@ def describe(cmd: dict) -> str:
 class Driver:
     name = ""            # stored in devices.driver
     title = ""           # shown to people
+    # The configuration settings this driver applies, for templates saved
+    # from its devices (None: all of them; see unicli/templates.py).
+    template_keys: tuple[str, ...] | None = None
+    template_port_keys: tuple[str, ...] | None = None
     site_role: str | None = None  # "router", "switch" or "ap": its part of the site networks
     capabilities: frozenset[str] = frozenset()
     poe_modes: tuple[str, ...] = devcfg.POE_MODES

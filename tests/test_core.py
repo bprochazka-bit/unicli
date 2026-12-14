@@ -1060,6 +1060,24 @@ class EasySmartTest(unittest.TestCase):
         ctl.drivers["opnsense"].changed(self.fw)
         ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
 
+    def test_adopt_with_template(self):
+        ctl = self.ctl
+        ctl.api_template_set("wg", {"name": "wg-{n}", "config": {
+            "vlans": {"40": {"name": "office"}}, "ports": {"2,4": {"native_vlan": 40, "tagged": "none"}}}})
+        ctl.api_forget(self.sw, reset=False)
+        r = ctl.api_adopt("10.0.0.30", "admin", "pw", driver="easysmart", template="wg")
+        self.assertEqual((r["template_applied"], r["warnings"]), ("wg", []))
+        d = self.store.get_device(self.sw)
+        cfg = ctl.cfg(d)
+        self.assertEqual(d["name"], "wg-1")
+        self.assertEqual([cfg["ports"][p]["native_vlan"] for p in ("1", "2", "4", "5")], [1, 40, 40, 30])
+        self.assertEqual(self.es.pv[2], 40)  # pushed to the switch
+        self.assertIn(2, self.es.vl[40]["u"])
+        # saved from an Easy Smart switch: only what that driver manages
+        t = ctl.api_template_save("es", self.sw)
+        self.assertEqual(set(t["config"]), {"vlans", "management_vlan", "ports"})
+        self.assertEqual(set(t["config"]["ports"]["*"]), {"native_vlan", "tagged"})
+
     def test_adopt_imports_and_changes_nothing(self):
         d = self.store.get_device(self.sw)
         self.assertEqual(self.sw, "50:c7:bf:00:00:01")
@@ -1205,3 +1223,112 @@ class EAPWireFormatTest(unittest.TestCase):
         self.assertEqual((new["securityMode"], new["radioID"], new["limit"], new["psk_key"]), ("3", "0", "", "x" * 8))
         self.assertEqual((upd["key"], json.loads(upd["old"])["key"], json.loads(upd["new"])["ssidbcast"],
                           json.loads(upd["new"])["radioID"]), (4, 4, "0", "1"))
+
+
+class TemplateTest(unittest.TestCase):
+    """One configuration for many switches."""
+
+    def test_port_keys_and_merge(self):
+        from unicli import templates
+        base = default_cfg(ConfigTest.INFORM)  # 8 ports, PoE on 1-4
+        tpl = templates.check({"name": "wg-{n}", "config": {
+            "vlans": {"20": {"name": "iot"}}, "stp": {"priority": 4096},
+            "ports": {"*": {"native_vlan": 20, "tagged": "none", "poe": "off"},
+                      "1-2,7": {"tagged": [1]}, "8": {"name": "uplink", "native_vlan": 1, "tagged": "all"},
+                      "10": {"enabled": False}}}})
+        cfg, warn = templates.merge(base, tpl, "wg-1")
+        devcfg.validate(cfg)
+        self.assertEqual(cfg["name"], "wg-1")
+        self.assertEqual(cfg["vlans"], {"1": {"name": "default"}, "20": {"name": "iot"}})
+        self.assertEqual(cfg["stp"], {"enabled": True, "version": "rstp", "priority": 4096})
+        self.assertEqual([cfg["ports"][str(i)]["tagged"] for i in (1, 3, 7, 8)], [[1], "none", [1], "all"])
+        self.assertEqual((cfg["ports"]["8"]["name"], cfg["ports"]["3"]["name"]), ("uplink", "Port 3"))
+        self.assertEqual((cfg["ports"]["1"]["poe"], cfg["ports"]["5"]["poe"]), ("off", None))
+        self.assertEqual(warn, ["ports 10: the switch has no port 10"])
+
+    def test_check_rejects(self):
+        from unicli import templates
+        for bad in ({"config": {"network": {"mode": "static", "ip": "10.0.0.5/24", "gateway": "10.0.0.1"}}},
+                    {"config": {"name": "x"}},
+                    {"config": {"ports": {"1-": {}}}},
+                    {"config": {"ports": {"*": {"native_vlan": 30}}}},  # VLAN not defined
+                    {"config": {"ports": {"3": {"poe": "lots"}}}}):
+            with self.assertRaises(templates.TemplateError, msg=bad):
+                templates.check(bad)
+
+    def test_names(self):
+        from unicli import templates
+        self.assertEqual(templates.device_name("wg-{n}", "aa:bb:cc:dd:ee:ff", {"wg-1", "wg-2"}), "wg-3")
+        self.assertEqual(templates.device_name("sw-{mac}", "aa:bb:cc:dd:ee:ff", set()), "sw-ddeeff")
+
+    def test_from_config_round_trip(self):
+        from unicli import templates
+        src = default_cfg(ConfigTest.INFORM)
+        src["vlans"]["20"] = {"name": "iot"}
+        for i in range(1, 8):
+            src["ports"][str(i)].update(native_vlan=20, tagged="none")
+        src["ports"]["8"]["name"] = "uplink"
+        src["network"] = {"mode": "static", "ip": "10.0.0.5/24", "gateway": "10.0.0.1"}
+        tpl = templates.from_config(src, "wg", "USW-Lite-8-PoE")
+        self.assertNotIn("network", tpl["config"])
+        self.assertEqual(set(tpl["config"]["ports"]), {"*", "8"})
+        other = default_cfg(ConfigTest.INFORM)
+        cfg, warn = templates.merge(other, tpl, None)
+        self.assertEqual(warn, [])
+        for k in ("vlans", "ports", "stp"):
+            self.assertEqual(cfg[k], devcfg.validate(src)[k], k)
+
+
+class TemplateControllerTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        import time
+        from unicli.controller import Controller
+        from unicli.drivers import base
+        from unicli.settings import Settings
+        from unicli.store import Store
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        st = Settings(state_dir=self.tmp.name, inform_host="10.0.0.1", drivers=["unifi"])
+        self.store = Store(st.db_path)
+        self.addCleanup(self.store.close)
+        orig = base.run_in_thread
+        base.run_in_thread = lambda fn, *a: fn(*a)
+        self.addCleanup(setattr, base, "run_in_thread", orig)
+        self.ctl = Controller(st, self.store)
+        self.inf = json.dumps({"port_table": [{"port_idx": i, "port_poe": i <= 4} for i in range(1, 9)]})
+        self.store.upsert_device("ac:8b:a9:00:00:01", state="adopted", name="proto", last_seen=time.time(),
+                                 last_inform=self.inf)
+        cfg = self.ctl.cfg(self.store.get_device("ac:8b:a9:00:00:01"))
+        cfg["vlans"]["20"] = {"name": "iot"}
+        cfg["ports"]["3"].update(native_vlan=20, tagged="none")
+        self.ctl.api_set_config("ac:8b:a9:00:00:01", cfg)
+
+    def test_save_apply_and_pending(self):
+        from unicli.errors import APIError
+        ctl = self.ctl
+        ctl.api_template_save("wg", "ac:8b:a9:00:00:01", name_pattern="wg-{n}")
+        self.assertEqual(ctl.api_templates()["wg"]["config"]["ports"]["3"], {"native_vlan": 20, "tagged": "none"})
+        # an already adopted switch
+        self.store.upsert_device("ac:8b:a9:00:00:02", state="adopted", last_inform=self.inf)
+        dry = ctl.api_template_apply("wg", "ac:8b:a9:00:00:02", dry_run=True)
+        self.assertIsNone(self.store.get_device("ac:8b:a9:00:00:02")["desired_cfg"])
+        self.assertEqual(dry["config"]["name"], "wg-1")
+        ctl.api_template_apply("wg", "ac:8b:a9:00:00:02")
+        self.assertEqual(ctl.cfg(self.store.get_device("ac:8b:a9:00:00:02"))["ports"]["3"]["native_vlan"], 20)
+        # adoption still in progress: held until the switch reports its ports
+        mac = "ac:8b:a9:00:00:03"
+        self.store.upsert_device(mac, state="pending")
+        self.store.set_setting("pending_templates", {mac: "wg"})
+        ctl.maintenance()
+        self.assertEqual(self.store.get_setting("pending_templates"), {mac: "wg"})
+        self.store.upsert_device(mac, state="adopted", last_inform=self.inf)
+        d = self.store.get_device(mac)
+        cfg = ctl.initial_config(d, ctl.driver_for(d).default_config(d))  # what the UniFi inform path does
+        self.assertEqual((cfg["name"], cfg["ports"]["3"]["native_vlan"]), ("wg-2", 20))
+        self.assertEqual(self.store.get_setting("pending_templates"), {})
+        self.assertEqual(self.store.get_device(mac)["name"], "wg-2")
+        with self.assertRaises(APIError):
+            ctl.api_adopt("ac:8b:a9:00:00:04", template="nope")
+        ctl.api_template_remove("wg")
+        self.assertEqual(ctl.api_templates(), {})

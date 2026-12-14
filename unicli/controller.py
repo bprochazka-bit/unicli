@@ -18,7 +18,7 @@ import shutil
 import threading
 import time
 
-from . import devcfg, drivers, networks, sitekey, sshutil, topology
+from . import devcfg, drivers, networks, sitekey, sshutil, templates, topology
 from .drivers.base import ACTIONS, Driver
 from .errors import APIError
 from .settings import Settings
@@ -247,6 +247,11 @@ class Controller:
             except Exception:
                 log.exception("%s driver tick failed", drv.name)
         self._sample_host()
+        for mac in list(self.store.get_setting("pending_templates") or {}):
+            try:
+                self.apply_pending_template(mac)
+            except Exception:
+                log.exception("applying the template for %s failed", mac)
         if time.time() - self._last_paths > 60:
             self._last_paths = time.time()
             try:
@@ -786,9 +791,26 @@ class Controller:
         return [self._summary(d) for d in found]
 
     def api_adopt(self, device: str, username: str | None = None, password: str | None = None,
-                  driver: str | None = None) -> dict:
+                  driver: str | None = None, template: str | None = None) -> dict:
         """Adopt by MAC/IP/name. A device not seen yet needs its IP address
-        (and the driver, unless it is the default one)."""
+        (and the driver, unless it is the default one).  With a template,
+        its configuration is applied as soon as the switch has reported its
+        ports."""
+        if template:
+            self._template(template)
+        r = self._adopt(device, username, password, driver)
+        if template:
+            with self.lock:
+                pending = self.store.get_setting("pending_templates") or {}
+                pending[r["mac"]] = template
+                self.store.set_setting("pending_templates", pending)
+            applied = self.apply_pending_template(r["mac"])
+            r["template"] = template
+            if applied:
+                r.update(applied)
+        return r
+
+    def _adopt(self, device: str, username: str | None, password: str | None, driver: str | None) -> dict:
         dev = None
         try:
             dev = self.resolve(device)
@@ -807,6 +829,152 @@ class Controller:
                 raise APIError(f"driver {name!r} is not enabled; enabled: {', '.join(self.drivers)}")
             drv = self.drivers[name]
         return drv.adopt(dev, dev["ip"] if dev else device, username, password)
+
+    # ------------------------------------------------------------------
+    # templates (unicli/templates.py)
+    # ------------------------------------------------------------------
+    def _templates(self) -> dict:
+        return self.store.get_setting("templates") or {}
+
+    def _template(self, name: str) -> dict:
+        t = self._templates().get(name)
+        if t is None:
+            raise APIError(f"no template {name!r}; see unicli template list")
+        return t
+
+    def _templated(self, dev: dict, tpl: dict) -> tuple[dict, list[str]]:
+        """The device's configuration with the template applied, validated."""
+        drv = self.driver_for(dev)
+        base = self.cfg(dev)
+        if "ports" not in base or "vlans" not in drv.capabilities:
+            raise APIError(f"templates are for switches; {dev['name'] or dev['mac']} is a {drv.title} device")
+        name = None
+        if tpl.get("name"):
+            taken = {(d["name"] or "").lower() for d in self.store.devices() if d["mac"] != dev["mac"]}
+            name = templates.device_name(tpl["name"], dev["mac"], taken)
+        cfg, warnings = templates.merge(base, tpl, name)
+        try:
+            cfg = drv.validate(cfg, dev)
+        except devcfg.ConfigError as e:
+            raise APIError(str(e)) from None
+        return cfg, warnings
+
+    def apply_pending_template(self, mac: str) -> dict | None:
+        """Apply the template a device was adopted with, once it is adopted
+        and its ports are known.  Returns what was done, or None to wait."""
+        with self.lock:
+            pending = self.store.get_setting("pending_templates") or {}
+            name = pending.get(mac)
+            d = self.store.get_device(mac)
+            if not name or not d or d["state"] != "adopted":
+                return None
+            drv = self.driver_for(d)
+            if not drv.ports(d):
+                return None
+            del pending[mac]
+            self.store.set_setting("pending_templates", pending)
+            tpl = self._templates().get(name)
+            if tpl is None:
+                self.store.event(mac, "template", f"template {name!r} no longer exists; not applied")
+                return {"template_error": f"template {name!r} no longer exists"}
+            try:
+                old = devcfg.validate(self.cfg(d))
+            except devcfg.ConfigError:
+                old = None
+            try:
+                cfg, warnings = self._templated(d, tpl)
+            except APIError as e:
+                self.store.event(mac, "template", f"template {name!r} not applied: {e}")
+                return {"template_error": str(e)}
+            drv.config_changed(d, old, cfg)
+            self.store.upsert_device(mac, desired_cfg=json.dumps(cfg), name=cfg.get("name") or d["name"])
+            self.store.event(mac, "template", f"template {name!r} applied" +
+                             (" (" + "; ".join(warnings) + ")" if warnings else ""))
+            self.cond.notify_all()
+        drv.changed(mac)
+        return {"template_applied": name, "warnings": warnings}
+
+    def initial_config(self, dev: dict, base: dict) -> dict:
+        """For drivers that build a first configuration on adoption: that
+        configuration with the pending template applied (core lock held)."""
+        name = (self.store.get_setting("pending_templates") or {}).get(dev["mac"])
+        if not name:
+            return base
+        self.store.upsert_device(dev["mac"], desired_cfg=json.dumps(base))
+        r = self.apply_pending_template(dev["mac"])
+        d = self.store.get_device(dev["mac"])
+        return json.loads(d["desired_cfg"]) if r and "template_applied" in r else base
+
+    def api_templates(self) -> dict:
+        pending = self.store.get_setting("pending_templates") or {}
+        out = {}
+        for name, t in sorted(self._templates().items()):
+            out[name] = {**t, "pending": sorted(m for m, n in pending.items() if n == name)}
+        return out
+
+    def api_template_get(self, name: str) -> dict:
+        return self._template(name)
+
+    def api_template_set(self, name: str, template: dict) -> dict:
+        if not templates.NAME_RE.fullmatch(name or ""):
+            raise APIError("template names may contain letters, digits, '.', '_' and '-'")
+        try:
+            t = templates.check(template)
+        except templates.TemplateError as e:
+            raise APIError(str(e)) from None
+        with self.lock:
+            all_ = self._templates()
+            all_[name] = t
+            self.store.set_setting("templates", all_)
+        return {"template": name, **t}
+
+    def api_template_save(self, name: str, device: str, description: str | None = None,
+                          name_pattern: str | None = None) -> dict:
+        """Make a template from an adopted switch's configuration."""
+        d = self.resolve(device)
+        if d["state"] != "adopted":
+            raise APIError(f"{d['mac']} is not adopted")
+        cfg = self.cfg(d)
+        if "ports" not in cfg:
+            raise APIError("templates are for switches")
+        drv = self.driver_for(d)
+        try:
+            t = templates.from_config(cfg, description or f"from {d['name'] or d['mac']}",
+                                      d.get("model_display") or d.get("model"),
+                                      drv.template_keys or templates.TOP_KEYS,
+                                      drv.template_port_keys or templates.PORT_KEYS)
+        except (devcfg.ConfigError, templates.TemplateError) as e:
+            raise APIError(str(e)) from None
+        if name_pattern:
+            t["name"] = name_pattern
+        return self.api_template_set(name, t)
+
+    def api_template_remove(self, name: str) -> dict:
+        with self.lock:
+            all_ = self._templates()
+            if name not in all_:
+                raise APIError(f"no template {name!r}")
+            del all_[name]
+            self.store.set_setting("templates", all_)
+            pending = self.store.get_setting("pending_templates") or {}
+            left = {m: n for m, n in pending.items() if n != name}
+            if left != pending:
+                self.store.set_setting("pending_templates", left)
+        return {"template": name, "removed": True}
+
+    def api_template_apply(self, name: str, device: str, dry_run: bool = False) -> dict:
+        """Apply a template to an adopted switch now (dry_run: only show the result)."""
+        tpl = self._template(name)
+        d = self.resolve(device)
+        if d["state"] != "adopted":
+            raise APIError(f"{d['mac']} is not adopted; use unicli adopt --template")
+        cfg, warnings = self._templated(d, tpl)
+        if dry_run:
+            return {"mac": d["mac"], "config": cfg, "warnings": warnings}
+        r = self.api_set_config(d["mac"], cfg)
+        self.store.event(d["mac"], "template", f"template {name!r} applied" +
+                         (" (" + "; ".join(warnings) + ")" if warnings else ""))
+        return {**r, "template_applied": name, "warnings": warnings}
 
     def _queue(self, device: str, action: str, need_adopted: bool = True, **args) -> dict:
         d = self.resolve(device)
@@ -865,6 +1033,10 @@ class Controller:
 
     def api_forget(self, device: str, reset: bool = True) -> dict:
         d = self.resolve(device)
+        with self.lock:
+            pending = self.store.get_setting("pending_templates") or {}
+            if pending.pop(d["mac"], None):
+                self.store.set_setting("pending_templates", pending)
         drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
         if reset and d["state"] == "adopted" and drv and "reset" in drv.capabilities:
             return self._queue(device, "reset")
