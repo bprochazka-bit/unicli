@@ -267,9 +267,7 @@ class OPNsenseDriver(PushDriver):
             if row and row.get("identifier") and str(want) in have:
                 ifname[vid] = row["identifier"]
                 continue
-            r = api.php("assign", device=vdev[vid], descr=_ifdescr(n["name"]), ipaddr=str(want.ip),
-                        subnet=want.network.prefixlen)
-            ifname[vid] = r["name"]
+            ifname[vid] = api.assign(vdev[vid], _ifdescr(n["name"]), str(want.ip), want.network.prefixlen)
         # 3. DHCP (dnsmasq)
         dns = api.call("dnsmasq/settings/get")["dnsmasq"]
         listen = [k for k, v in dns["interface"].items() if v.get("selected")]
@@ -323,7 +321,7 @@ class OPNsenseDriver(PushDriver):
         gone = [v for v in vlans if v.get("descr", "").startswith(MARK)
                 and not (v["if"] == trunk and str(v["tag"]) in nets)]
         for v in gone:
-            api.php("unassign", device=v["vlanif"])
+            api.unassign(v["vlanif"])
             api.change(f"interfaces/vlan_settings/delItem/{v['uuid']}")
         if gone:
             api.change("interfaces/vlan_settings/reconfigure")

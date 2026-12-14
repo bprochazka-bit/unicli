@@ -717,6 +717,12 @@ class FakeOPNsense:
             self.rules = [r for r in self.rules if r["uuid"] != path.split("/")[-1]]
         return {"result": "saved"}
 
+    def assign(self, device, descr, ipaddr, subnet):
+        return self.php("assign", device=device, descr=descr, ipaddr=ipaddr, subnet=subnet)["name"]
+
+    def unassign(self, device):
+        self.php("unassign", device=device)
+
     def php(self, op, **a):
         self.calls.append(op)
         if op == "assign":
@@ -1120,3 +1126,44 @@ class EasySmartDiscoveryTest(unittest.TestCase):
         self.assertEqual((r["mac"], r["ip"], r["hardware"], r["dhcp"]),
                          ("50:c7:bf:00:00:01", "192.168.0.101", "TL-SG1024DE 3.0", False))
         self.assertIsNone(d.parse(d.crypt(hdr + body), mac, seq + 1))  # not our request
+
+
+class OPNsenseAssignmentAPITest(unittest.TestCase):
+    """The 26.7+ assignment API path of the OPNsense client."""
+
+    def client(self):
+        from unicli.drivers.opnsense.client import OPNsense
+        o = object.__new__(OPNsense)
+        o.rows_ = [{"identifier": "lan", "if": "bridge0", "descr": "LAN"},
+                   {"identifier": "opt1", "if": "igc1", "descr": "WLAN"}]
+        o.posts = []
+
+        def call(path, data=None):
+            if path == "interfaces/assignment/search_item":
+                return {"rows": [dict(r) for r in o.rows_]}
+            o.posts.append((path, data))
+            if path == "interfaces/assignment/add_item":
+                o.rows_.append({"identifier": "opt9", "if": data["interface"]["if"],
+                                "descr": data["interface"]["descr"]})
+                return {"result": "saved", "uuid": "opt9"}
+            if path.startswith("interfaces/assignment/del_item/"):
+                o.rows_ = [r for r in o.rows_ if r["identifier"] != path.rsplit("/", 1)[1]]
+                return {"result": "deleted"}
+            return {"status": "ok", "result": "saved"}
+        o.call = call
+        return o
+
+    def test_assign_and_unassign(self):
+        from unicli.drivers.opnsense.client import OPNsenseError
+        o = self.client()
+        self.assertEqual(o.assign("vlan0.99", "unicli_test", "10.99.0.1", 24), "opt9")
+        add = o.posts[0]
+        self.assertEqual(add, ("interfaces/assignment/add_item", {"interface": {
+            "if": "vlan0.99", "descr": "unicli_test", "enable": "1", "type4": "staticv4", "ipaddr": "10.99.0.1/24"}}))
+        self.assertEqual(o.posts[1][0], "interfaces/assignment/reconfigure")
+        with self.assertRaises(OPNsenseError):  # not ours
+            o.assign("igc1", "unicli_x", "10.1.0.1", 24)
+        with self.assertRaises(OPNsenseError):
+            o.unassign("igc1")
+        o.unassign("vlan0.99")
+        self.assertNotIn("opt9", [r["identifier"] for r in o.rows_])

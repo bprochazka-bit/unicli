@@ -145,6 +145,57 @@ class OPNsense:
     def rows(self, path: str) -> list[dict]:
         return self.call(path).get("rows", [])
 
+    # -- interface assignment ---------------------------------------------
+    _assign_api: bool | None = None
+
+    def has_assignment_api(self) -> bool:
+        """OPNsense 26.7 and later assign interfaces through the API."""
+        if self._assign_api is None:
+            try:
+                self.call("interfaces/assignment/search_item")
+                self._assign_api = True
+            except OPNsenseError as e:
+                if "HTTP 404" not in str(e):
+                    raise
+                self._assign_api = False
+        return self._assign_api
+
+    def assign(self, device: str, descr: str, ipaddr: str, subnet: int) -> str:
+        """Assign device (e.g. vlan0.99) with a static IPv4 address; returns
+        its identifier (optN).  Only interfaces described unicli_* are
+        changed.  API on 26.7+, the SSH helper before that."""
+        if not self.has_assignment_api():
+            return self.php("assign", device=device, descr=descr, ipaddr=ipaddr, subnet=subnet)["name"]
+        rows = self.rows("interfaces/assignment/search_item")
+        row = next((r for r in rows if r.get("if") == device), None)
+        body = {"interface": {"if": device, "descr": descr, "enable": "1", "type4": "staticv4",
+                              "ipaddr": f"{ipaddr}/{subnet}"}}
+        if row and not str(row.get("descr", "")).startswith("unicli_"):
+            raise OPNsenseError(f"{device} is already assigned as {row['identifier']} by someone else")
+        if row:
+            self.change(f"interfaces/assignment/set_item/{row['identifier']}", body)
+        else:
+            self.change("interfaces/assignment/add_item", body)
+        r = self.change("interfaces/assignment/reconfigure")
+        if r.get("status") not in (None, "ok"):
+            raise OPNsenseError(f"applying the interface assignment failed: {r}")
+        row = next((r for r in self.rows("interfaces/assignment/search_item") if r.get("if") == device), None)
+        if not row:
+            raise OPNsenseError(f"{device} was not assigned")
+        return row["identifier"]
+
+    def unassign(self, device: str) -> None:
+        if not self.has_assignment_api():
+            self.php("unassign", device=device)
+            return
+        row = next((r for r in self.rows("interfaces/assignment/search_item") if r.get("if") == device), None)
+        if not row:
+            return
+        if not str(row.get("descr", "")).startswith("unicli_"):
+            raise OPNsenseError(f"{row['identifier']} was not assigned by unicli")
+        self.change(f"interfaces/assignment/del_item/{row['identifier']}")
+        self.change("interfaces/assignment/reconfigure")
+
     # -- SSH ---------------------------------------------------------------
     def shell(self, cmd: str, timeout: float = 30) -> str:
         """Run a read-only command on the router (SSH key login)."""

@@ -281,16 +281,19 @@ that has not been discovered yet with a driver other than the default one.
 | Driver | Devices | How | Site role |
 |---|---|---|---|
 | `unifi` | UniFi switches | inform protocol, SSH for adoption | switch |
-| `opnsense` | OPNsense routers (tested 25.7) | REST API; SSH to assign interfaces | router |
+| `opnsense` | OPNsense routers (tested 25.7, 26.7) | REST API; before 26.7, SSH to assign interfaces | router |
 | `omada-eap` | TP-Link Omada access points in standalone mode (tested EAP670, fw 1.0.9) | the web interface's JSON API | access point |
 | `easysmart` | TP-Link Easy Smart switches (TL-SG1024DE, TL-SG108E, ...) | the web interface (HTTP) | switch |
 
 **OPNsense.** Create an API key (System > Access > Users, a user with
 rights for Interfaces, VLANs, Firewall, Dnsmasq and Diagnostics) and put
 the downloaded file at `opnsense_api_file` (default
-`/etc/unicli/opnsense-api.txt`, mode 600). OPNsense 25.7 has no API for
-Interfaces > Assignments, so UniCLI assigns VLAN interfaces over SSH with
-OPNsense's own PHP functions, as the Assignments page does: enable Secure
+`/etc/unicli/opnsense-api.txt`, mode 600). On OPNsense 26.7 and later
+UniCLI assigns VLAN interfaces through the API (Interfaces > Assignments).
+Earlier versions have no API for that, so there UniCLI assigns them over
+SSH with OPNsense's own PHP functions, as the Assignments page does. SSH
+is also how UniCLI reads the bridges' MAC tables for the topology
+(optional on 26.7). For SSH: enable Secure
 Shell with root login and key-only authentication, and add the public half
 of `opnsense_ssh_key` (default `/etc/unicli/opnsense_ssh`; create it with
 `ssh-keygen -t ed25519 -N "" -f /etc/unicli/opnsense_ssh`) to root's
