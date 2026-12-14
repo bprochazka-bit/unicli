@@ -358,7 +358,16 @@ def cmd_topology(app: App):
         print(f"unmanaged switch on {sg['at']['label']}: {', '.join(sg['devices'])}"
               + (f" and {sg['hosts']} other hosts" if sg["hosts"] else ""))
     print()
-    for n in t["tree"]:
+    tree = t["tree"]
+
+    def last(i):  # no later sibling before the branch closes
+        for m in tree[i + 1:]:
+            if m["island"] != tree[i]["island"] or m["depth"] < tree[i]["depth"]:
+                return True
+            if m["depth"] == tree[i]["depth"]:
+                return False
+        return True
+    for i, n in enumerate(tree):
         if n["depth"] == 0:
             if n["island"]:
                 print("\nnot connected to the router as far as UniCLI can tell:")
@@ -366,7 +375,8 @@ def cmd_topology(app: App):
             continue
         via = "" if n["via"] in ("manual", "lldp", "fdb", "counters") else f"   [{VIA.get(n['via'], n['via'])}]"
         port = f" {n['port'].split(' ', 1)[1] if n['port'] and n['port'].startswith(n['name']) else n['port'] or ''}"
-        print(f"  {'    ' * (n['depth'] - 1)}└─ {n['from']} ── {n['name']}{port.rstrip()} ({n['role']}){via}")
+        print(f"  {'    ' * (n['depth'] - 1)}{'└─' if last(i) else '├─'} {n['from']} ── {n['name']}{port.rstrip()} "
+              f"({n['role']}){via}")
     for n in t["unplaced"]:
         print(f"  ?  {n['name']} ({n['role']}): not placed yet "
               f"(traffic matching needs ~10 minutes of counters, or: unicli link add)")

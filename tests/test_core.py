@@ -905,6 +905,18 @@ class TopologyTest(unittest.TestCase):
         self.assertEqual(self.links(topo), [(("ap", 1), ("s1", 1), "manual")])
 
 
+class CorrelateGapTest(unittest.TestCase):
+    def test_gap_is_not_interpolated(self):
+        from unicli.topology import correlate
+        a, b, rx, tx = [], [], 0, 0
+        for i in range(30):
+            rx, tx = rx + 1000 + 50 * (i % 3), tx + 300
+            if not 5 <= i < 12:  # a's device was unreachable for a while
+                a.append((i * 60, rx, tx))
+            b.append((i * 60 + 30, tx + 150, rx + 500))
+        self.assertLess(correlate(a, b), 0.15)
+
+
 class JSParseTest(unittest.TestCase):
     def test_pages(self):
         from unicli.drivers.easysmart.client import js_var, mask_ports

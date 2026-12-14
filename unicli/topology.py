@@ -108,11 +108,15 @@ def _int(v):
 # ----------------------------------------------------------------------
 # traffic counter correlation
 # ----------------------------------------------------------------------
+MAX_GAP = 150  # seconds: samples further apart than this are not interpolated between
+
+
 def _at(series: list[tuple], t: float, k: int):
-    """Counter k interpolated at time t; None outside the series or over a reset."""
+    """Counter k interpolated at time t; None outside the series, over a
+    reset, or inside a gap in the samples (an outage, a restart)."""
     for (t0, *a), (t1, *b) in zip(series, series[1:]):
         if t0 <= t <= t1:
-            if a[k] is None or b[k] is None or b[k] < a[k] or t1 == t0:
+            if a[k] is None or b[k] is None or b[k] < a[k] or t1 == t0 or t1 - t0 > MAX_GAP:
                 return None
             return a[k] + (b[k] - a[k]) * (t - t0) / (t1 - t0)
     return None
