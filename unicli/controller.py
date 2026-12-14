@@ -743,6 +743,7 @@ class Controller:
                 "native_vlan": pc.get("native_vlan"), "tagged": pc.get("tagged"),
                 "vlans": {str(k): v for k, v in vl.items()},
                 "rx_bytes": p["rx_bytes"], "tx_bytes": p["tx_bytes"],
+                "rx_packets": p["rx_packets"], "tx_packets": p["tx_packets"],
                 "rx_errors": p["rx_errors"], "tx_errors": p["tx_errors"],
                 "macs": p["mac_count"],
                 "lag": lag_of.get(idx), "lacp_active": p["lacp_active"],
