@@ -908,6 +908,13 @@ class TopologyTest(unittest.TestCase):
         self.assertIn((("es", None), ("s1", 3), "fdb"), got)  # es's own uplink port: not knowable here
         self.assertIn((("ap", 1), ("es", 7), "counters"), got)
 
+    def test_wifi_client_behind_router_port(self):
+        from unicli.topology import infer
+        # the router learned the AP's Wi-Fi client on (a VLAN of) port 2
+        r = _node("r", "router", {1, 2}, fdb={2: {"phone"}})
+        ap = _node("ap", "ap", {1}, macs={"ap": None, "phone": None}, bridge=False)
+        self.assertEqual(self.links(infer([r, ap])), [(("ap", 1), ("r", 2), "fdb")])
+
     def test_manual_wins(self):
         from unicli.topology import infer
         s1 = _node("s1", "switch", {1}, fdb={1: {"ap"}})

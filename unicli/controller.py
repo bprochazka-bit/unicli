@@ -295,6 +295,13 @@ class Controller:
                 continue
             try:
                 macs = {str(m).lower(): p for m, p in drv.macs(d).items()}
+                if drv.site_role == "ap":
+                    # Wi-Fi clients are reached through the AP: where another
+                    # device learns them (e.g. the router's ARP on a VLAN of a
+                    # port), the AP is behind that port
+                    for c in drv.clients(d, []):
+                        if c.get("mac"):
+                            macs.setdefault(str(c["mac"]).lower(), None)
                 nodes.append(topology.Node(d["mac"], d["name"] or d["mac"], drv.site_role or "device",
                                            drv.ports(d), macs, drv.fdb(d), drv.lldp(d),
                                            bridge=drv.site_role in ("switch", "router")))
