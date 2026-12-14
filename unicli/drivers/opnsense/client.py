@@ -126,6 +126,10 @@ class OPNsense:
                 raw = r.read()
         except urllib.error.HTTPError as e:
             msg = {401: "API key rejected", 403: "API user lacks the privilege for this page"}.get(e.code, "")
+            try:  # OPNsense explains errors in the body: {"errorMessage": ...}
+                msg = json.loads(e.read()).get("errorMessage") or msg
+            except (ValueError, AttributeError, OSError):
+                pass
             raise OPNsenseError(f"{path}: HTTP {e.code} {msg}".strip()) from None
         except (urllib.error.URLError, OSError) as e:
             raise OPNsenseError(f"{self.host}: {getattr(e, 'reason', e)}") from None
@@ -168,7 +172,8 @@ class OPNsense:
             return self.php("assign", device=device, descr=descr, ipaddr=ipaddr, subnet=subnet)["name"]
         rows = self.rows("interfaces/assignment/search_item")
         row = next((r for r in rows if r.get("if") == device), None)
-        body = {"interface": {"if": device, "descr": descr, "enable": "1", "type4": "staticv4",
+        # lock=0: 26.7 locks new interfaces by default, and a locked one cannot be deleted
+        body = {"interface": {"if": device, "descr": descr, "enable": "1", "lock": "0", "type4": "staticv4",
                               "ipaddr": f"{ipaddr}/{subnet}"}}
         if row and not str(row.get("descr", "")).startswith("unicli_"):
             raise OPNsenseError(f"{device} is already assigned as {row['identifier']} by someone else")
@@ -193,6 +198,8 @@ class OPNsense:
             return
         if not str(row.get("descr", "")).startswith("unicli_"):
             raise OPNsenseError(f"{row['identifier']} was not assigned by unicli")
+        if str(row.get("lock", "0")) != "0":
+            self.change(f"interfaces/assignment/set_item/{row['identifier']}", {"interface": {"lock": "0"}})
         self.change(f"interfaces/assignment/del_item/{row['identifier']}")
         self.change("interfaces/assignment/reconfigure")
 

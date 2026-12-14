@@ -201,8 +201,11 @@ class OmadaEAPDriver(PushDriver):
                 row = {"ssidname": name, "ssidbcast": bcast, "guest": 0, "psk_key": want["passphrase"],
                        "psk_version": tmpl.get("psk_version", 2), "psk_cipher": tmpl.get("psk_cipher", 3),
                        "psk_key_update": 0}
-                c.ssid_insert(radio, row)
+                # ours from the moment it is sent: the AP may accept it and
+                # still time out the answer while it restarts its radios
                 created.add((name, radio))
+                self.store.set_setting(f"eap_owned:{mac}", {"created": sorted(created), "moved": sorted(moved)})
+                c.ssid_insert(radio, row)
             else:
                 changes = {}
                 if want["passphrase"] and cur.get("psk_key") != want["passphrase"]:

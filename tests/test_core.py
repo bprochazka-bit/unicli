@@ -1171,7 +1171,8 @@ class OPNsenseAssignmentAPITest(unittest.TestCase):
         self.assertEqual(o.assign("vlan0.99", "unicli_test", "10.99.0.1", 24), "opt9")
         add = o.posts[0]
         self.assertEqual(add, ("interfaces/assignment/add_item", {"interface": {
-            "if": "vlan0.99", "descr": "unicli_test", "enable": "1", "type4": "staticv4", "ipaddr": "10.99.0.1/24"}}))
+            "if": "vlan0.99", "descr": "unicli_test", "enable": "1", "lock": "0", "type4": "staticv4",
+            "ipaddr": "10.99.0.1/24"}}))
         self.assertEqual(o.posts[1][0], "interfaces/assignment/reconfigure")
         with self.assertRaises(OPNsenseError):  # not ours
             o.assign("igc1", "unicli_x", "10.1.0.1", 24)

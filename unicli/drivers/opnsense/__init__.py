@@ -342,6 +342,16 @@ class OPNsenseDriver(PushDriver):
         # 5. take down networks no longer on the site (our VLAN devices only)
         gone = [v for v in vlans if v.get("descr", "").startswith(MARK)
                 and not (v["if"] == trunk and str(v["tag"]) in nets)]
+        if gone:  # dnsmasq refers to the interfaces; OPNsense refuses to delete them until it no longer does
+            gone_if = {v["vlanif"] for v in gone}
+            ids = {r.get("identifier") for r in api.rows("interfaces/overview/interfacesInfo")
+                   if r.get("device") in gone_if and r.get("identifier")}
+            listen = [k for k, x in api.call("dnsmasq/settings/get")["dnsmasq"]["interface"].items()
+                      if x.get("selected")]
+            keep = [k for k in listen if k not in ids]
+            if keep and keep != listen:
+                api.change("dnsmasq/settings/set", {"dnsmasq": {"interface": ",".join(keep)}})
+                api.change("dnsmasq/service/reconfigure")
         for v in gone:
             api.unassign(v["vlanif"])
             api.change(f"interfaces/vlan_settings/delItem/{v['uuid']}")
