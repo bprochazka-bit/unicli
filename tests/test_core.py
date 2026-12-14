@@ -962,6 +962,16 @@ class FakeEasySmart:
     def pvids(self):
         return {"pvids": [self.pv[p] for p in range(1, self.n + 1)]}
 
+    ip = {"state": 0, "ipStr": "10.0.0.30", "netmaskStr": "255.255.255.0", "gatewayStr": "10.0.0.1"}
+
+    def ip_settings(self):
+        return dict(self.ip)
+
+    def ip_set(self, dhcp, ip="", netmask="", gateway=""):
+        self.writes.append(("ip", dhcp, ip))
+        self.ip = {"state": 1, "ipStr": "10.0.0.77", "netmaskStr": "255.255.255.0", "gatewayStr": "10.0.0.1"} \
+            if dhcp else {"state": 0, "ipStr": ip, "netmaskStr": netmask, "gatewayStr": gateway}
+
     def vlan_enable(self):
         self.state = 1
 
@@ -1028,6 +1038,24 @@ class EasySmartTest(unittest.TestCase):
         self.assertEqual((cfg["ports"]["5"]["native_vlan"], cfg["ports"]["8"]["tagged"]), (30, [30]))
         self.assertEqual(d["cfgversion"], self.ctl.desired_version(d))
         self.assertEqual([p["speed"] for p in self.ctl.api_ports(self.sw)][:3], [1000, 0, 1000])
+
+    def test_dhcp_and_follow(self):
+        from unicli.drivers.easysmart import discovery
+        es = self.es
+        orig = discovery.discover
+        discovery.discover = lambda t=3, i=None: [{"mac": self.sw, "ip": es.ip["ipStr"], "dhcp": es.ip["state"] == 1}]
+        self.addCleanup(setattr, discovery, "discover", orig)
+        import unicli.drivers.easysmart as drv_mod
+        orig_sleep = drv_mod.time.sleep
+        drv_mod.time.sleep = lambda s: None
+        self.addCleanup(setattr, drv_mod.time, "sleep", orig_sleep)
+        net = self.ctl.api_get_section(self.sw, "network")
+        self.assertEqual(net["ip"], "10.0.0.30/24")
+        self.ctl.api_set_section(self.sw, "network", {"mode": "dhcp"})
+        self.assertEqual(es.writes, [("ip", True, "")])
+        d = self.store.get_device(self.sw)
+        self.assertEqual(d["ip"], "10.0.0.77")
+        self.assertEqual(d["cfgversion"], self.ctl.desired_version(d))
 
     def test_lockout_guard(self):
         with self.assertRaises(self.APIError) as e:  # port 3 is up, uplink unknown

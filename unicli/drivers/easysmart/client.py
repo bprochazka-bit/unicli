@@ -276,7 +276,25 @@ class EasySmart:
     def pvids(self) -> dict:
         return self.page("Vlan8021QPvidRpm.htm", "pvid_ds")["pvid_ds"]
 
+    def ip_settings(self) -> dict:
+        """{"state": 1 if DHCP, "ipStr", "netmaskStr", "gatewayStr"}"""
+        d = self.page("IpSettingRpm.htm", "ip_ds")["ip_ds"]
+        return {k: (v[0] if isinstance(v, list) and v else v) for k, v in d.items()}
+
     # -- writes --------------------------------------------------------------
+    def ip_set(self, dhcp: bool, ip: str = "", netmask: str = "", gateway: str = "") -> None:
+        """The switch moves at once; the answer may never come."""
+        q = {"dhcpSetting": "enable"} if dhcp else {"dhcpSetting": "disable", "ip_address": ip,
+                                                    "ip_netmask": netmask, "ip_gateway": gateway}
+        if not self.logged_in:
+            self.login()
+        try:
+            self._req("/ip_setting.cgi", query=q, tolerate_drop=True)
+        except EasySmartError:
+            pass  # timed out: the switch already left the old address
+        self.logged_in = False
+        self.jar.clear()
+
     def vlan_enable(self) -> None:
         self.get("/qvlanSet.cgi", {"qvlan_en": 1, "qvlan_mode": "Apply"})
 

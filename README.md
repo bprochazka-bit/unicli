@@ -308,9 +308,11 @@ clients reconnect for a few seconds.
 **Easy Smart switches** answer `unicli discover` (TP-Link's UDP discovery,
 which finds them whatever their IP address, even in another subnet); adopt
 with `unicli adopt MAC-OR-IP --driver easysmart -u admin -p PASSWORD`.
-UniCLI must be able to reach the switch's address, so put it in a subnet
-this machine is on (or turn on DHCP in its web interface).
-UniCLI sets their 802.1Q VLANs and PVIDs and reads port status and packet
+UniCLI must be able to reach the switch's address: if it is in another
+subnet, add an address in that subnet to this machine for a moment and
+move the switch with `unicli network SWITCH dhcp` (or `static
+ADDRESS/PREFIX --gateway GW`); UniCLI finds it again by its MAC.
+UniCLI sets their 802.1Q VLANs, PVIDs and management address, and reads port status and packet
 counters; other settings stay as they are, and a configuration that asks
 for more is refused. Adopting imports the switch's current VLANs, so it
 changes nothing. These switches have no MAC table or LLDP UniCLI can read:

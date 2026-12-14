@@ -20,6 +20,7 @@ change VLAN 1 membership on any port that is up.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import time
@@ -42,7 +43,7 @@ class EasySmartDriver(PushDriver):
     name = "easysmart"
     title = "TP-Link Easy Smart switch"
     site_role = "switch"
-    capabilities = frozenset({"vlans", "reboot"})
+    capabilities = frozenset({"vlans", "reboot", "static_ip"})
     poe_modes: tuple = ()
     max_lags = 0
     default_login = ("admin", "admin")
@@ -88,7 +89,7 @@ class EasySmartDriver(PushDriver):
     def read(c) -> dict:
         """Everything the driver uses, in one session."""
         return {"system": c.sysinfo(), "ports": c.port_settings(), "stats": c.port_stats(),
-                "qvlan": c.vlans(), "pvid": c.pvids()}
+                "qvlan": c.vlans(), "pvid": c.pvids(), "ip": c.ip_settings()}
 
     @staticmethod
     def nports(raw: dict) -> int:
@@ -199,6 +200,7 @@ class EasySmartDriver(PushDriver):
         for vid, n in self.ctl.networks().items():  # site VLANs are known, but on no port yet
             vlans.setdefault(vid, {"name": n["name"]})
         return {"name": dev.get("name") or "switch", "led": True, "management_vlan": 1, "ntp": [],
+                "network": self._network(raw),
                 "syslog": {"host": "", "port": 514}, "stp": {"enabled": False, "version": "rstp", "priority": 32768},
                 "lldp": False, "jumbo": False,
                 "snmp": {"enabled": False, "community": "public", "location": "", "contact": ""},
@@ -206,6 +208,23 @@ class EasySmartDriver(PushDriver):
 
     def default_config(self, dev: dict) -> dict:
         return self.import_config(dev)
+
+    @staticmethod
+    def _network(raw: dict) -> dict:
+        """The switch's management address as a configuration section."""
+        ip = raw.get("ip") or {}
+        if not ip or int(ip.get("state") or 0) == 1:
+            return {"mode": "dhcp"}
+        prefix = ipaddress.IPv4Network(f"0.0.0.0/{ip['netmaskStr']}").prefixlen
+        return {"mode": "static", "ip": f"{ip['ipStr']}/{prefix}", "gateway": ip.get("gatewayStr") or "",
+                "dns": []}
+
+    @staticmethod
+    def _same_network(a: dict, b: dict) -> bool:
+        a, b = a or {"mode": "dhcp"}, b or {"mode": "dhcp"}
+        if a["mode"] != b["mode"]:
+            return False
+        return a["mode"] == "dhcp" or (a.get("ip"), a.get("gateway")) == (b.get("ip"), b.get("gateway"))
 
     def plan(self, cfg: dict) -> tuple[dict[int, dict], dict[int, int]]:
         """Configuration -> ({vid: {"name", "untagged", "tagged"}}, {port: pvid}).
@@ -258,8 +277,11 @@ class EasySmartDriver(PushDriver):
 
     def desired_version(self, dev: dict) -> str | None:
         vl, pvid = self.plan(self.ctl.cfg(dev))
+        net = self.ctl.cfg(dev).get("network")
         doc = {"vlans": {v: [x["name"], sorted(x["untagged"]), sorted(x["tagged"])] for v, x in vl.items()},
                "pvid": pvid}
+        if net:  # absent: the address is left as it is
+            doc["network"] = [net["mode"], net.get("ip"), net.get("gateway")]
         return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:16]
 
     def _differences(self, raw: dict, vl: dict, pvid: dict) -> list[str]:
@@ -286,6 +308,10 @@ class EasySmartDriver(PushDriver):
         try:
             raw = self.read(c)
             if not self._differences(raw, vl, pvid):
+                c.logout()
+                want = cfg.get("network")
+                if want and raw.get("ip") and not self._same_network(self._network(raw), want):
+                    self._move(dev, c, want)
                 return
             n = self.nports(raw)
             if not int(raw["qvlan"].get("state") or 0):
@@ -322,6 +348,38 @@ class EasySmartDriver(PushDriver):
         left = self._differences(raw, vl, pvid)
         if left:
             raise APIError("the switch did not take the change: " + "; ".join(left[:4]))
+        want = cfg.get("network")
+        if want and raw.get("ip") and not self._same_network(self._network(raw), want):
+            self._move(dev, c, want)
+
+    def _move(self, dev: dict, c, want: dict) -> None:
+        """Change the management address, then find the switch again (UDP
+        discovery works whatever its address) and record where it went."""
+        if want["mode"] == "dhcp":
+            c.ip_set(True)
+        else:
+            iface = ipaddress.IPv4Interface(want["ip"])
+            c.ip_set(False, str(iface.ip), str(iface.netmask), want.get("gateway") or "")
+        self.store.event(dev["mac"], "network", "management address set to " +
+                         ("DHCP" if want["mode"] == "dhcp" else want["ip"]))
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            time.sleep(5)
+            try:
+                found = [r for r in discovery.discover(3) if r["mac"] == dev["mac"]]
+            except OSError:
+                found = []
+            r = found[0] if found else None
+            if r and r["ip"] and (want["mode"] == "dhcp" and r.get("dhcp") is not False and
+                                  r["ip"] != dev["ip"] or want["mode"] == "static"
+                                  and r["ip"] == str(ipaddress.IPv4Interface(want["ip"]).ip)):
+                with self.ctl.lock:
+                    self.store.upsert_device(dev["mac"], ip=r["ip"])
+                    self.store.event(dev["mac"], "network", f"now at {r['ip']}")
+                    self.ctl.cond.notify_all()
+                return
+        raise APIError("the switch did not reappear with its new address within 90 s "
+                       "(unicli discover shows where it is)")
 
     def expand(self, dev: dict, cmd: dict) -> list[dict]:
         if cmd["action"] == "reboot":

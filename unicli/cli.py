@@ -710,7 +710,7 @@ def cmd_network(app: App):
                "dns": [d for d in (a.dns or "").split(",") if d]}
     r = app.be.call("set_section", device=a.device, section="network", value=net)
     app.note("the device will move to " + (a.address.split("/")[0] if a.net_mode == "static"
-                                            else "a DHCP address") + "; it keeps informing this controller")
+                                            else "a DHCP address") + "; UniCLI follows it there")
     _apply(app, r, "network")
 
 
