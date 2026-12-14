@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from .base import ACTIONS, CAPABILITIES, Driver, port_status
+from .easysmart import EasySmartDriver
 from .omada_eap import OmadaEAPDriver
 from .opnsense import OPNsenseDriver
 from .unifi import UniFiDriver
 
-REGISTRY: dict[str, type[Driver]] = {d.name: d for d in (UniFiDriver, OPNsenseDriver, OmadaEAPDriver)}
+REGISTRY: dict[str, type[Driver]] = {d.name: d for d in (UniFiDriver, OPNsenseDriver, OmadaEAPDriver, EasySmartDriver)}
 DEFAULT = "unifi"
 
 __all__ = ["ACTIONS", "CAPABILITIES", "DEFAULT", "Driver", "REGISTRY", "port_status"]

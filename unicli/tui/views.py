@@ -1000,6 +1000,7 @@ class SiteView(EventsView):
     def __init__(self, app):
         super().__init__(app)
         self.status: dict = {}
+        self.topo: dict = {}
         self.lines: list = []
 
     def count(self) -> int:
@@ -1016,6 +1017,7 @@ class SiteView(EventsView):
         def work():
             try:
                 self.status = self.app.call("network_status")
+                self.topo = self.app.call("topology")
             except Exception as e:  # noqa: BLE001
                 self.app.say(f"site: {e}", C.err)
             finally:
@@ -1023,20 +1025,34 @@ class SiteView(EventsView):
                 self.loading = False
         threading.Thread(target=work, daemon=True).start()
 
+    VIA = {"manual": "declared", "lldp": "LLDP", "fdb": "MAC table", "counters": "traffic match",
+           "speed": "guess"}
+
     def draw(self, y: int, h: int, w: int) -> None:
         self.maybe_load()
         st = self.status
-        if not st:
-            self.s.put(y + 1, 2, "no site networks" if self.loaded_at else "loading…", C.dim)
-            self.s.put(y + 2, 2, "add one with: unicli site add VLAN NAME --subnet ADDRESS/PREFIX "
-                                 "[--ssid NAME --passphrase -]", C.dim, maxw=w - 4)
-            return
         lines = []
+        if not st:
+            lines.append(("note", None, "no site networks" if self.loaded_at else "loading…"))
+            lines.append(("note", None, "add one with: unicli site add VLAN NAME --subnet ADDRESS/PREFIX "
+                                        "[--ssid NAME --passphrase -]"))
+            lines.append(("gap", None, None))
         for vid, n in st.items():
             lines.append(("head", vid, n))
             for d in n["devices"]:
                 lines.append(("dev", vid, d))
+            for p in n.get("paths") or []:
+                lines.append(("path", vid, p))
             lines.append(("gap", vid, None))
+        if self.topo:
+            lines.append(("title", None, "Physical links"))
+            for lk in self.topo.get("links", []):
+                lines.append(("link", None, lk))
+            for sg in self.topo.get("segments", []):
+                lines.append(("note", None, f"unmanaged switch on {sg['at']['label']}: {', '.join(sg['devices'])}"))
+            for n in self.topo.get("unplaced", []):
+                lines.append(("note", None, f"{n['name']}: not placed yet (unicli link add, or wait for traffic "
+                                            f"matching)"))
         self.lines = lines
         rows = h - 1
         self.sel = min(self.sel, max(0, len(lines) - 1))
@@ -1054,6 +1070,25 @@ class SiteView(EventsView):
                 self.s.put(ry, 12, (item["name"] or item["mac"])[:24], C.text)
                 self.s.put(ry, 38, f"{item['state']:<8}", attr)
                 self.s.put(ry, 48, item["detail"] or "", C.dim, maxw=w - 50)
+            elif kind == "path":
+                attr = getattr(C, self.COLORS.get(item["state"], "warn"))
+                self.s.put(ry, 4, "path", C.dim)
+                self.s.put(ry, 12, item["path"] or item["ap"], C.text, maxw=max(10, w - 40))
+                x = min(w - 26, max(38, 12 + len(item["path"] or item["ap"]) + 2))
+                self.s.put(ry, x, item["state"], attr)
+                self.s.put(ry, x + len(item["state"]) + 2, item["detail"] or "", C.dim, maxw=max(0, w - x - 14))
+            elif kind == "title":
+                self.s.put(ry, 2, item, C.title)
+            elif kind == "note":
+                self.s.put(ry, 4, item, C.dim, maxw=w - 6)
+            elif kind == "link":
+                x = self.s.put(ry, 4, item["a"]["label"], C.text)
+                x = self.s.put(ry, x + 1, "──", C.accent)
+                x = self.s.put(ry, x + 1, item["b"]["label"], C.text)
+                sp = item.get("speed") or 0
+                spd = (f"{sp / 1000:g}G" if sp >= 1000 else f"{sp}M") if sp else ""
+                self.s.put(ry, x + 2, f"{spd}  {self.VIA.get(item['via'], item['via'])}",
+                           C.dim if item["trusted"] else C.warn)
 
 
 __all__ = ["VlansView", "SwitchView", "SecurityView", "DevicesView", "StatsView", "EventsView", "SiteView",

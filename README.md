@@ -283,6 +283,7 @@ that has not been discovered yet with a driver other than the default one.
 | `unifi` | UniFi switches | inform protocol, SSH for adoption | switch |
 | `opnsense` | OPNsense routers (tested 25.7) | REST API; SSH to assign interfaces | router |
 | `omada-eap` | TP-Link Omada access points in standalone mode (tested EAP670, fw 1.0.9) | the web interface's JSON API | access point |
+| `easysmart` | TP-Link Easy Smart switches (TL-SG1024DE, TL-SG108E, ...) | the web interface (HTTP) | switch |
 
 **OPNsense.** Create an API key (System > Access > Users, a user with
 rights for Interfaces, VLANs, Firewall, Dnsmasq and Diagnostics) and put
@@ -303,6 +304,48 @@ Omada controller): `unicli adopt --driver omada-eap AP-IP -u admin -p PASSWORD`.
 UniCLI manages only the SSIDs of the site networks; other SSIDs and
 settings are left alone. Changing SSIDs restarts the radios, so Wi-Fi
 clients reconnect for a few seconds.
+
+**Easy Smart switches** answer `unicli discover` (TP-Link's UDP discovery,
+which finds them whatever their IP address, even in another subnet); adopt
+with `unicli adopt MAC-OR-IP --driver easysmart -u admin -p PASSWORD`.
+UniCLI must be able to reach the switch's address, so put it in a subnet
+this machine is on (or turn on DHCP in its web interface).
+UniCLI sets their 802.1Q VLANs and PVIDs and reads port status and packet
+counters; other settings stay as they are, and a configuration that asks
+for more is refused. Adopting imports the switch's current VLANs, so it
+changes nothing. These switches have no MAC table or LLDP UniCLI can read:
+they are placed in the topology from the other devices' data, by traffic
+matching, or with `unicli link add`. Lock-out guard: the port leading to
+the controller keeps VLAN 1 untagged, and while UniCLI does not know which
+port that is, it will not take VLAN 1 off any port that is up. The web
+protocol follows the open-source clients for these switches (TL-SG108E/
+108PE/105E); the DE models are not verified yet, and adoption fails with a
+clear message, before changing anything, if the switch's pages differ.
+
+### Physical topology
+
+`unicli topology` shows which port of which device is cabled to which,
+and a tree from the router. Links come from (most trusted first):
+
+| From | How |
+|---|---|
+| declared | `unicli link add A:PORT B:PORT` (e.g. `OPNsense.internal:igc1 EAP670:1`, `controller:enp1s0 USW:1`); `unicli link list`, `unicli link remove A:PORT` |
+| LLDP | the neighbour announced itself on the port |
+| MAC table | the device was learned on the port with no managed device in between (UniFi switches; OPNsense's ARP table on routed ports and, over SSH, its bridge tables) |
+| traffic match | one port sent what the other received, window after window (needs ~10 minutes of counters) |
+| guess (speed) | the only unexplained pair of ports linking at the same speed: shown, never acted on |
+
+A port where several devices are learned with nothing managed in between
+is shown as an unmanaged switch. The controller host is part of the map
+("controller").
+
+The topology is what makes trunks right: for each site network with
+SSIDs, `unicli site status` shows the path from the router to every access
+point and checks that each switch port on it carries the VLAN tagged and
+that the access point is behind the router's trunk port. When the path is
+made of trusted links, UniCLI tags the VLAN on those switch ports itself
+(ports set to "all" already carry every VLAN). It only adds; it never
+takes a VLAN off a port on its own.
 
 ### Site networks
 
@@ -479,6 +522,7 @@ disassembling `mcad`/`ubntconf` (MIPS16):
 unicli/controller.py  vendor-neutral core: devices, command queue, stats, API
 unicli/devcfg.py      vendor-neutral configuration model and validation
 unicli/networks.py    site networks (VLANs for router, switches and APs at once)
+unicli/topology.py    physical links between devices and the paths over them
 unicli/drivers/       vendor drivers; base.py is the interface
   unifi/__init__.py   UniFi driver: inform handling, adoption, provisioning
   unifi/inform.py     inform packet codec (AES-CBC/GCM, zlib, snappy)
@@ -487,6 +531,7 @@ unicli/drivers/       vendor drivers; base.py is the interface
   unifi/ssh.py        UniFi SSH helpers (set-inform, DHCP guard)
   opnsense/           OPNsense driver: REST client, SSH assignment helper
   omada_eap/          Omada access point driver: web API client
+  easysmart/          TP-Link Easy Smart switch driver: web interface client
 unicli/server.py      inform HTTP server, control socket, uniclid
 unicli/cli.py         unicli (service client / on-demand runtime)
 unicli/shell.py       interactive shell and tab completion

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import ssl
 import urllib.error
 import urllib.request
@@ -145,6 +146,32 @@ class OPNsense:
         return self.call(path).get("rows", [])
 
     # -- SSH ---------------------------------------------------------------
+    def shell(self, cmd: str, timeout: float = 30) -> str:
+        """Run a read-only command on the router (SSH key login)."""
+        if not self.ssh_key:
+            raise OPNsenseError("no SSH key configured (opnsense_ssh_key)")
+        try:
+            with DeviceSSH(self.host, self.ssh_user, None, key_filename=self.ssh_key, timeout=10) as s:
+                rc, out, err = s.run_plain(cmd, timeout=timeout)
+        except SSHError as e:
+            raise OPNsenseError(f"SSH: {e}") from None
+        if rc != 0:
+            raise OPNsenseError(f"{cmd.split()[0]}: rc {rc}: {(err or out).strip()[:200]}")
+        return out
+
+    def bridge_fdb(self) -> list[dict]:
+        """Learned MACs of every bridge: [{"bridge", "mac", "member"}]."""
+        out = self.shell("for b in $(/sbin/ifconfig -g bridge); do echo \"== $b\"; /sbin/ifconfig $b addr; done")
+        rows, br = [], None
+        for line in out.splitlines():
+            if line.startswith("== "):
+                br = line[3:].strip()
+                continue
+            m = re.match(r"\s*([0-9a-f]{2}(?::[0-9a-f]{2}){5})\s+Vlan\d+\s+(\S+)", line)
+            if m and br:
+                rows.append({"bridge": br, "mac": m.group(1), "member": m.group(2)})
+        return rows
+
     def php(self, op: str, **args) -> dict:
         if not self.ssh_key:
             raise OPNsenseError("no SSH key configured (opnsense_ssh_key)")

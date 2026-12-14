@@ -18,7 +18,7 @@ import shutil
 import threading
 import time
 
-from . import devcfg, drivers, networks, sitekey, sshutil
+from . import devcfg, drivers, networks, sitekey, sshutil, topology
 from .drivers.base import ACTIONS, Driver
 from .errors import APIError
 from .settings import Settings
@@ -52,6 +52,9 @@ class Controller:
             if name not in drivers.REGISTRY:
                 raise ValueError(f"unknown driver {name!r}; known: {', '.join(drivers.REGISTRY)}")
             self.drivers[name] = drivers.REGISTRY[name](self)
+        self._host_samples: dict[int, list] = {}  # this host's port counters, for topology
+        self._topo: tuple = (0.0, None)
+        self._last_paths = 0.0
 
     # ------------------------------------------------------------------
     # helpers
@@ -243,7 +246,274 @@ class Controller:
                 drv.tick()
             except Exception:
                 log.exception("%s driver tick failed", drv.name)
+        self._sample_host()
+        if time.time() - self._last_paths > 60:
+            self._last_paths = time.time()
+            try:
+                self._enforce_paths(self.networks())
+            except Exception:
+                log.exception("VLAN path check failed")
         self.store.prune(self.s.stats_retention_days)
+
+    # ------------------------------------------------------------------
+    # physical topology (unicli/topology.py)
+    # ------------------------------------------------------------------
+    SAMPLE_KEEP = 2700  # seconds of counters kept for correlation
+
+    def _sample_host(self) -> None:
+        t = time.time()
+        for p in topology.host_ports():
+            buf = self._host_samples.setdefault(p["port"], [])
+            if buf and t - buf[-1][0] < 30:
+                continue
+            buf.append((t, p["rx_bytes"], p["tx_bytes"], p["rx_packets"], p["tx_packets"]))
+            while buf and t - buf[0][0] > self.SAMPLE_KEEP:
+                buf.pop(0)
+
+    def _samples(self) -> dict:
+        out: dict = {}
+
+        def put(key, ts, rxb, txb, rxp, txp):
+            e = out.setdefault(key, {"bytes": [], "packets": []})
+            if rxb is not None and txb is not None:
+                e["bytes"].append((ts, rxb, txb))
+            if rxp is not None and txp is not None:
+                e["packets"].append((ts, rxp, txp))
+        for r in self.store.query("SELECT ts, mac, port, rx_bytes, tx_bytes, rx_packets, tx_packets "
+                                  "FROM port_stats WHERE ts > ? ORDER BY ts", (time.time() - self.SAMPLE_KEEP,)):
+            put((r["mac"], r["port"]), r["ts"], r["rx_bytes"], r["tx_bytes"], r["rx_packets"], r["tx_packets"])
+        for port, buf in self._host_samples.items():
+            for row in buf:
+                put(("controller", port), *row)
+        return out
+
+    def _topo_nodes(self) -> list:
+        nodes = []
+        for d in self.store.devices():
+            drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+            if d["state"] != "adopted" or not drv or not d.get("last_inform"):
+                continue
+            try:
+                macs = {str(m).lower(): p for m, p in drv.macs(d).items()}
+                nodes.append(topology.Node(d["mac"], d["name"] or d["mac"], drv.site_role or "device",
+                                           drv.ports(d), macs, drv.fdb(d), drv.lldp(d),
+                                           bridge=drv.site_role in ("switch", "router")))
+            except Exception:  # noqa: BLE001 - a bad status document must not hide the rest
+                log.exception("topology: %s", d["mac"])
+        hp = topology.host_ports()
+        nodes.append(topology.Node("controller", "controller", "controller", hp,
+                                   {p["mac"]: p["port"] for p in hp if p.get("mac")}, None, [], bridge=False))
+        return nodes
+
+    def topology(self, fresh: bool = False) -> tuple[list, dict]:
+        t, cached = self._topo
+        if cached and not fresh and time.time() - t < 20:
+            return cached
+        nodes = self._topo_nodes()
+        topo = topology.infer(nodes, self.store.get_setting("links") or [], self._samples())
+        self._topo = (time.time(), (nodes, topo))
+        return nodes, topo
+
+    @staticmethod
+    def _root(nodes: list) -> str:
+        return next((n.id for n in nodes if n.role == "router"), "controller")
+
+    def port_toward_controller(self, mac: str) -> int | None:
+        """The port of device mac on the path to this host, if known
+        through trusted links (lock-out guards)."""
+        nodes, topo = self.topology()
+        trusted = {**topo, "links": [lk for lk in topo["links"] if lk["via"] in topology.TRUSTED],
+                   "segments": topo["segments"]}
+        hops = topology.paths(nodes, trusted, "controller").get(mac)
+        return hops[-1]["in"] if hops else None
+
+    def _resolve_port(self, node, port) -> int:
+        if node is None:
+            raise APIError("no such device in the topology")
+        idx = node.port_from_id(str(port))
+        if idx is None:
+            raise APIError(f"{node.name} has no port {port!r}: "
+                           + ", ".join(node.label(i) for i in sorted(node.ports)))
+        return idx
+
+    def _topo_node(self, ref: str):
+        nodes, _ = self.topology(fresh=True)
+        if ref in ("controller", "this", "host"):
+            return next(n for n in nodes if n.id == "controller")
+        d = self.resolve(ref)
+        n = next((n for n in nodes if n.id == d["mac"]), None)
+        if n is None:
+            raise APIError(f"{d['name'] or d['mac']} has no status yet")
+        return n
+
+    def api_link_add(self, a: str, a_port, b: str, b_port) -> dict:
+        """Declare a cable: device a port a_port to device b port b_port
+        ("controller" is this host)."""
+        na, nb = self._topo_node(a), self._topo_node(b)
+        pa, pb = self._resolve_port(na, a_port), self._resolve_port(nb, b_port)
+        if na.id == nb.id:
+            raise APIError("a link joins two different devices")
+        with self.lock:
+            links = [lk for lk in self.store.get_setting("links") or []
+                     if not ({tuple(lk["a"]), tuple(lk["b"])} & {(na.id, pa), (nb.id, pb)})]
+            links.append({"a": [na.id, pa], "b": [nb.id, pb]})
+            self.store.set_setting("links", links)
+            self.store.event(None, "topology", f"link {na.label(pa)} - {nb.label(pb)} declared")
+        self._topo = (0.0, None)
+        return {"a": na.label(pa), "b": nb.label(pb)}
+
+    def api_link_remove(self, device: str, port) -> dict:
+        n = self._topo_node(device)
+        p = self._resolve_port(n, port)
+        with self.lock:
+            links = self.store.get_setting("links") or []
+            keep = [lk for lk in links if (n.id, p) not in {tuple(lk["a"]), tuple(lk["b"])}]
+            if len(keep) == len(links):
+                raise APIError(f"no declared link on {n.label(p)}")
+            self.store.set_setting("links", keep)
+            self.store.event(None, "topology", f"declared link on {n.label(p)} removed")
+        self._topo = (0.0, None)
+        return {"removed": n.label(p)}
+
+    def api_topology(self) -> dict:
+        nodes, topo = self.topology(fresh=True)
+        by = {n.id: n for n in nodes}
+
+        def end(e):
+            n = by[e[0]]
+            return {"id": n.id, "name": n.name, "role": n.role, "port": e[1],
+                    "label": n.label(e[1]) if e[1] is not None else f"{n.name} (port unknown)"}
+        links = [{"a": end(lk["a"]), "b": end(lk["b"]), "via": lk["via"], "speed": lk["speed"],
+                  "note": lk["note"], "trusted": lk["via"] in topology.TRUSTED} for lk in topo["links"]]
+        segments = [{"at": end(sg["at"]), "devices": [by[i].name for i in sg["nodes"]], "hosts": sg["hosts"]}
+                    for sg in topo["segments"]]
+        hosts = [{"at": end(list(k)), "count": v} for k, v in sorted(topo["hosts"].items(), key=str)]
+        root = self._root(nodes)
+        tree, seen, island = [], set(), 0
+        starts = [root] + ["controller"] + [n.id for n in nodes]
+        for start in starts:
+            if start in seen:
+                continue
+            pth = topology.paths(nodes, topo, start)
+            if len(pth) < 2 and start != root:
+                continue  # a device on its own: listed as unplaced
+            for nid, hops in sorted(pth.items(), key=lambda kv: [str(h["node"]) + str(h["in"]) for h in kv[1]]):
+                parent = hops[-2] if len(hops) > 1 else None
+                tree.append({"id": nid, "name": by[nid].name, "role": by[nid].role, "depth": len(hops) - 1,
+                             "via": hops[-1]["via"], "island": island,
+                             "from": by[parent["node"]].label(parent["out"]) if parent and parent["out"] is not None
+                             else (by[parent["node"]].name if parent else None),
+                             "port": by[nid].label(hops[-1]["in"]) if hops[-1]["in"] is not None else None})
+            seen |= set(pth)
+            island += 1
+        unplaced = [{"id": n.id, "name": n.name, "role": n.role} for n in nodes if n.id not in seen]
+        return {"root": by[root].name, "links": links, "segments": segments, "hosts": hosts,
+                "tree": tree, "unplaced": unplaced, "declared": len(self.store.get_setting("links") or [])}
+
+    def _vlan_paths(self, nets: dict, fresh: bool = False) -> tuple[dict, dict]:
+        """Per site network with SSIDs, the path from the router to every
+        access point and whether each switch port on it carries the VLAN
+        tagged.  Also returns {switch mac: {port: {vids}}}: tags missing on
+        paths made only of trusted links."""
+        nodes, topo = self.topology(fresh)
+        by = {n.id: n for n in nodes}
+        root = self._root(nodes)
+        pth = topology.paths(nodes, topo, root)
+        router = by[root] if by[root].role == "router" else None
+        trunk = self.cfg(self.store.get_device(router.id)).get("trunk") if router else None
+        res: dict = {}
+        need: dict = {}
+        for vid, net in nets.items():
+            out = res.setdefault(vid, [])
+            if not net.get("ssids"):
+                continue
+            for ap in (n for n in nodes if n.role == "ap"):
+                hops = pth.get(ap.id)
+                if not hops:
+                    out.append({"ap": ap.name, "state": "unknown", "path": "",
+                                "detail": f"no known path from {by[root].name}: see unicli topology"})
+                    continue
+                problems, notes, desc, add = [], [], [], []
+                guess = [h for h in hops[1:] if h["via"] == "speed"]
+                for h in hops:
+                    n = by.get(h["node"])
+                    if n.role == "router":
+                        pname = (n.ports.get(h["out"], {}).get("name") or "").split(" ")[0]
+                        desc.append(n.label(h["out"]))
+                        if trunk and pname and pname != trunk:
+                            problems.append(f"{ap.name} is behind {pname}, the trunk is {trunk}")
+                    elif n.role == "switch":
+                        dev = self.store.get_device(n.id)
+                        cfg = self.cfg(dev)
+                        desc.append(f"{n.name} {h['in'] if h['in'] is not None else '?'}→"
+                                    f"{h['out'] if h['out'] is not None else '?'}")
+                        for port in (h["in"], h["out"]):
+                            if port is None:
+                                notes.append(f"a port of {n.name} on the path is unknown")
+                                continue
+                            if str(port) not in cfg.get("ports", {}):
+                                continue
+                            mem = devcfg.port_vlan_membership(cfg, str(port)).get(int(vid))
+                            if mem != "tagged":
+                                problems.append(f"{n.name} port {port} " + (
+                                    f"has VLAN {vid} untagged" if mem else f"does not carry VLAN {vid}"))
+                                if mem is None:
+                                    add.append((n.id, port))
+                    elif h["node"] == ap.id:
+                        desc.append(ap.name)
+                    if h["via"] == "segment":
+                        notes.append("through an unmanaged switch")
+                if guess:
+                    notes.append("a link on the path is a guess (confirm it with unicli link add)")
+                elif add:
+                    for sid, port in add:
+                        need.setdefault(sid, {}).setdefault(port, set()).add(int(vid))
+                state = "missing" if problems else ("unverified" if guess or any("unknown" in x for x in notes)
+                                                    else "ok")
+                out.append({"ap": ap.name, "state": state, "path": " → ".join(desc),
+                            "detail": "; ".join(problems + notes)})
+        return res, need
+
+    def _enforce_paths(self, nets: dict, fresh: bool = False) -> list[str]:
+        """Tag site VLANs on the switch ports between the router and the
+        access points (trusted links only; ports set to "all" already carry
+        every VLAN).  Returns what was changed."""
+        if not nets:
+            return []
+        _, need = self._vlan_paths(nets, fresh)
+        done = []
+        for sid, ports in need.items():
+            with self.lock:
+                d = self.store.get_device(sid)
+                drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+                if "vlans" not in drv.capabilities:
+                    continue
+                cfg = self.cfg(d)
+                changed = []
+                for port, vids in sorted(ports.items()):
+                    p = cfg["ports"].get(str(port))
+                    if p is None or p.get("tagged", "all") == "all":
+                        continue
+                    have = [] if p["tagged"] == "none" else list(p["tagged"])
+                    new = [v for v in sorted(vids) if v not in have and v != p.get("native_vlan")
+                           and str(v) in cfg["vlans"]]
+                    if new:
+                        p["tagged"] = sorted(have + new)
+                        changed.append(f"port {port} +{','.join(map(str, new))}")
+                if not changed:
+                    continue
+                try:
+                    cfg = drv.validate(cfg, d)
+                except (devcfg.ConfigError, APIError) as e:
+                    self.store.event(sid, "topology", f"could not tag the VLAN path: {e}")
+                    continue
+                self.store.upsert_device(sid, desired_cfg=json.dumps(cfg))
+                msg = "tagged on the path to the access points: " + "; ".join(changed)
+                self.store.event(sid, "topology", msg)
+                done.append(f"{d['name'] or sid}: {msg}")
+                self.cond.notify_all()
+            drv.changed(sid)
+        return done
 
     # ------------------------------------------------------------------
     # API (exposed over the control socket and used by on-demand mode)
@@ -349,6 +619,10 @@ class Controller:
                 if json.dumps(cfg, sort_keys=True) != json.dumps(self.cfg(d), sort_keys=True):
                     self.store.upsert_device(d["mac"], desired_cfg=json.dumps(cfg))
             self.cond.notify_all()
+        try:
+            self._enforce_paths(nets, fresh=True)
+        except Exception:  # noqa: BLE001 - the network itself is stored
+            log.exception("VLAN path check failed")
         for d in self.store.devices():
             drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
             if d["state"] == "adopted" and drv and drv.site_role:
@@ -378,6 +652,12 @@ class Controller:
                 res[vid]["devices"].append({"mac": d["mac"], "name": d["name"], "role": drv.site_role,
                                             "state": st, "detail": detail})
                 if st not in ("ok", "n/a"):
+                    res[vid]["converged"] = False
+        if nets:
+            paths, _ = self._vlan_paths(nets, fresh=True)
+            for vid, ps in paths.items():
+                res[vid]["paths"] = ps
+                if any(p["state"] != "ok" for p in ps):
                     res[vid]["converged"] = False
         return res
 

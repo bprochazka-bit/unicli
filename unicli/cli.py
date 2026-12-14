@@ -328,8 +328,82 @@ def _site_status(app: App, only: str | None = None) -> None:
         print(f"VLAN {vid} {n['name']}: {mark}")
         table([["", d["role"], d["name"] or d["mac"], d["state"], d["detail"]] for d in n["devices"]],
               ["", "ROLE", "DEVICE", "STATE", "DETAIL"])
+        if n.get("paths"):
+            table([["", "path", p["path"] or "-", p["state"], p["detail"]] for p in n["paths"]],
+                  ["", "", "ROUTER → ACCESS POINT", "STATE", "DETAIL"])
     if any(not n["converged"] for n in st.values()):
         app.rc = app.rc or EXIT_UNCONFIRMED
+
+
+def _speed(mbps) -> str:
+    if not mbps:
+        return "-"
+    return f"{mbps / 1000:g}G" if mbps >= 1000 else f"{mbps}M"
+
+
+VIA = {"manual": "declared", "lldp": "LLDP", "fdb": "MAC table", "counters": "traffic match",
+       "speed": "guess (speed)"}
+
+
+def cmd_topology(app: App):
+    t = app.be.call("topology")
+    if app.out(t):
+        return
+    if t["links"]:
+        table([[lk["a"]["label"], "──", lk["b"]["label"], _speed(lk["speed"]), VIA.get(lk["via"], lk["via"]),
+                lk["note"] or ""] for lk in t["links"]], ["DEVICE PORT", "", "DEVICE PORT", "SPEED", "FROM", "NOTE"])
+    else:
+        print("no links found yet", file=sys.stderr)
+    for sg in t["segments"]:
+        print(f"unmanaged switch on {sg['at']['label']}: {', '.join(sg['devices'])}"
+              + (f" and {sg['hosts']} other hosts" if sg["hosts"] else ""))
+    print()
+    for n in t["tree"]:
+        if n["depth"] == 0:
+            if n["island"]:
+                print("\nnot connected to the router as far as UniCLI can tell:")
+            print(f"  {n['name']} ({n['role']})")
+            continue
+        via = "" if n["via"] in ("manual", "lldp", "fdb", "counters") else f"   [{VIA.get(n['via'], n['via'])}]"
+        port = f" {n['port'].split(' ', 1)[1] if n['port'] and n['port'].startswith(n['name']) else n['port'] or ''}"
+        print(f"  {'    ' * (n['depth'] - 1)}└─ {n['from']} ── {n['name']}{port.rstrip()} ({n['role']}){via}")
+    for n in t["unplaced"]:
+        print(f"  ?  {n['name']} ({n['role']}): not placed yet "
+              f"(traffic matching needs ~10 minutes of counters, or: unicli link add)")
+    hosts = [h for h in t["hosts"] if h["count"]]
+    if hosts:
+        print()
+        print("other hosts: " + ", ".join(f"{h['at']['label']}: {h['count']}" for h in hosts))
+
+
+def _port_ref(s: str) -> tuple[str, str]:
+    dev, sep, port = s.rpartition(":")
+    if not sep or not dev or not port:
+        raise APIError(f"{s!r}: give DEVICE:PORT, e.g. USW-Lite-8-PoE:1 or OPNsense:igc1 or controller:enp1s0")
+    return dev, port
+
+
+def cmd_link(app: App):
+    a = app.a
+    if a.action == "list":
+        t = app.be.call("topology")
+        rows = [lk for lk in t["links"] if lk["via"] == "manual"]
+        if app.out(rows):
+            return
+        table([[lk["a"]["label"], "──", lk["b"]["label"]] for lk in rows], ["DEVICE PORT", "", "DEVICE PORT"])
+        return
+    if a.action == "add":
+        if not a.b:
+            raise APIError("link add A:PORT B:PORT")
+        (da, pa), (db, pb) = _port_ref(a.a), _port_ref(a.b)
+        r = app.be.call("link_add", a=da, a_port=pa, b=db, b_port=pb)
+        if not app.out(r):
+            print(f"link {r['a']} ── {r['b']}")
+        return
+    d, p = _port_ref(a.a)
+    r = app.be.call("link_remove", device=d, port=p)
+    if not app.out(r):
+        print(f"removed the declared link on {r['removed']}")
 
 
 def cmd_site(app: App):
@@ -1022,6 +1096,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--passphrase", help="WPA2 passphrase for --ssid ('-' asks); needed to create an SSID")
     p.add_argument("--bands", help="2g,5g (default both)")
     p.add_argument("--hidden", action="store_true", help="do not broadcast the SSID")
+
+    add("topology", cmd_topology, "physical links between devices, found or declared", dev=False,
+        aliases=["topo"])
+    p = add("link", cmd_link, "declare (or remove) a cable the controller cannot find itself", dev=False)
+    p.add_argument("action", choices=["list", "add", "remove"], help="what to do")
+    p.add_argument("a", nargs="?", default="", help="DEVICE:PORT (device 'controller' is this host)")
+    p.add_argument("b", nargs="?", help="add: the other end, DEVICE:PORT")
 
     p = add("config", cmd_config, "show/set/load device configuration", dev=False)
     p.add_argument("action", choices=["show", "set", "load", "provision"], help="what to do")

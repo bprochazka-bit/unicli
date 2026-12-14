@@ -230,6 +230,23 @@ class Driver:
         network; state is ok, pending, missing or error."""
         return {}
 
+    # -- physical topology (unicli/topology.py) ----------------------------
+    def macs(self, dev: dict) -> dict[str, int | None]:
+        """The device's own MAC addresses -> the port each belongs to (None:
+        the device as a whole).  Used to recognise the device in other
+        devices' MAC tables and LLDP data."""
+        return {dev["mac"]: None}
+
+    def fdb(self, dev: dict) -> dict[int, set[str]] | None:
+        """Forwarding table: port -> MACs learned there.  None when the
+        device has none; ports absent from the dict are unknown."""
+        return None
+
+    def lldp(self, dev: dict) -> list[dict]:
+        """LLDP neighbours: [{"port": local port, "chassis": MAC or id,
+        "port_id": remote port id, "name": remote system name}]."""
+        return []
+
     def ssh_candidates(self, dev: dict) -> list[tuple[str, str]]:
         c = self.ctl.device_creds()
         cands = [(c["username"], c["password"])]

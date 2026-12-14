@@ -666,6 +666,10 @@ class FakeOPNsense:
         self.vlans, self.assigned, self.ranges, self.rules = [], {}, [], []
         self.listen = ["lan"]
         self.calls = []
+        self.fdb = []
+
+    def bridge_fdb(self):
+        return self.fdb
 
     def call(self, path, data=None):
         if path == "interfaces/overview/interfacesInfo":
@@ -834,3 +838,245 @@ class CryptTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ----------------------------------------------------------------------
+# physical topology
+# ----------------------------------------------------------------------
+def _node(id, role, ups, macs=None, fdb=None, lldp=None, speed=1000, bridge=None):
+    from unicli.topology import Node
+    ports = [{"port": i, "name": f"Port {i}", "up": i in ups, "speed": speed if i in ups else 0}
+             for i in range(1, max(ups or [1]) + 1)]
+    return Node(id, id, role, ports, macs or {id: None}, fdb, lldp or [],
+                bridge=role in ("switch", "router") if bridge is None else bridge)
+
+
+class TopologyTest(unittest.TestCase):
+    def links(self, topo):
+        return sorted(tuple(sorted([tuple(lk["a"]), tuple(lk["b"])])) + (lk["via"],) for lk in topo["links"])
+
+    def test_fdb_chain(self):
+        from unicli.topology import infer, paths
+        # router -- s1:1 ; s1:5 -- s2:1 ; s2:3 -- ap
+        r = _node("r", "router", {2})
+        s1 = _node("s1", "switch", {1, 5}, fdb={1: {"r"}, 5: {"s2", "ap", "aa:aa:aa:aa:aa:01"}})
+        s2 = _node("s2", "switch", {1, 3}, fdb={1: {"s1", "r"}, 3: {"ap"}})
+        ap = _node("ap", "ap", {1}, bridge=False)
+        topo = infer([r, s1, s2, ap])
+        self.assertEqual(self.links(topo), [(("ap", 1), ("s2", 3), "fdb"), (("r", 2), ("s1", 1), "fdb"),
+                                           (("s1", 5), ("s2", 1), "fdb")])
+        hops = paths([r, s1, s2, ap], topo, "r")["ap"]
+        self.assertEqual([(h["node"], h["in"], h["out"]) for h in hops],
+                         [("r", None, 2), ("s1", 1, 5), ("s2", 1, 3), ("ap", 1, None)])
+
+    def test_lldp_and_segment(self):
+        from unicli.topology import infer
+        s1 = _node("s1", "switch", {1, 2}, fdb={2: {"ap2", "ap3"}},
+                   lldp=[{"port": 1, "chassis": "s2", "port_id": "Port 4"}])
+        s2 = _node("s2", "switch", {4}, fdb={})
+        ap2, ap3 = _node("ap2", "ap", {1}, bridge=False), _node("ap3", "ap", {1}, bridge=False)
+        topo = infer([s1, s2, ap2, ap3])
+        self.assertEqual(self.links(topo), [(("s1", 1), ("s2", 4), "lldp")])
+        self.assertEqual(topo["segments"][0]["at"], ["s1", 2])
+        self.assertEqual(topo["segments"][0]["nodes"], ["ap2", "ap3"])
+
+    def test_blind_switch_and_counters(self):
+        from unicli.topology import infer
+        # s1:3 -- es (no MAC table) ; the AP behind es is found by its counters
+        s1 = _node("s1", "switch", {3}, fdb={3: {"es", "ap"}})
+        es = _node("es", "switch", {1, 2, 7})
+        ap = _node("ap", "ap", {1}, bridge=False)
+        samples, rx, tx = {}, 0, 0
+        for i in range(40):
+            rx, tx = rx + 1000 + 37 * (i % 7), tx + 400 + 91 * (i % 5)
+            samples.setdefault(("ap", 1), {"packets": []})["packets"].append((i * 60, rx, tx))
+            samples.setdefault(("es", 7), {"packets": []})["packets"].append((i * 60 + 5, tx, rx))
+            samples.setdefault(("es", 2), {"packets": []})["packets"].append((i * 60, i * 999, i * 5))
+        topo = infer([s1, es, ap], samples=samples)
+        got = self.links(topo)
+        self.assertIn((("es", None), ("s1", 3), "fdb"), got)  # es's own uplink port: not knowable here
+        self.assertIn((("ap", 1), ("es", 7), "counters"), got)
+
+    def test_manual_wins(self):
+        from unicli.topology import infer
+        s1 = _node("s1", "switch", {1}, fdb={1: {"ap"}})
+        ap = _node("ap", "ap", {1}, bridge=False)
+        topo = infer([s1, ap], manual=[{"a": ["s1", 1], "b": ["ap", 1]}])
+        self.assertEqual(self.links(topo), [(("ap", 1), ("s1", 1), "manual")])
+
+
+class JSParseTest(unittest.TestCase):
+    def test_pages(self):
+        from unicli.drivers.easysmart.client import js_var, mask_ports
+        html = """<script>
+var info_ds = {
+descriStr:["TL-SG1024DE"],
+macStr:["50:C7:BF:00:00:01"], // the MAC
+firmwareStr:['1.0.0 Build 20200617 Rel.40876']
+};
+var max_port_num = 24;
+var qvlan_ds = {state:1,portNum:24,vids:[1,30],count:2,maxVids:32,names:['Default','cams'],
+ tagMbrs:[0x0,0x80],untagMbrs:[0xFFFFFF,0x10],lagIds:[0,0]};
+var logonInfo = new Array(
+0,
+0,0);
+</script>"""
+        self.assertEqual(js_var(html, "info_ds")["macStr"], ["50:C7:BF:00:00:01"])
+        self.assertEqual(js_var(html, "max_port_num"), 24)
+        q = js_var(html, "qvlan_ds")
+        self.assertEqual((q["vids"], q["names"]), ([1, 30], ["Default", "cams"]))
+        self.assertEqual(mask_ports(q["tagMbrs"][1], 24), [8])
+        self.assertEqual(len(mask_ports(q["untagMbrs"][0], 24)), 24)
+        self.assertEqual(js_var(html, "logonInfo")[0], 0)
+        self.assertIsNone(js_var(html, "nothing"))
+
+
+class FakeEasySmart:
+    def __init__(self, n=8):
+        from unicli.drivers.easysmart.client import port_mask
+        self.mask = port_mask
+        self.n, self.state, self.writes = n, 1, []
+        self.vl = {1: {"name": "Default", "u": set(range(1, n + 1)) - {5}, "t": set()},
+                   30: {"name": "cams", "u": {5}, "t": {8}}}
+        self.pv = {p: 1 for p in range(1, n + 1)}
+        self.pv[5] = 30
+        self.up = {1, 3, 5, 8}
+
+    def sysinfo(self):
+        return {"descriStr": "TL-SG1024DE", "macStr": "50:C7:BF:00:00:01", "ipStr": "10.0.0.30",
+                "firmwareStr": "1.0.0 Build 20200617", "hardwareStr": "TL-SG1024DE 4.0"}
+
+    def port_settings(self):
+        return {"state": [1] * self.n, "spd_act": [6 if p in self.up else 0 for p in range(1, self.n + 1)],
+                "max_port_num": self.n}
+
+    def port_stats(self):
+        return {"pkts": [0] * (4 * self.n)}
+
+    def vlans(self):
+        v = sorted(self.vl)
+        return {"state": self.state, "portNum": self.n, "count": len(v), "maxVids": 32, "vids": v,
+                "names": [self.vl[x]["name"] for x in v], "tagMbrs": [self.mask(self.vl[x]["t"]) for x in v],
+                "untagMbrs": [self.mask(self.vl[x]["u"]) for x in v]}
+
+    def pvids(self):
+        return {"pvids": [self.pv[p] for p in range(1, self.n + 1)]}
+
+    def vlan_enable(self):
+        self.state = 1
+
+    def vlan_set(self, vid, name, types, n):
+        self.writes.append(("vlan", vid, dict(types)))
+        self.vl[vid] = {"name": name, "u": {p for p, t in types.items() if t == 0},
+                        "t": {p for p, t in types.items() if t == 1}}
+
+    def vlan_delete(self, vid):
+        self.writes.append(("delete", vid))
+        del self.vl[vid]
+
+    def pvid_set(self, ports, vid):
+        self.writes.append(("pvid", tuple(ports), vid))
+        for p in ports:
+            self.pv[p] = vid
+
+    def logout(self):
+        pass
+
+
+class EasySmartTest(unittest.TestCase):
+    """TL-SG1024DE between the router and the access point."""
+    from unicli.errors import APIError
+
+    def setUp(self):
+        import tempfile
+        from unicli import topology
+        from unicli.controller import Controller
+        from unicli.drivers import base
+        from unicli.settings import Settings
+        from unicli.store import Store
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        st = Settings(state_dir=self.tmp.name, inform_host="10.0.0.1",
+                      drivers=["unifi", "opnsense", "omada-eap", "easysmart"])
+        self.store = Store(st.db_path)
+        self.addCleanup(self.store.close)
+        orig_hp = topology.host_ports
+        topology.host_ports = lambda: [{"port": 1, "name": "eth0", "up": True, "speed": 1000,
+                                        "mac": "02:00:00:00:00:01", "rx_bytes": 0, "tx_bytes": 0,
+                                        "rx_packets": 0, "tx_packets": 0}]
+        self.addCleanup(setattr, topology, "host_ports", orig_hp)
+        orig = base.run_in_thread
+        base.run_in_thread = lambda fn, *a: fn(*a)
+        self.addCleanup(setattr, base, "run_in_thread", orig)
+        self.ctl = ctl = Controller(st, self.store)
+        self.es, self.eap, self.opn = FakeEasySmart(), FakeEAP(), FakeOPNsense()
+        ctl.drivers["easysmart"].connect = lambda *a: self.es
+        ctl.drivers["omada-eap"].connect = lambda *a: self.eap
+        ctl.drivers["opnsense"].api = lambda host: self.opn
+        self.sw = ctl.api_adopt("10.0.0.30", "admin", "pw", driver="easysmart")["mac"]
+        self.ap = ctl.api_adopt("10.0.0.20", "admin", "pw", driver="omada-eap")["mac"]
+        self.fw = "a8:b8:e0:00:00:01"
+        ctl.store.upsert_device(self.fw, driver="opnsense", state="adopted", ip="10.0.0.1")
+        ctl.drivers["opnsense"].changed(self.fw)
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
+
+    def test_adopt_imports_and_changes_nothing(self):
+        d = self.store.get_device(self.sw)
+        self.assertEqual(self.sw, "50:c7:bf:00:00:01")
+        self.assertEqual(self.es.writes, [])
+        cfg = self.ctl.cfg(d)
+        self.assertEqual((cfg["ports"]["5"]["native_vlan"], cfg["ports"]["8"]["tagged"]), (30, [30]))
+        self.assertEqual(d["cfgversion"], self.ctl.desired_version(d))
+        self.assertEqual([p["speed"] for p in self.ctl.api_ports(self.sw)][:3], [1000, 0, 1000])
+
+    def test_lockout_guard(self):
+        with self.assertRaises(self.APIError) as e:  # port 3 is up, uplink unknown
+            self.ctl.api_set_port(self.sw, 3, {"native_vlan": 30})
+        self.assertIn("leads to the controller", str(e.exception))
+        self.ctl.api_link_add("controller", "eth0", self.sw, "1")
+        self.ctl.api_set_port(self.sw, 3, {"native_vlan": 30})
+        self.assertEqual(self.es.pv[3], 30)
+        self.assertIn(3, self.es.vl[30]["u"])
+        self.assertNotIn(3, self.es.vl[1]["u"])
+        with self.assertRaises(self.APIError):
+            self.ctl.api_set_port(self.sw, 1, {"native_vlan": 30})
+
+    def test_vlan_path_is_tagged(self):
+        ctl = self.ctl
+        ctl.api_link_add("fw", "igc1", self.sw, "8")
+        ctl.api_link_add(self.sw, "3", self.ap, "1")
+        ctl.api_link_add("controller", "eth0", self.sw, "1")
+        ctl.api_network_set(99, "test", "10.99.0.1/24", ssids=[{"name": "unicli-test", "passphrase": "test-pass-99"}])
+        vl = self.es.vl[99]
+        self.assertEqual((vl["t"], vl["u"]), ({3, 8}, set()))
+        self.assertEqual(self.es.vl[30]["t"], {8})  # untouched
+        st = ctl.api_network_status()["99"]
+        self.assertEqual([(p["state"], p["path"]) for p in st["paths"]],
+                         [("ok", "fw igc1 → TL-SG1024DE 8→3 → EAP670-X")], st)
+        self.assertTrue(st["converged"], st)
+        # the AP moved behind another router port: reported, not "fixed"
+        ctl.api_link_remove("fw", "igc1")
+        st = ctl.api_network_status()["99"]
+        self.assertFalse(st["converged"])
+        # removing the network takes VLAN 99 off the switch
+        ctl.api_link_add("fw", "igc1", self.sw, "8")
+        ctl.api_network_remove(99)
+        self.assertNotIn(99, self.es.vl)
+
+
+class EasySmartDiscoveryTest(unittest.TestCase):
+    def test_round_trip(self):
+        import struct
+        from unicli.drivers.easysmart import discovery as d
+        mac, seq = bytes.fromhex("020000000001"), 4242
+        req = d.crypt(d.request(mac, seq))
+        self.assertEqual(struct.unpack(d._HDR, req[:32])[:5], (1, 0, bytes(6), mac, seq))
+        tlv = b"".join(struct.pack("!HH", t, len(v)) + v for t, v in (
+            (1, b"TL-SG1024DE\0"), (3, bytes.fromhex("50c7bf000001")), (4, bytes([192, 168, 0, 101])),
+            (8, b"TL-SG1024DE 3.0\0"), (9, b"\0")))
+        body = tlv + b"\xff\xff\x00\x00"
+        hdr = struct.pack(d._HDR, 1, 2, bytes.fromhex("50c7bf000001"), mac, seq, 0, 32 + len(body), 0, 0, 0, 0)
+        r = d.parse(d.crypt(hdr + body), mac, seq)
+        self.assertEqual((r["mac"], r["ip"], r["hardware"], r["dhcp"]),
+                         ("50:c7:bf:00:00:01", "192.168.0.101", "TL-SG1024DE 3.0", False))
+        self.assertIsNone(d.parse(d.crypt(hdr + body), mac, seq + 1))  # not our request

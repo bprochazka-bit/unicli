@@ -62,6 +62,7 @@ class OPNsenseDriver(PushDriver):
     def __init__(self, ctl):
         super().__init__(ctl)
         self._api: dict[str, OPNsense] = {}
+        self._fdb_fail: dict[str, float] = {}  # host -> when SSH last failed
 
     def api(self, host: str) -> OPNsense:
         a = self._api.get(host)
@@ -118,6 +119,15 @@ class OPNsenseDriver(PushDriver):
         rules = [r for r in api.rows("firewall/filter/searchRule") if r.get("description", "").startswith(MARK)]
         arp = api.call("diagnostics/interface/getArp")
         by_dev = {t.get("device"): t for t in traffic.values()}
+        fdb = None  # bridge MAC tables need SSH; retried every 10 minutes after a failure
+        if time.time() - self._fdb_fail.get(dev["ip"], 0) > 600:
+            try:
+                fdb = api.bridge_fdb()
+                self._fdb_fail.pop(dev["ip"], None)
+            except OPNsenseError:
+                self._fdb_fail[dev["ip"]] = time.time()
+        elif self.raw(dev).get("bridge_fdb") is not None:
+            fdb = self.raw(dev)["bridge_fdb"]
         keep = ("device", "identifier", "description", "status", "macaddr", "media", "is_physical", "ipv4",
                 "vlan_tag", "enabled")
         raw = {
@@ -126,8 +136,12 @@ class OPNsenseDriver(PushDriver):
                        "mem_total": res.get("total"), "mem_used": res.get("used")},
             "interfaces": [{**{k: r.get(k) for k in keep},
                             "rx_bytes": int(by_dev.get(r.get("device"), {}).get("bytes received", 0) or 0),
-                            "tx_bytes": int(by_dev.get(r.get("device"), {}).get("bytes transmitted", 0) or 0)}
+                            "tx_bytes": int(by_dev.get(r.get("device"), {}).get("bytes transmitted", 0) or 0),
+                            "rx_packets": int(by_dev.get(r.get("device"), {}).get("packets received", 0) or 0),
+                            "tx_packets": int(by_dev.get(r.get("device"), {}).get("packets transmitted", 0)
+                                              or 0)}
                            for r in ifaces],
+            "bridge_fdb": fdb,
             "vlans": [{k: v.get(k) for k in ("uuid", "if", "tag", "vlanif", "descr")} for v in vlans],
             "ranges": ranges, "dhcp_listen": listen,
             "rules": [{k: r.get(k) for k in ("uuid", "description", "enabled", "interface")} for r in rules],
@@ -156,7 +170,43 @@ class OPNsenseDriver(PushDriver):
                                    r.get("status") == "up" else 0,
                                    full_duplex="full-duplex" in (r.get("media") or ""),
                                    rx_bytes=r.get("rx_bytes"), tx_bytes=r.get("tx_bytes"),
+                                   rx_packets=r.get("rx_packets"), tx_packets=r.get("tx_packets"),
                                    uplink=r.get("identifier") == "wan"))
+        return out
+
+    def _phys(self, dev: dict) -> list[dict]:
+        return sorted((r for r in self.raw(dev).get("interfaces", []) if r.get("is_physical")),
+                      key=lambda r: r["device"])
+
+    def macs(self, dev: dict) -> dict[str, int | None]:
+        out = {dev["mac"]: None}
+        for i, r in enumerate(self._phys(dev), 1):
+            if r.get("macaddr") and r["macaddr"] != "00:00:00:00:00:00":
+                out[_mac(r["macaddr"])] = i
+        return out
+
+    def fdb(self, dev: dict) -> dict[int, set[str]] | None:
+        """Routed ports: the ARP entries on them (and on their VLANs);
+        bridged ports: the bridge's learned MACs (needs SSH)."""
+        raw = self.raw(dev)
+        idx = {r["device"]: i for i, r in enumerate(self._phys(dev), 1)}
+        parent = {v["vlanif"]: v["if"] for v in raw.get("vlans", []) if v.get("vlanif")}
+        own = set(self.macs(dev))
+        out: dict[int, set[str]] = {}
+        for a in raw.get("arp", []):
+            dv = parent.get(a.get("intf"), a.get("intf"))
+            if dv in idx and a.get("mac"):
+                out.setdefault(idx[dv], set()).add(_mac(a["mac"]))
+        fdb = raw.get("bridge_fdb")
+        if fdb is not None:
+            for e in fdb:
+                if e["member"] in idx:
+                    out.setdefault(idx[e["member"]], set()).add(_mac(e["mac"]))
+            for e in fdb:  # bridge members we have the table for, even if empty
+                if e["member"] in idx:
+                    out.setdefault(idx[e["member"]], set())
+        for k in out:
+            out[k] -= own
         return out
 
     def clients(self, dev: dict, ports: list[dict]) -> list[dict]:

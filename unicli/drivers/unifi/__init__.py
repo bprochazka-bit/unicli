@@ -145,6 +145,14 @@ class UniFiDriver(Driver):
             ))
         return out
 
+    def fdb(self, dev: dict) -> dict[int, set[str]] | None:
+        return {p["port"]: {str(m["mac"]).lower() for m in p["macs"] if m.get("mac")} for p in self.ports(dev)}
+
+    def lldp(self, dev: dict) -> list[dict]:
+        return [{"port": n.get("local_port_idx"), "chassis": str(n.get("chassis_id") or "").lower(),
+                 "port_id": str(n.get("port_id") or ""), "name": n.get("chassis_descr") or n.get("system_name")}
+                for n in self.raw(dev).get("lldp_table") or [] if n.get("local_port_idx") is not None]
+
     # ------------------------------------------------------------------
     # configuration
     # ------------------------------------------------------------------
