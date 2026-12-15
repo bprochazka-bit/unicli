@@ -353,6 +353,16 @@ made of trusted links, UniCLI tags the VLAN on those switch ports itself
 (ports set to "all" already carry every VLAN). It only adds; it never
 takes a VLAN off a port on its own.
 
+OPNsense's ARP table only lists hosts with an address on the port, so a
+bridge in between (an access point, an unmanaged switch) never shows
+there; UniCLI takes it as evidence for what it lists, never against a
+traffic match on the same port.
+
+A UniFi access point that is not on the router's network (a lab segment)
+or should only serve some networks says so in its configuration:
+`"site_networks": false` (its own SSIDs only) or `"site_networks": [20, 98]`.
+The others are left off it, and its path is not checked for them.
+
 ### Switch templates
 
 A template is one switch configuration (VLANs, port settings, STP, SNMP,

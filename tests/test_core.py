@@ -960,6 +960,27 @@ class TopologyTest(unittest.TestCase):
         ap = _node("ap", "ap", {1}, macs={"ap": None, "phone": None}, bridge=False)
         self.assertEqual(self.links(infer([r, ap])), [(("ap", 1), ("r", 2), "fdb")])
 
+    def test_router_arp_does_not_hide_the_ap(self):
+        from unicli.topology import infer, paths
+        # The router's "table" for port 2 is ARP on a VLAN: a guest client the
+        # AP does not list (yet) shows there, the AP itself (no address on the
+        # VLAN) never does.  The counters must still link the AP.
+        def mk(partial):
+            r = _node("r", "router", {1, 2}, fdb={2: {"aa:aa:aa:aa:aa:09"}})
+            r.partial = {1, 2} if partial else set()
+            return r
+        ap = _node("ap", "ap", {1}, bridge=False)
+        samples, rx, tx = {}, 0, 0
+        for i in range(40):
+            rx, tx = rx + 1000 + 37 * (i % 7), tx + 400 + 91 * (i % 5)
+            samples.setdefault(("ap", 1), {"packets": []})["packets"].append((i * 60, rx, tx))
+            samples.setdefault(("r", 2), {"packets": []})["packets"].append((i * 60 + 5, tx, rx))
+        # read as a full table, port 2 is "explained" and the AP lands on a guess
+        self.assertNotIn((("ap", 1), ("r", 2), "counters"), self.links(infer([mk(False), ap], samples=samples)))
+        topo = infer([mk(True), ap], samples=samples)
+        self.assertEqual(self.links(topo), [(("ap", 1), ("r", 2), "counters")])
+        self.assertIn("ap", paths([mk(True), ap], topo, "r"))
+
     def test_manual_wins(self):
         from unicli.topology import infer
         s1 = _node("s1", "switch", {1}, fdb={1: {"ap"}})
@@ -1540,6 +1561,18 @@ class UniFiAPTest(unittest.TestCase):
         sc = drv.render(store.get_device(self.MAC))[0]
         n = next(l.split(".")[1] for l in sc.splitlines() if l.endswith(".ssid=visitors") and l.startswith("wireless."))
         self.assertIn(f"wireless.{n}.l2_isolation=enabled", sc)
+        # an AP can stay out of the site networks, or serve some of them
+        cfg = ctl.cfg(store.get_device(self.MAC))
+        ctl.api_set_config(self.MAC, {**cfg, "site_networks": [60]})
+        sc = drv.render(store.get_device(self.MAC))[0]
+        self.assertIn("ssid=visitors", sc)
+        self.assertNotIn("ssid=lab-iot", sc)
+        self.assertEqual(drv.network_state(store.get_device(self.MAC), ctl.networks())["20"][0], "n/a")
+        ctl.api_set_config(self.MAC, {**cfg, "site_networks": False})
+        sc = drv.render(store.get_device(self.MAC))[0]
+        self.assertNotIn("ssid=visitors", sc)
+        self.assertIn("aaa.1.ssid=lab", sc)  # its own SSIDs stay
+        ctl.api_set_config(self.MAC, cfg)
         info = ctl.api_device(self.MAC)
         self.assertEqual(info["role"], "ap")
         self.assertEqual([s["ssid"] for s in info["ssids"]], ["lab", "lab-iot"])

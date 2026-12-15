@@ -33,11 +33,15 @@ TRUSTED = ("manual", "lldp", "fdb", "counters")  # good enough to configure from
 
 class Node:
     def __init__(self, id: str, name: str, role: str, ports: list[dict], macs: dict, fdb, lldp,
-                 bridge: bool, managed: bool = True):
+                 bridge: bool, managed: bool = True, partial=None):
         self.id, self.name, self.role = id, name, role
         self.ports = {p["port"]: p for p in ports}
         self.macs = macs            # mac -> port or None
         self.fdb = fdb              # port -> set(mac) | None
+        # ports whose table lists layer-3 neighbours only (a router's ARP):
+        # a bridge in between (an AP, an unmanaged switch) never shows there,
+        # so the table is evidence for what it lists, not against the rest
+        self.partial = set(partial or ())
         self.lldp = lldp
         self.bridge = bridge        # forwards between its wired ports (a switch)
         self.managed = managed
@@ -272,7 +276,7 @@ def infer(nodes: list[Node], manual: list[dict] | None = None, samples: dict | N
         if (nid, port) in used:
             return True
         n = by_id[nid]
-        return n.fdb is not None and port in n.fdb and not n.fdb[port] & set(owner)
+        return n.fdb is not None and port in n.fdb and port not in n.partial and not n.fdb[port] & set(owner)
 
     # 4. resolve unknown far ports by speed / counters
     def counters_score(a: tuple, b: tuple):
@@ -305,7 +309,7 @@ def infer(nodes: list[Node], manual: list[dict] | None = None, samples: dict | N
         if (nid, port) in used:
             return True
         n = by_id[nid]
-        return n.fdb is not None and port in n.fdb and not n.fdb[port] & set(owner)
+        return n.fdb is not None and port in n.fdb and port not in n.partial and not n.fdb[port] & set(owner)
 
     # 5. unexplained up ports: a traffic match anywhere; a speed-only guess
     #    just for devices that are not connected to anything yet
@@ -323,8 +327,8 @@ def infer(nodes: list[Node], manual: list[dict] | None = None, samples: dict | N
                 if o.id == n.id:
                     continue
                 for j in o.up_ports():
-                    if explained(o.id, j) or (o.fdb is not None and j in o.fdb):
-                        continue  # o has a table for j and n is not in it
+                    if explained(o.id, j) or (o.fdb is not None and j in o.fdb and j not in o.partial):
+                        continue  # o has a (full) table for j and n is not in it
                     if n.ports[i].get("speed") != o.ports[j].get("speed"):
                         continue
                     sc = counters_score((n.id, i), (o.id, j))

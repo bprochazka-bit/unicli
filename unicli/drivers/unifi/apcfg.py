@@ -11,7 +11,8 @@ site networks (unicli/networks.py), each on its network's VLAN::
      "syslog": {"host": "", "port": 514},
      "radios": {"2g": {"channel": "auto", "power": "auto", "width": "auto"},
                 "5g": {"channel": 36, "power": 20, "width": 80}},   # dBm, MHz
-     "ssids": [...]}                              # extra SSIDs for this AP only
+     "ssids": [...],                              # extra SSIDs for this AP only
+     "site_networks": true}                       # or false, or [VLAN ids] to serve
 
 Extra SSIDs are {"name", "passphrase", "vlan", "bands", "hidden",
 "security", "isolation"}; vlan 1 (the default) is untagged.  security is
@@ -46,7 +47,7 @@ RADIO_BAND = {"ng": "2g", "na": "5g", "6e": "6g"}
 MAX_SSIDS_PER_RADIO = 8
 POWER_RANGE = (1, 30)
 
-AP_KEYS = {"name", "led", "network", "ntp", "syslog", "radios", "ssids"}
+AP_KEYS = {"name", "led", "network", "ntp", "syslog", "radios", "ssids", "site_networks"}
 
 # Factory keys rebuilt by render_ap_cfg; the rest of the factory config
 # (radio tuning per model, services) is kept.
@@ -58,7 +59,8 @@ _RADIO_OWN = re.compile(r"^radio\.\d+\.(mode|devname|channel|txpower|txpower_mod
 def default_config(name: str) -> dict:
     return {"name": name or "ap", "led": True, "network": {"mode": "dhcp"},
             "ntp": ["0.ubnt.pool.ntp.org"], "syslog": {"host": "", "port": 514},
-            "radios": {b: {"channel": "auto", "power": "auto", "width": "auto"} for b in BANDS}, "ssids": []}
+            "radios": {b: {"channel": "auto", "power": "auto", "width": "auto"} for b in BANDS}, "ssids": [],
+            "site_networks": True}
 
 
 def validate(cfg: dict) -> dict:
@@ -137,7 +139,21 @@ def validate(cfg: dict) -> dict:
             raise ConfigError(f"SSID {ssids[-1]['name']!r} is listed twice")
         seen.add(ssids[-1]["name"])
     out["ssids"] = ssids
+    sn = out.get("site_networks", True)
+    if isinstance(sn, list):
+        try:
+            sn = sorted({int(v) for v in sn})
+        except (TypeError, ValueError):
+            raise ConfigError("site_networks: true, false or a list of VLAN ids") from None
+    elif not isinstance(sn, bool):
+        raise ConfigError("site_networks: true, false or a list of VLAN ids")
+    out["site_networks"] = sn
     return out
+
+
+def serves(cfg: dict, vid) -> bool:
+    sn = cfg.get("site_networks", True)
+    return sn if isinstance(sn, bool) else int(vid) in sn
 
 
 def validate_ssid(s: dict, where: str) -> dict:

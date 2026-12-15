@@ -257,6 +257,13 @@ class OPNsenseDriver(PushDriver):
             out[k] -= own
         return out
 
+    def fdb_partial(self, dev: dict) -> set:
+        """Ports known from ARP only (no bridge table for them)."""
+        raw = self.raw(dev)
+        idx = {r["device"]: i for i, r in enumerate(self._phys(dev), 1)}
+        bridged = {idx[e["member"]] for e in raw.get("bridge_fdb") or [] if e["member"] in idx}
+        return set(idx.values()) - bridged
+
     def clients(self, dev: dict, ports: list[dict]) -> list[dict]:
         raw = self.raw(dev)
         tag = {v["vlanif"]: int(v["tag"]) for v in raw.get("vlans", []) if v.get("vlanif")}

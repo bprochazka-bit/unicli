@@ -310,7 +310,7 @@ class Controller:
                             macs.setdefault(str(c["mac"]).lower(), None)
                 nodes.append(topology.Node(d["mac"], d["name"] or d["mac"], role or "device",
                                            drv.ports(d), macs, drv.fdb(d), drv.lldp(d),
-                                           bridge=role in ("switch", "router")))
+                                           bridge=role in ("switch", "router"), partial=drv.fdb_partial(d)))
             except Exception:  # noqa: BLE001 - a bad status document must not hide the rest
                 log.exception("topology: %s", d["mac"])
         hp = topology.host_ports()
@@ -441,6 +441,10 @@ class Controller:
             if not net.get("ssids"):
                 continue
             for ap in (n for n in nodes if n.role == "ap"):
+                apdev = self.store.get_device(ap.id)
+                apdrv = self.driver_for(apdev) if apdev else None
+                if apdrv and not apdrv.serves(apdev, vid):
+                    continue
                 hops = pth.get(ap.id)
                 if not hops:
                     out.append({"ap": ap.name, "state": "unknown", "path": "",

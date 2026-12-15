@@ -238,11 +238,12 @@ class UniFiDriver(Driver):
     def _ssids(self, dev: dict, cfg: dict | None = None) -> list[dict]:
         """Every SSID the AP serves: the site networks' (those with a
         passphrase; the AP's configuration is generated whole) and its own."""
+        cfg = cfg if cfg is not None else self.ctl.cfg(dev)
         out = [{"name": s["name"], "passphrase": s["passphrase"], "vlan": int(vid), "bands": s["bands"],
                 "hidden": s.get("hidden", False), "security": s.get("security", "wpa2"),
                 "isolation": s.get("isolation", False) or n.get("guest", False)}
-               for vid, n in self.ctl.networks().items() for s in n["ssids"] if s.get("passphrase")]
-        cfg = cfg if cfg is not None else self.ctl.cfg(dev)
+               for vid, n in self.ctl.networks().items() if apcfg.serves(cfg, vid)
+               for s in n["ssids"] if s.get("passphrase")]
         return out + list(cfg.get("ssids") or [])
 
     def render(self, dev: dict) -> tuple[str, str, dict]:
@@ -265,6 +266,14 @@ class UniFiDriver(Driver):
         except (APIError, ConfigError):
             return None
 
+    def serves(self, dev: dict, vid) -> bool:
+        if not self.is_ap(dev):
+            return True
+        try:
+            return apcfg.serves(apcfg.validate(self.ctl.cfg(dev)), vid)
+        except ConfigError:
+            return True
+
     def network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:
         """Access points: each site SSID on its bands (switches are handled by
         the core)."""
@@ -274,6 +283,9 @@ class UniFiDriver(Driver):
         for vid, n in nets.items():
             if not n["ssids"]:
                 out[vid] = ("n/a", "no SSIDs on this network")
+                continue
+            if not self.serves(dev, vid):
+                out[vid] = ("n/a", "this access point does not serve this network (site_networks)")
                 continue
             bad, good = [], []
             for s in n["ssids"]:

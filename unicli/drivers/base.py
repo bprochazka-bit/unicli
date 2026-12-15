@@ -255,6 +255,15 @@ class Driver:
         device has none; ports absent from the dict are unknown."""
         return None
 
+    def serves(self, dev: dict, vid) -> bool:
+        """Whether the device takes part in site network vid."""
+        return True
+
+    def fdb_partial(self, dev: dict) -> set:
+        """Ports whose fdb() entries are layer-3 neighbours only (ARP), not
+        a full forwarding table."""
+        return set()
+
     def lldp(self, dev: dict) -> list[dict]:
         """LLDP neighbours: [{"port": local port, "chassis": MAC or id,
         "port_id": remote port id, "name": remote system name}]."""
