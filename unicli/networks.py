@@ -31,6 +31,7 @@ import re
 from .errors import APIError
 
 BANDS = ("2g", "5g")
+SECURITY = ("wpa2", "wpa2/wpa3", "wpa3")  # wpa2/wpa3: transition mode
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,31}$")
 
 
@@ -89,8 +90,11 @@ def validate(nets: dict) -> dict:
         elif net.get("dhcp"):
             raise APIError(f"VLAN {vid}: DHCP needs a subnet")
         for s in net.get("ssids") or []:
-            if not isinstance(s, dict) or set(s) - {"name", "passphrase", "bands", "hidden"}:
-                raise APIError(f"VLAN {vid}: an SSID is {{name, passphrase, bands, hidden}}")
+            if not isinstance(s, dict) or set(s) - {"name", "passphrase", "bands", "hidden", "security"}:
+                raise APIError(f"VLAN {vid}: an SSID is {{name, passphrase, bands, hidden, security}}")
+            sec = s.get("security") or "wpa2"
+            if sec not in SECURITY:
+                raise APIError(f"SSID {s.get('name')}: security is one of {', '.join(SECURITY)}")
             sname = str(s.get("name") or "")
             if not 1 <= len(sname.encode()) <= 32 or any(c in sname for c in "\n\r\t\"\\"):
                 raise APIError(f"VLAN {vid}: SSID name must be 1-32 bytes")
@@ -106,7 +110,7 @@ def validate(nets: dict) -> dict:
             if not bands or any(b not in BANDS for b in bands):
                 raise APIError(f"SSID {sname}: bands are {', '.join(BANDS)}")
             n["ssids"].append({"name": sname, "passphrase": pw, "bands": sorted(set(bands)),
-                               "hidden": bool(s.get("hidden"))})
+                               "hidden": bool(s.get("hidden")), "security": sec})
         out[str(vid)] = n
     return dict(sorted(out.items(), key=lambda kv: int(kv[0])))
 

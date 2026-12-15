@@ -399,10 +399,21 @@ VLAN 2 and up, cannot express):
 ```
 {"name": "ap-hall", "led": true, "network": {"mode": "dhcp"},
  "ntp": ["0.ubnt.pool.ntp.org"], "syslog": {"host": "", "port": 514},
- "radios": {"2g": {"channel": "auto", "power": "auto"},
-            "5g": {"channel": 36, "power": 20}},
- "ssids": [{"name": "lab", "passphrase": "...", "vlan": 1, "bands": ["2g", "5g"], "hidden": false}]}
+ "radios": {"2g": {"channel": "auto", "power": "auto", "width": "auto"},
+            "5g": {"channel": 36, "power": 20, "width": 80}},
+ "ssids": [{"name": "lab", "passphrase": "...", "vlan": 1, "bands": ["2g", "5g"],
+            "hidden": false, "security": "wpa2/wpa3"}]}
 ```
+
+* `security`: `wpa2` (default), `wpa2/wpa3` (transition: WPA3 clients use
+  SAE with optional management-frame protection, older ones WPA2) or `wpa3`
+  (SAE only, protection required). Site network SSIDs take the same
+  setting: `unicli site set 20 --ssid home-iot --security wpa2/wpa3`.
+* `width`: channel width in MHz: 20 or 40 on 2.4 GHz; 20, 40, 80 or 160
+  on 5 GHz (160 only where the radio reports it). `auto` keeps the model's
+  factory setting (U6-Pro: 20 MHz and 40 MHz). Wi-Fi 6 radios run HE
+  modes at that width. 160 MHz on channel 36 covers channels 36-64 and
+  waits for the radar check (DFS) after each change.
 
 ```
 unicli config set ap-hall radios.5g.channel=36
@@ -439,8 +450,10 @@ unicli site remove 99         # take the network down everywhere
 ```
 
 A UniFi access point generates its whole wireless configuration, so it
-serves only SSIDs that have a passphrase (WPA2-PSK); one without is
-reported as pending in `site status`.
+serves only SSIDs that have a passphrase; one without is reported as
+pending in `site status`. `--security wpa2/wpa3` or `wpa3` is applied by
+UniFi APs. The Omada driver does not set it yet and reports such SSIDs as
+pending.
 
 `site add/set/remove` wait until every device has applied the change and
 then print the status; the exit status is 3 if something did not converge.
@@ -540,7 +553,12 @@ disassembling `mcad`/`ubntconf` (MIPS16):
   listed as `radio.N.virtual.M.devname`, or `ubntconf` cannot find their
   radio. A tagged SSID is `vlan.K` (`eth0` + id) and bridge `br0.VID`, with
   `aaa.N.br.devname=br0.VID`; hostapd then puts the VAP in that bridge
-  through its own `athX.VID` device. `ubntconf -c FILE -o DIR` compiles a
+  through its own `athX.VID` device. WPA3 is `aaa.N.wpa3.support`,
+  `wpa3.transition` and `pmf.status`/`pmf.mode` (1 optional, 2 required);
+  the generator writes `sae_password` and `wpa_key_mgmt=WPA-PSK SAE` or
+  `SAE`. Width is `radio.N.ieee_mode` (`11nght20/40`,
+  `11naht20/40/80/160`); on 11ax radios the firmware runs these as
+  `11GHE*`/`11AHE*`. `ubntconf -c FILE -o DIR` compiles a
   config offline, but it still writes `/etc/passwd` and `/etc/hostapd`
   live.
 * A device with no reachable gateway considers itself isolated and will
@@ -585,10 +603,10 @@ disassembling `mcad`/`ubntconf` (MIPS16):
 
 ## Limitations
 
-* Tested on USW-Lite-8-PoE and U6-Pro. UniFi APs get WPA2-PSK SSIDs,
-  VLANs, channel and power. There is no WPA3, RADIUS, guest portal, band
-  steering or mesh, and the factory radio modes (channel width) are kept.
-  UniFi gateways are not supported.
+* Tested on USW-Lite-8-PoE and U6-Pro (clients: RTL8821CE and MT7921AU).
+  UniFi APs get WPA2/WPA3 personal SSIDs, VLANs, channel, width and
+  power. There is no RADIUS (enterprise), guest portal, band steering or
+  mesh. UniFi gateways are not supported.
 * Link aggregation always uses LACP active mode (the firmware's only
   option). There is one mirror session with one source port.
 * 802.1X configuration was verified on the switch, but not with a real

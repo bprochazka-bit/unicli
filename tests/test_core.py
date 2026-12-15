@@ -1374,9 +1374,10 @@ class UniFiAPTest(unittest.TestCase):
         from unicli.drivers.unifi import apcfg
         c = apcfg.validate({"name": "ap1", "radios": {"5g": {"channel": "36", "power": 20}},
                             "ssids": [{"name": "lab", "passphrase": "longenough", "vlan": "20", "bands": "5g"}]})
-        self.assertEqual(c["radios"], {"2g": {"channel": "auto", "power": "auto"}, "5g": {"channel": 36, "power": 20}})
+        self.assertEqual(c["radios"], {"2g": {"channel": "auto", "power": "auto", "width": "auto"},
+                                       "5g": {"channel": 36, "power": 20, "width": "auto"}})
         self.assertEqual(c["ssids"], [{"name": "lab", "passphrase": "longenough", "vlan": 20, "bands": ["5g"],
-                                       "hidden": False}])
+                                       "hidden": False, "security": "wpa2"}])
         for bad in ({"ports": {}}, {"radios": {"2g": {"channel": 36}}}, {"radios": {"5g": {"power": 99}}},
                     {"ssids": [{"name": "x", "passphrase": "short"}]},
                     {"ssids": [{"name": "x", "passphrase": "longenough", "vlan": 5000}]},
@@ -1409,8 +1410,27 @@ class UniFiAPTest(unittest.TestCase):
                      "bridge.1.port.2.devname=ath0", "bridge.1.port.3.devname=ath1",
                      "netconf.1.devname=br0", "dhcpc.1.devname=br0", "resolv.host.1.name=ap1"):
             self.assertIn(want, lines, want)
-        # the factory per-model radio tuning is kept
+        # the factory per-model radio tuning is kept, width auto keeps the factory mode
         self.assertIn("radio.2.ieee_mode=11naht40", lines)
+        self.assertIn("radio.1.ieee_mode=11nght20", lines)
+        self.assertIn("aaa.1.wpa.key.1.mgmt=WPA-PSK", lines)
+        self.assertIn("aaa.1.wpa3.support=disabled", lines)
+        # width and WPA3
+        cfg2 = apcfg.validate({"name": "ap1", "radios": {"5g": {"width": 80}, "2g": {"width": 40}}})
+        sec = [apcfg.validate_ssid(dict(s, security=m), "t") for s, m in
+               (({"name": "t", "passphrase": "pass-lab-1"}, "wpa2/wpa3"),
+                ({"name": "w3", "passphrase": "pass-lab-1", "bands": ["5g"]}, "wpa3"))]
+        l2 = apcfg.render(cfg2, self.base, radios, sec, "admin", "$6$h").splitlines()
+        self.assertEqual([l for l in l2 if "ieee_mode" in l], ["radio.1.ieee_mode=11nght40", "radio.2.ieee_mode=11naht80"])
+        for want in ("aaa.1.wpa3.support=enabled", "aaa.1.wpa3.transition=enabled", "aaa.1.pmf.mode=1",
+                     "aaa.1.wpa.key.1.mgmt=WPA-PSK", "aaa.3.wpa3.transition=disabled", "aaa.3.pmf.mode=2",
+                     "aaa.3.wpa.key.1.mgmt=SAE", "aaa.3.ssid=w3"):
+            self.assertIn(want, l2, want)
+        from unicli.devcfg import ConfigError
+        for bad in ({"radios": {"2g": {"width": 80}}}, {"radios": {"5g": {"width": 30}}},
+                    {"ssids": [{"name": "x", "passphrase": "longenough", "security": "wep"}]}):
+            with self.assertRaises(ConfigError, msg=bad):
+                apcfg.validate({"name": "ap", **bad})
         # no SSIDs: radios off, no VAPs
         empty = set(apcfg.render(cfg, self.base, radios, [], "admin", "$6$h").splitlines())
         self.assertIn("radio.1.status=disabled", empty)
@@ -1462,6 +1482,12 @@ class UniFiAPTest(unittest.TestCase):
         self.assertEqual(st["30"][0], "pending")
         self.assertEqual(drv.clients(dev, []), [{"mac": "aa:00:00:00:00:01", "ip": "10.20.0.50", "port": None,
                                                  "vlan": 20}])
+        # 160 MHz only on radios that have it (this test radio does not say so)
+        with self.assertRaises(Exception):
+            ctl.api_set_config(self.MAC, {**ctl.cfg(dev), "radios": {"5g": {"width": 160}}})
+        # a site SSID with WPA3 reaches the AP
+        ctl.api_network_set(20, "iot", ssids=[{"name": "lab-iot", "security": "wpa3"}])
+        self.assertIn("aaa.2.wpa3.transition=disabled", drv.render(store.get_device(self.MAC))[0])
         info = ctl.api_device(self.MAC)
         self.assertEqual(info["role"], "ap")
         self.assertEqual([s["ssid"] for s in info["ssids"]], ["lab", "lab-iot"])

@@ -9,12 +9,16 @@ site networks (unicli/networks.py), each on its network's VLAN::
      "network": {"mode": "dhcp"},                 # as for switches (devcfg)
      "ntp": ["0.ubnt.pool.ntp.org"],
      "syslog": {"host": "", "port": 514},
-     "radios": {"2g": {"channel": "auto", "power": "auto"},
-                "5g": {"channel": 36, "power": 20}},   # dBm
+     "radios": {"2g": {"channel": "auto", "power": "auto", "width": "auto"},
+                "5g": {"channel": 36, "power": 20, "width": 80}},   # dBm, MHz
      "ssids": [...]}                              # extra SSIDs for this AP only
 
-Extra SSIDs are {"name", "passphrase", "vlan", "bands", "hidden"}; vlan 1
-(the default) is untagged.  They suit a lab AP or an untagged SSID, which
+Extra SSIDs are {"name", "passphrase", "vlan", "bands", "hidden",
+"security"}; vlan 1 (the default) is untagged.  security is wpa2 (default),
+wpa2/wpa3 (transition: WPA3 clients use SAE, others WPA2) or wpa3.
+Channel width "auto" keeps the model's factory setting (U6-Pro: 20 MHz
+on 2.4 GHz, 40 MHz on 5 GHz); the firmware runs HE (Wi-Fi 6) modes at
+the given width on 11ax radios.  They suit a lab AP or an untagged SSID, which
 the site networks (VLAN 2 and up) cannot express.
 
 The firmware (ubntconf) builds everything from system.cfg: VAPs from
@@ -33,6 +37,9 @@ import re
 from ...devcfg import ConfigError, _validate_network
 
 BANDS = ("2g", "5g")
+SECURITY = ("wpa2", "wpa2/wpa3", "wpa3")
+WIDTHS = {"2g": (20, 40), "5g": (20, 40, 80, 160)}
+_MODE = {"2g": "11nght{}", "5g": "11naht{}"}  # system.cfg radio.N.ieee_mode
 RADIO_BAND = {"ng": "2g", "na": "5g", "6e": "6g"}
 MAX_SSIDS_PER_RADIO = 8
 POWER_RANGE = (1, 30)
@@ -43,13 +50,13 @@ AP_KEYS = {"name", "led", "network", "ntp", "syslog", "radios", "ssids"}
 # (radio tuning per model, services) is kept.
 _REBUILT = ("mgmt.is_default", "users.", "aaa.", "wireless.", "bridge.", "vlan.", "netconf.",
             "connectivity.", "ntpclient.", "syslog.remote.", "resolv.", "sshd.", "dhcpc.", "route.")
-_RADIO_OWN = re.compile(r"^radio\.\d+\.(mode|devname|channel|txpower|txpower_mode|status|virtual\.)")
+_RADIO_OWN = re.compile(r"^radio\.\d+\.(mode|devname|channel|txpower|txpower_mode|status|ieee_mode|virtual\.)")
 
 
 def default_config(name: str) -> dict:
     return {"name": name or "ap", "led": True, "network": {"mode": "dhcp"},
             "ntp": ["0.ubnt.pool.ntp.org"], "syslog": {"host": "", "port": 514},
-            "radios": {b: {"channel": "auto", "power": "auto"} for b in BANDS}, "ssids": []}
+            "radios": {b: {"channel": "auto", "power": "auto", "width": "auto"} for b in BANDS}, "ssids": []}
 
 
 def validate(cfg: dict) -> dict:
@@ -84,9 +91,19 @@ def validate(cfg: dict) -> dict:
         raise ConfigError(f"radios are {', '.join(BANDS)}")
     rout = {}
     for b in BANDS:
-        r = {"channel": "auto", "power": "auto", **(radios.get(b) or {})}
-        if set(r) - {"channel", "power"}:
-            raise ConfigError(f"radios.{b}: settings are channel and power")
+        r = {"channel": "auto", "power": "auto", "width": "auto", **(radios.get(b) or {})}
+        if set(r) - {"channel", "power", "width"}:
+            raise ConfigError(f"radios.{b}: settings are channel, power and width")
+        w = r["width"]
+        if w not in (None, "auto"):
+            try:
+                w = int(w)
+            except (TypeError, ValueError):
+                raise ConfigError(f"radios.{b}.width: 'auto' or MHz") from None
+            if w not in WIDTHS[b]:
+                raise ConfigError(f"radios.{b}.width: one of auto, {', '.join(map(str, WIDTHS[b]))}")
+        else:
+            w = "auto"
         ch = r["channel"]
         if ch not in (None, "auto", 0, "0"):
             try:
@@ -108,7 +125,7 @@ def validate(cfg: dict) -> dict:
                 raise ConfigError(f"radios.{b}.power: {POWER_RANGE[0]}-{POWER_RANGE[1]} dBm")
         else:
             pw = "auto"
-        rout[b] = {"channel": ch, "power": pw}
+        rout[b] = {"channel": ch, "power": pw, "width": w}
     out["radios"] = rout
 
     ssids, seen = [], set()
@@ -122,8 +139,11 @@ def validate(cfg: dict) -> dict:
 
 
 def validate_ssid(s: dict, where: str) -> dict:
-    if not isinstance(s, dict) or set(s) - {"name", "passphrase", "vlan", "bands", "hidden"}:
-        raise ConfigError(f"{where}: an SSID is {{name, passphrase, vlan, bands, hidden}}")
+    if not isinstance(s, dict) or set(s) - {"name", "passphrase", "vlan", "bands", "hidden", "security"}:
+        raise ConfigError(f"{where}: an SSID is {{name, passphrase, vlan, bands, hidden, security}}")
+    sec = s.get("security") or "wpa2"
+    if sec not in SECURITY:
+        raise ConfigError(f"SSID {s.get('name')}: security is one of {', '.join(SECURITY)}")
     name = str(s.get("name") or "")
     if not 1 <= len(name.encode()) <= 32 or any(c in name for c in "\n\r\t\"\\="):
         raise ConfigError(f"{where}: SSID name must be 1-32 bytes, without quotes, '=' or '\\'")
@@ -142,7 +162,7 @@ def validate_ssid(s: dict, where: str) -> dict:
     if not bands or any(b not in BANDS for b in bands):
         raise ConfigError(f"SSID {name}: bands are {', '.join(BANDS)}")
     return {"name": name, "passphrase": pw, "vlan": vlan, "bands": sorted(set(bands)),
-            "hidden": bool(s.get("hidden"))}
+            "hidden": bool(s.get("hidden")), "security": sec}
 
 
 def radios_of(raw: dict, baseline: str | None) -> list[dict]:
@@ -162,6 +182,11 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
     """system.cfg for an access point.  ssids: every SSID to serve (site
     networks and the AP's own), validated, with "vlan"."""
     lines = []
+    factory_mode = {}
+    for line in baseline.splitlines():
+        m = re.match(r"^radio\.(\d+)\.ieee_mode=(\S+)$", line.strip())
+        if m:
+            factory_mode[int(m.group(1))] = m.group(2)
     for line in baseline.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -203,8 +228,12 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
         mine = [v[0] for v in vaps if v[1] is r]
         ch = rc.get("channel", "auto")
         pw = rc.get("power", "auto")
+        w = rc.get("width", "auto")
+        mode = factory_mode.get(i) if w == "auto" else _MODE[r["band"]].format(w)
         out += [f"radio.{i}.status={'enabled' if mine else 'disabled'}", f"radio.{i}.mode=master",
                 f"radio.{i}.channel={0 if ch == 'auto' else int(ch)}"]
+        if mode:
+            out.append(f"radio.{i}.ieee_mode={mode}")
         if mine:
             # the first VAP is the radio's own device, the others "virtual"
             out.append(f"radio.{i}.devname={mine[0]}")
@@ -233,9 +262,18 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
             f"aaa.{n}.br.devname={br}", f"aaa.{n}.devname={dev}", f"aaa.{n}.driver=madwifi",
             f"aaa.{n}.ssid={s['name']}", f"aaa.{n}.status=enabled", f"aaa.{n}.verbose=2",
             f"aaa.{n}.wpa=2", f"aaa.{n}.eapol_version=2", f"aaa.{n}.wpa.group_rekey=0",
-            f"aaa.{n}.wpa.1.pairwise=CCMP", f"aaa.{n}.wpa.key.1.mgmt=WPA-PSK",
-            f"aaa.{n}.wpa.psk={s['passphrase']}",
+            f"aaa.{n}.wpa.1.pairwise=CCMP", f"aaa.{n}.wpa.psk={s['passphrase']}",
         ]
+        # WPA3 (SAE) needs protected management frames: optional in
+        # transition mode, required in WPA3-only mode
+        sec = s.get("security", "wpa2")
+        if sec == "wpa2":
+            out += [f"aaa.{n}.wpa.key.1.mgmt=WPA-PSK", f"aaa.{n}.wpa3.support=disabled"]
+        else:
+            only = sec == "wpa3"
+            out += [f"aaa.{n}.wpa.key.1.mgmt={'SAE' if only else 'WPA-PSK'}", f"aaa.{n}.wpa3.support=enabled",
+                    f"aaa.{n}.wpa3.transition={'disabled' if only else 'enabled'}",
+                    f"aaa.{n}.pmf.status=enabled", f"aaa.{n}.pmf.mode={2 if only else 1}"]
 
     # bridges: br0 (management, untagged SSIDs) and br0.VID per tagged VLAN
     vids = sorted({s["vlan"] for _, _, s in vaps if s["vlan"] != 1})

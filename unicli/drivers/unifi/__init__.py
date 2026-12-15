@@ -224,6 +224,9 @@ class UniFiDriver(Driver):
         if not self.is_ap(dev):
             return super().validate(cfg, dev)
         cfg = apcfg.validate(cfg)
+        radios = {apcfg.RADIO_BAND.get(r.get("radio")): r for r in self.raw(dev).get("radio_table") or []}
+        if cfg["radios"]["5g"]["width"] == 160 and "5g" in radios and not radios["5g"].get("has_ht160"):
+            raise ConfigError("this access point's 5 GHz radio does not support 160 MHz")
         if cfg["network"].get("mode") == "static" and "static_ip" not in self.caps(dev):
             raise ConfigError("this device does not support a static address")
         site = {s["name"]: vid for vid, n in self.ctl.networks().items() for s in n["ssids"]}
@@ -236,7 +239,7 @@ class UniFiDriver(Driver):
         """Every SSID the AP serves: the site networks' (those with a
         passphrase; the AP's configuration is generated whole) and its own."""
         out = [{"name": s["name"], "passphrase": s["passphrase"], "vlan": int(vid), "bands": s["bands"],
-                "hidden": s.get("hidden", False)}
+                "hidden": s.get("hidden", False), "security": s.get("security", "wpa2")}
                for vid, n in self.ctl.networks().items() for s in n["ssids"] if s.get("passphrase")]
         cfg = cfg if cfg is not None else self.ctl.cfg(dev)
         return out + list(cfg.get("ssids") or [])

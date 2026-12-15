@@ -425,7 +425,9 @@ def cmd_site(app: App):
         rows = []
         for vid, n in nets.items():
             d = n["dhcp"]
-            ss = ", ".join(f"{s['name']}({'+'.join(s['bands'])}{', hidden' if s['hidden'] else ''})"
+            ss = ", ".join(f"{s['name']}({'+'.join(s['bands'])}"
+                           f"{', ' + s['security'] if s.get('security', 'wpa2') != 'wpa2' else ''}"
+                           f"{', hidden' if s['hidden'] else ''})"
                            for s in n["ssids"])
             rows.append([vid, n["name"], n["subnet"] or "-", f"{d['start']}-{d['end']}" if d else "-", ss or "-"])
         table(rows, ["VLAN", "NAME", "ROUTER", "DHCP", "SSIDS"])
@@ -458,7 +460,8 @@ def cmd_site(app: App):
             if pw == "-":
                 import getpass
                 pw = getpass.getpass(f"passphrase for {a.ssid}: ")
-            ssids = [{"name": a.ssid, "passphrase": pw, "bands": a.bands, "hidden": a.hidden or None}]
+            ssids = [{"name": a.ssid, "passphrase": pw, "bands": a.bands, "hidden": a.hidden or None,
+                      "security": a.security}]
         r = app.be.call("network_set", vlan=a.vid, name=a.name, subnet=a.subnet, dhcp=dhcp, ssids=ssids)
     _site_converge(app, f"VLAN {a.vid}")
     if app.a.json:
@@ -594,9 +597,10 @@ def cmd_clients(app: App):
         rows = [r for r in rows if not r["uplink"]]
     if app.out(rows):
         return
-    table([[r["mac"], r["ip"], r["device"], r["port"], r["vlan"], fmt_ago(r["first_seen"]),
-            fmt_ago(r["last_seen"])] for r in rows],
-          ["MAC", "IP", "SWITCH", "PORT", "VLAN", "FIRST SEEN", "LAST SEEN"])
+    names = {d["mac"]: d["name"] or d["mac"] for d in app.be.call("devices")}
+    table([[r["mac"], r["ip"], names.get(r["device"], r["device"]), "-" if r["port"] is None else r["port"],
+            r["vlan"], fmt_ago(r["first_seen"]), fmt_ago(r["last_seen"])] for r in rows],
+          ["MAC", "IP", "SEEN ON", "PORT", "VLAN", "FIRST SEEN", "LAST SEEN"])
     if not app.a.all:
         app.note("(MACs learned on uplink ports hidden; use --all)")
 
@@ -1194,9 +1198,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--subnet", help="router address and prefix, e.g. 10.20.0.1/24 ('' removes the router part)")
     p.add_argument("--dhcp", help="START-END, on (default range) or off")
     p.add_argument("--ssid", help="add/set: an SSID on this VLAN; remove: take only this SSID off")
-    p.add_argument("--passphrase", help="WPA2 passphrase for --ssid ('-' asks); needed to create an SSID")
+    p.add_argument("--passphrase", help="passphrase for --ssid ('-' asks); needed to create an SSID")
     p.add_argument("--bands", help="2g,5g (default both)")
     p.add_argument("--hidden", action="store_true", help="do not broadcast the SSID")
+    p.add_argument("--security", choices=("wpa2", "wpa2/wpa3", "wpa3"),
+                   help="SSID security (default wpa2; wpa2/wpa3 is transition mode)")
 
     add("topology", cmd_topology, "physical links between devices, found or declared", dev=False,
         aliases=["topo"])
