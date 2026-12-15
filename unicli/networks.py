@@ -15,7 +15,13 @@ Stored as the "networks" setting::
             "subnet": "10.99.0.1/24",            # router address/prefix; null: no router part
             "dhcp": {"start": "10.99.0.100", "end": "10.99.0.199"},   # null: no DHCP
             "ssids": [{"name": "unicli-test", "passphrase": "...",
-                       "bands": ["2g", "5g"], "hidden": false}]}}
+                       "bands": ["2g", "5g"], "hidden": false}],
+            "guest": false}}
+
+A guest network reaches the internet only: the router lets its clients
+use its DNS and DHCP and blocks the router itself and every private
+network (the LAN and the other VLANs); access points isolate its
+clients from each other.
 
 VLAN 1 is the untagged default network and is not listed here.
 An SSID without a passphrase must already exist on the access points; it
@@ -51,13 +57,15 @@ def validate(nets: dict) -> dict:
             raise APIError(f"VLAN id {vid} out of range 2-4094")
         if not isinstance(net, dict):
             raise APIError(f"VLAN {vid}: expected an object")
-        unknown = set(net) - {"name", "subnet", "dhcp", "ssids"}
+        unknown = set(net) - {"name", "subnet", "dhcp", "ssids", "guest"}
         if unknown:
             raise APIError(f"VLAN {vid}: unknown settings {', '.join(sorted(unknown))}")
         name = str(net.get("name") or f"vlan{vid}")
         if not _NAME_RE.match(name):
             raise APIError(f"VLAN {vid}: name may use letters, digits, space, _ . - (max 32)")
-        n: dict = {"name": name, "subnet": None, "dhcp": None, "ssids": []}
+        n: dict = {"name": name, "subnet": None, "dhcp": None, "ssids": [], "guest": bool(net.get("guest"))}
+        if n["guest"] and not net.get("subnet"):
+            raise APIError(f"VLAN {vid}: a guest network needs a subnet (the router enforces it)")
         if net.get("subnet"):
             try:
                 iface = ipaddress.IPv4Interface(net["subnet"])
@@ -90,8 +98,8 @@ def validate(nets: dict) -> dict:
         elif net.get("dhcp"):
             raise APIError(f"VLAN {vid}: DHCP needs a subnet")
         for s in net.get("ssids") or []:
-            if not isinstance(s, dict) or set(s) - {"name", "passphrase", "bands", "hidden", "security"}:
-                raise APIError(f"VLAN {vid}: an SSID is {{name, passphrase, bands, hidden, security}}")
+            if not isinstance(s, dict) or set(s) - {"name", "passphrase", "bands", "hidden", "security", "isolation"}:
+                raise APIError(f"VLAN {vid}: an SSID is {{name, passphrase, bands, hidden, security, isolation}}")
             sec = s.get("security") or "wpa2"
             if sec not in SECURITY:
                 raise APIError(f"SSID {s.get('name')}: security is one of {', '.join(SECURITY)}")
@@ -110,7 +118,8 @@ def validate(nets: dict) -> dict:
             if not bands or any(b not in BANDS for b in bands):
                 raise APIError(f"SSID {sname}: bands are {', '.join(BANDS)}")
             n["ssids"].append({"name": sname, "passphrase": pw, "bands": sorted(set(bands)),
-                               "hidden": bool(s.get("hidden")), "security": sec})
+                               "hidden": bool(s.get("hidden")), "security": sec,
+                               "isolation": bool(s.get("isolation"))})
         out[str(vid)] = n
     return dict(sorted(out.items(), key=lambda kv: int(kv[0])))
 

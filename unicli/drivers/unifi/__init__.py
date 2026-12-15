@@ -239,7 +239,8 @@ class UniFiDriver(Driver):
         """Every SSID the AP serves: the site networks' (those with a
         passphrase; the AP's configuration is generated whole) and its own."""
         out = [{"name": s["name"], "passphrase": s["passphrase"], "vlan": int(vid), "bands": s["bands"],
-                "hidden": s.get("hidden", False), "security": s.get("security", "wpa2")}
+                "hidden": s.get("hidden", False), "security": s.get("security", "wpa2"),
+                "isolation": s.get("isolation", False) or n.get("guest", False)}
                for vid, n in self.ctl.networks().items() for s in n["ssids"] if s.get("passphrase")]
         cfg = cfg if cfg is not None else self.ctl.cfg(dev)
         return out + list(cfg.get("ssids") or [])

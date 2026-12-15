@@ -429,7 +429,7 @@ def cmd_site(app: App):
                            f"{', ' + s['security'] if s.get('security', 'wpa2') != 'wpa2' else ''}"
                            f"{', hidden' if s['hidden'] else ''})"
                            for s in n["ssids"])
-            rows.append([vid, n["name"], n["subnet"] or "-", f"{d['start']}-{d['end']}" if d else "-", ss or "-"])
+            rows.append([vid, n["name"] + (" (guest)" if n.get("guest") else ""), n["subnet"] or "-", f"{d['start']}-{d['end']}" if d else "-", ss or "-"])
         table(rows, ["VLAN", "NAME", "ROUTER", "DHCP", "SSIDS"])
         return
     if a.action == "status":
@@ -461,8 +461,10 @@ def cmd_site(app: App):
                 import getpass
                 pw = getpass.getpass(f"passphrase for {a.ssid}: ")
             ssids = [{"name": a.ssid, "passphrase": pw, "bands": a.bands, "hidden": a.hidden or None,
-                      "security": a.security}]
-        r = app.be.call("network_set", vlan=a.vid, name=a.name, subnet=a.subnet, dhcp=dhcp, ssids=ssids)
+                      "security": a.security,
+                      "isolation": None if a.isolation is None else a.isolation == "on"}]
+        r = app.be.call("network_set", vlan=a.vid, name=a.name, subnet=a.subnet, dhcp=dhcp, ssids=ssids,
+                        guest=None if a.guest is None else a.guest == "on")
     _site_converge(app, f"VLAN {a.vid}")
     if app.a.json:
         print(json.dumps({**r, "status": app.be.call("network_status")}, indent=2, default=str))
@@ -546,12 +548,31 @@ def cmd_show(app: App):
         print(f"{'provision_error':20} {d['provision_error']}")
     if d.get("capabilities"):
         print(f"{'capabilities':20} {' '.join(d['capabilities'])}")
-    for r in d.get("radios") or []:
-        print(f"{'radio':20} {r.get('band')} ({r.get('radio')}): channel {r.get('channel') or '-'}, "
-              f"{r.get('clients') or 0} clients, max {r.get('max_txpower')} dBm")
+    radios = d.get("radios") or []
+    if isinstance(radios, dict):  # Omada: band -> settings
+        radios = [{"band": b, **r} for b, r in radios.items()]
+    for r in radios:
+        if not isinstance(r, dict):
+            continue
+        extra = [f"channel {r.get('channel') or '-'}"]
+        if r.get("clients") is not None:
+            extra.append(f"{r['clients']} clients")
+        if r.get("max_txpower") is not None:
+            extra.append(f"max {r['max_txpower']} dBm")
+        if r.get("tx_power") is not None:
+            extra.append(f"power {r['tx_power']}")
+        if r.get("enabled") is False:
+            extra.append("off")
+        print(f"{'radio':20} {r.get('band')}{' (' + r['radio'] + ')' if r.get('radio') else ''}: {', '.join(extra)}")
     for v in d.get("ssids") or []:
-        print(f"{'ssid':20} {v.get('ssid')} on {v.get('band')} channel {v.get('channel')}, "
-              f"{v.get('clients') or 0} clients{'' if v.get('up') else ' (down)'}")
+        if not isinstance(v, dict):
+            continue
+        if "ssid" in v:  # UniFi: one entry per VAP
+            print(f"{'ssid':20} {v.get('ssid')} on {v.get('band')} channel {v.get('channel')}, "
+                  f"{v.get('clients') or 0} clients{'' if v.get('up') else ' (down)'}")
+        else:
+            print(f"{'ssid':20} {v.get('name')} on {'+'.join(v.get('bands') or [])}"
+                  + (f", VLAN {v['vlan']}" if v.get("vlan") else ""))
     for n in d.get("lldp") or []:
         print(f"{'lldp neighbor':20} port {n.get('local_port_idx')}: {n.get('chassis_id')} "
               f"{n.get('port_id', '')} {n.get('system_name', '')}")
@@ -1197,6 +1218,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name", nargs="?", help="add/set: network name")
     p.add_argument("--subnet", help="router address and prefix, e.g. 10.20.0.1/24 ('' removes the router part)")
     p.add_argument("--dhcp", help="START-END, on (default range) or off")
+    p.add_argument("--guest", choices=("on", "off"),
+                   help="guest network: internet only (router), clients isolated (access points)")
+    p.add_argument("--isolation", choices=("on", "off"), help="--ssid: keep its clients from reaching each other")
     p.add_argument("--ssid", help="add/set: an SSID on this VLAN; remove: take only this SSID off")
     p.add_argument("--passphrase", help="passphrase for --ssid ('-' asks); needed to create an SSID")
     p.add_argument("--bands", help="2g,5g (default both)")

@@ -828,6 +828,29 @@ class SiteNetworkTest(unittest.TestCase):
         self.assertEqual(sorted(ctl.cfg(self.store.get_device(self.SW))["vlans"]), ["1"])
         self.assertEqual(ctl.api_network_status(), {})
 
+    def test_guest_network(self):
+        from unicli.controller import APIError
+        ctl, opn = self.ctl, self.opn
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
+        with self.assertRaises(APIError):  # the router enforces it: a subnet is needed
+            ctl.api_network_set(50, "guest", guest=True)
+        ctl.api_network_set(50, "guest", "10.50.0.1/24", guest=True)
+        by = {r["description"]: r for r in opn.rules}
+        self.assertEqual(sorted(by), ["unicli guest block-10 vlan 50", "unicli guest block-172 vlan 50",
+                                      "unicli guest block-192 vlan 50", "unicli guest block-router vlan 50",
+                                      "unicli guest dhcp vlan 50", "unicli guest dns vlan 50", "unicli vlan 50"])
+        order = [r["description"].split()[2] if "guest" in r["description"] else "pass"
+                 for r in sorted(opn.rules, key=lambda r: int(r["sequence"]))]
+        self.assertEqual(order, ["dns", "dhcp", "block-router", "block-10", "block-172", "block-192", "pass"])
+        self.assertEqual(by["unicli guest block-router vlan 50"]["destination_net"], "(self)")
+        self.assertEqual(by["unicli guest dns vlan 50"]["destination_port"], "53")
+        self.assertEqual(self.status(50)["router"][0], "ok")
+        self.assertIn("guest", self.status(50)["router"][1])
+        # not a guest network any more: only the general rule stays
+        ctl.api_network_set(50, guest=False)
+        self.assertEqual([r["description"] for r in opn.rules], ["unicli vlan 50"])
+        self.assertEqual(self.status(50)["router"][0], "ok")
+
     def test_router_needs_trunk_and_ap_needs_passphrase(self):
         from unicli.controller import APIError
         ctl = self.ctl
@@ -1377,7 +1400,7 @@ class UniFiAPTest(unittest.TestCase):
         self.assertEqual(c["radios"], {"2g": {"channel": "auto", "power": "auto", "width": "auto"},
                                        "5g": {"channel": 36, "power": 20, "width": "auto"}})
         self.assertEqual(c["ssids"], [{"name": "lab", "passphrase": "longenough", "vlan": 20, "bands": ["5g"],
-                                       "hidden": False, "security": "wpa2"}])
+                                       "hidden": False, "security": "wpa2", "isolation": False}])
         for bad in ({"ports": {}}, {"radios": {"2g": {"channel": 36}}}, {"radios": {"5g": {"power": 99}}},
                     {"ssids": [{"name": "x", "passphrase": "short"}]},
                     {"ssids": [{"name": "x", "passphrase": "longenough", "vlan": 5000}]},
@@ -1488,6 +1511,13 @@ class UniFiAPTest(unittest.TestCase):
         # a site SSID with WPA3 reaches the AP
         ctl.api_network_set(20, "iot", ssids=[{"name": "lab-iot", "security": "wpa3"}])
         self.assertIn("aaa.2.wpa3.transition=disabled", drv.render(store.get_device(self.MAC))[0])
+        # isolation: per SSID, and always on a guest network's SSIDs
+        self.assertIn("wireless.2.l2_isolation=disabled", drv.render(store.get_device(self.MAC))[0])
+        ctl.api_network_set(60, "guest", "10.60.0.1/24", guest=True,
+                            ssids=[{"name": "visitors", "passphrase": "pass-guest-1", "bands": ["2g"]}])
+        sc = drv.render(store.get_device(self.MAC))[0]
+        n = next(l.split(".")[1] for l in sc.splitlines() if l.endswith(".ssid=visitors") and l.startswith("wireless."))
+        self.assertIn(f"wireless.{n}.l2_isolation=enabled", sc)
         info = ctl.api_device(self.MAC)
         self.assertEqual(info["role"], "ap")
         self.assertEqual([s["ssid"] for s in info["ssids"]], ["lab", "lab-iot"])

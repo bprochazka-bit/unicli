@@ -409,6 +409,8 @@ VLAN 2 and up, cannot express):
   SAE with optional management-frame protection, older ones WPA2) or `wpa3`
   (SAE only, protection required). Site network SSIDs take the same
   setting: `unicli site set 20 --ssid home-iot --security wpa2/wpa3`.
+* `isolation`: keep the SSID's clients from reaching each other, on the
+  same band or across bands (always on for a guest network's SSIDs).
 * `width`: channel width in MHz: 20 or 40 on 2.4 GHz; 20, 40, 80 or 160
   on 5 GHz (160 only where the radio reports it). `auto` keeps the model's
   factory setting (U6-Pro: 20 MHz and 40 MHz). Wi-Fi 6 radios run HE
@@ -438,11 +440,19 @@ every adopted device its part:
   setting is "all" (the default) carry it
 * **access points:** the network's SSIDs, on that VLAN
 
+A **guest network** (`--guest on`) reaches the internet only. On the
+router, rules ahead of its pass rule let clients use the router's DNS and
+DHCP, then block the router itself (`(self)`: web UI, SSH, every address)
+and the private ranges 10/8, 172.16/12 and 192.168/16, which covers the LAN
+and the other VLANs. UniFi APs isolate its clients from each other.
+`--isolation on` isolates the clients of any one SSID.
+
 ```
 unicli site add 20 iot --subnet 10.20.0.1/24            # DHCP .100-.199 by default
 unicli site set 20 --ssid home-iot                     # move an existing SSID onto VLAN 20
 unicli site add 99 test --subnet 10.99.0.1/24 --ssid test-ssid --passphrase -   # create one ('-' asks)
 unicli site set 20 --dhcp 10.20.0.50-10.20.0.99
+unicli site add 30 guest --subnet 10.30.0.1/24 --guest on --ssid visitors --passphrase -
 unicli site list
 unicli site status            # per VLAN: each device's part, "converged" when all are in place
 unicli site remove 99 --ssid test-ssid                   # take one SSID off
@@ -451,9 +461,9 @@ unicli site remove 99         # take the network down everywhere
 
 A UniFi access point generates its whole wireless configuration, so it
 serves only SSIDs that have a passphrase; one without is reported as
-pending in `site status`. `--security wpa2/wpa3` or `wpa3` is applied by
-UniFi APs. The Omada driver does not set it yet and reports such SSIDs as
-pending.
+pending in `site status`. `--security wpa2/wpa3` or `wpa3`, and client isolation,
+are applied by UniFi APs. The Omada driver does not set them yet and
+reports such SSIDs as pending.
 
 `site add/set/remove` wait until every device has applied the change and
 then print the status; the exit status is 3 if something did not converge.
@@ -558,7 +568,8 @@ disassembling `mcad`/`ubntconf` (MIPS16):
   the generator writes `sae_password` and `wpa_key_mgmt=WPA-PSK SAE` or
   `SAE`. Width is `radio.N.ieee_mode` (`11nght20/40`,
   `11naht20/40/80/160`); on 11ax radios the firmware runs these as
-  `11GHE*`/`11AHE*`. `ubntconf -c FILE -o DIR` compiles a
+  `11GHE*`/`11AHE*`. Client isolation is `wireless.N.l2_isolation`
+  (the driver's `ap_bridge 0` and `isolation 1`). `ubntconf -c FILE -o DIR` compiles a
   config offline, but it still writes `/etc/passwd` and `/etc/hostapd`
   live.
 * A device with no reachable gateway considers itself isolated and will
@@ -605,8 +616,8 @@ disassembling `mcad`/`ubntconf` (MIPS16):
 
 * Tested on USW-Lite-8-PoE and U6-Pro (clients: RTL8821CE and MT7921AU).
   UniFi APs get WPA2/WPA3 personal SSIDs, VLANs, channel, width and
-  power. There is no RADIUS (enterprise), guest portal, band steering or
-  mesh. UniFi gateways are not supported.
+  power, client isolation. There is no RADIUS (enterprise), captive
+  portal, band steering or mesh. UniFi gateways are not supported.
 * Link aggregation always uses LACP active mode (the firmware's only
   option). There is one mirror session with one source port.
 * 802.1X configuration was verified on the switch, but not with a real

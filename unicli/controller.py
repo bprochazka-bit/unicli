@@ -557,7 +557,8 @@ class Controller:
         return networks.public(self.networks())
 
     def api_network_set(self, vlan: int, name: str | None = None, subnet: str | None = None,
-                        dhcp=None, ssids: list | None = None, merge: bool = True) -> dict:
+                        dhcp=None, ssids: list | None = None, merge: bool = True,
+                        guest: bool | None = None) -> dict:
         """Add or change a site network. With merge, fields not given keep
         their value and ssids are added to (or replace, by name) the
         network's SSIDs."""
@@ -571,6 +572,8 @@ class Controller:
             new["subnet"] = subnet or None
             if not subnet:
                 new["dhcp"] = None
+        if guest is not None:
+            new["guest"] = bool(guest)
         if dhcp is not None:
             new["dhcp"] = dhcp
         elif key not in cur and new.get("subnet"):

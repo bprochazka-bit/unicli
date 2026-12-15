@@ -266,6 +266,8 @@ class OmadaEAPDriver(PushDriver):
             for s in n["ssids"]:
                 if s.get("security", "wpa2") != "wpa2":
                     bad.append(f"{s['name']}: {s['security']} is not supported by this driver yet")
+                if s.get("isolation") or n.get("guest"):
+                    bad.append(f"{s['name']}: client isolation is not supported by this driver yet")
                 for b in s["bands"]:
                     v = vlans.get((s["name"], BAND[b]))
                     if v is None:

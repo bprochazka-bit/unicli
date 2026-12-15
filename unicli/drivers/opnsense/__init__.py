@@ -6,7 +6,10 @@ trunk port (device configuration "trunk", e.g. igc1):
   * an assigned interface "unicli_<name>" with the router address
     (over SSH, see client.py; the API cannot assign interfaces)
   * a dnsmasq DHCP range, description "unicli vlan N"
-  * a firewall rule letting the VLAN's clients out, description "unicli vlan N"
+  * a firewall rule letting the VLAN's clients out, description "unicli vlan N";
+    on a guest network, rules before it that let clients use the router's
+    DNS and DHCP and block the router itself and the private networks
+    ("unicli guest ... vlan N")
 Objects without the unicli marks are never changed or removed.  Networks
 removed from the site are taken down in reverse order.
 
@@ -46,6 +49,29 @@ def _speed(media: str) -> int | None:
     if not m:
         return None
     return int(m.group(1)) * (1000 if m.group(2) == "G" else 1)
+
+
+# one rule each: the rule API refuses a list of networks
+PRIVATE = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+
+
+def firewall_rules(vid: str, net: dict, ifname: str) -> dict[str, dict]:
+    """description -> rule for one site network.  Rules apply in sequence
+    order; the guest rules come before the general pass rule."""
+    def rule(desc, action, seq, protocol="any", dest="any", port="", **kw):
+        return desc, {"enabled": "1", "action": action, "quick": "1", "interface": ifname, "direction": "in",
+                      "ipprotocol": "inet", "protocol": protocol, "source_net": ifname, "destination_net": dest,
+                      "destination_port": port, "sequence": str(seq), "description": desc, **kw}
+    out = dict([rule(f"{MARK} vlan {vid}", "pass", 200)])
+    if net.get("guest"):
+        out.update([
+            rule(f"{MARK} guest dns vlan {vid}", "pass", 50, "TCP/UDP", "(self)", "53"),
+            rule(f"{MARK} guest dhcp vlan {vid}", "pass", 51, "UDP", "(self)", "67"),
+            rule(f"{MARK} guest block-router vlan {vid}", "block", 52, dest="(self)"),
+        ])
+        out.update(rule(f"{MARK} guest block-{p.split('.')[0]} vlan {vid}", "block", 53 + i, dest=p)
+                   for i, p in enumerate(PRIVATE))
+    return out
 
 
 def _ifdescr(name: str) -> str:
@@ -259,7 +285,8 @@ class OPNsenseDriver(PushDriver):
 
     def desired_version(self, dev: dict) -> str | None:
         trunk, nets = self._wanted(dev)
-        plan = {"trunk": trunk, "nets": {vid: [n["name"], n["subnet"], n["dhcp"]] for vid, n in nets.items()}}
+        plan = {"trunk": trunk, "nets": {vid: [n["name"], n["subnet"], n["dhcp"]] + (["guest"] if n.get("guest") else [])
+                                         for vid, n in nets.items()}}
         return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:16]
 
     def apply(self, dev: dict) -> None:
@@ -325,16 +352,16 @@ class OPNsenseDriver(PushDriver):
         # 4. firewall
         rules = [r for r in api.rows("firewall/filter/searchRule") if r.get("description", "").startswith(MARK)]
         fdirty = False
+        want = {}
         for vid, n in nets.items():
-            desc = f"{MARK} vlan {vid}"
-            if not any(r["description"] == desc for r in rules):
-                api.change("firewall/filter/addRule", {"rule": {
-                    "enabled": "1", "action": "pass", "quick": "1", "interface": ifname[vid], "direction": "in",
-                    "ipprotocol": "inet", "protocol": "any", "source_net": ifname[vid],
-                    "destination_net": "any", "description": desc}})
+            want.update(firewall_rules(vid, n, ifname[vid]))
+        have = {r["description"] for r in rules}
+        for desc, rule in want.items():
+            if desc not in have:
+                api.change("firewall/filter/addRule", {"rule": rule})
                 fdirty = True
         for r in rules:
-            if r["description"].split()[-1] not in nets:
+            if r["description"] not in want:
                 api.change(f"firewall/filter/delRule/{r['uuid']}")
                 fdirty = True
         if fdirty:
@@ -392,8 +419,12 @@ class OPNsenseDriver(PushDriver):
                     out[vid] = ("pending", "DHCP range missing or different")
                     continue
                 parts.append(f"DHCP {n['dhcp']['start']}-{n['dhcp']['end']}")
-            if not any(r["description"] == f"{MARK} vlan {vid}" for r in raw.get("rules", [])):
-                out[vid] = ("pending", "firewall rule missing")
+            have = {r["description"] for r in raw.get("rules", [])}
+            missing = [d for d in firewall_rules(vid, n, row["identifier"]) if d not in have]
+            if missing:
+                out[vid] = ("pending", "firewall rules missing: " + ", ".join(missing))
                 continue
+            if n.get("guest"):
+                parts.append("guest: internet only")
             out[vid] = ("ok", ", ".join(parts))
         return out

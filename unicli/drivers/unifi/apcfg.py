@@ -14,8 +14,10 @@ site networks (unicli/networks.py), each on its network's VLAN::
      "ssids": [...]}                              # extra SSIDs for this AP only
 
 Extra SSIDs are {"name", "passphrase", "vlan", "bands", "hidden",
-"security"}; vlan 1 (the default) is untagged.  security is wpa2 (default),
-wpa2/wpa3 (transition: WPA3 clients use SAE, others WPA2) or wpa3.
+"security", "isolation"}; vlan 1 (the default) is untagged.  security is
+wpa2 (default), wpa2/wpa3 (transition: WPA3 clients use SAE, others WPA2)
+or wpa3.  isolation keeps the SSID's clients from reaching each other
+through the AP.
 Channel width "auto" keeps the model's factory setting (U6-Pro: 20 MHz
 on 2.4 GHz, 40 MHz on 5 GHz); the firmware runs HE (Wi-Fi 6) modes at
 the given width on 11ax radios.  They suit a lab AP or an untagged SSID, which
@@ -139,8 +141,9 @@ def validate(cfg: dict) -> dict:
 
 
 def validate_ssid(s: dict, where: str) -> dict:
-    if not isinstance(s, dict) or set(s) - {"name", "passphrase", "vlan", "bands", "hidden", "security"}:
-        raise ConfigError(f"{where}: an SSID is {{name, passphrase, vlan, bands, hidden, security}}")
+    if not isinstance(s, dict) or set(s) - {"name", "passphrase", "vlan", "bands", "hidden", "security",
+                                            "isolation"}:
+        raise ConfigError(f"{where}: an SSID is {{name, passphrase, vlan, bands, hidden, security, isolation}}")
     sec = s.get("security") or "wpa2"
     if sec not in SECURITY:
         raise ConfigError(f"SSID {s.get('name')}: security is one of {', '.join(SECURITY)}")
@@ -162,7 +165,7 @@ def validate_ssid(s: dict, where: str) -> dict:
     if not bands or any(b not in BANDS for b in bands):
         raise ConfigError(f"SSID {name}: bands are {', '.join(BANDS)}")
     return {"name": name, "passphrase": pw, "vlan": vlan, "bands": sorted(set(bands)),
-            "hidden": bool(s.get("hidden")), "security": sec}
+            "hidden": bool(s.get("hidden")), "security": sec, "isolation": bool(s.get("isolation"))}
 
 
 def radios_of(raw: dict, baseline: str | None) -> list[dict]:
@@ -251,7 +254,8 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
         br = "br0" if s["vlan"] == 1 else f"br0.{s['vlan']}"
         out += [
             f"wireless.{n}.mode=master", f"wireless.{n}.devname={dev}", f"wireless.{n}.status=enabled",
-            f"wireless.{n}.authmode=1", f"wireless.{n}.l2_isolation=disabled", f"wireless.{n}.is_guest=false",
+            f"wireless.{n}.authmode=1",
+            f"wireless.{n}.l2_isolation={'enabled' if s.get('isolation') else 'disabled'}", f"wireless.{n}.is_guest=false",
             f"wireless.{n}.security=none", f"wireless.{n}.addmtikie=disabled", f"wireless.{n}.ssid={s['name']}",
             f"wireless.{n}.hide_ssid={'true' if s['hidden'] else 'false'}",
             f"wireless.{n}.mac_acl.status=enabled", f"wireless.{n}.mac_acl.policy=deny",
