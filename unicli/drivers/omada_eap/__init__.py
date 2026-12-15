@@ -170,8 +170,22 @@ class OmadaEAPDriver(PushDriver):
             for s in n["ssids"]:
                 for b in s["bands"]:
                     plan[(s["name"], BAND[b])] = {"vid": int(vid), "passphrase": s.get("passphrase"),
-                                                  "hidden": s.get("hidden", False)}
+                                                  "hidden": s.get("hidden", False),
+                                                  "security": s.get("security", "wpa2"),
+                                                  "guest": bool(n.get("guest"))}
         return plan
+
+    @staticmethod
+    def _security_changes(cur: dict, want: dict) -> dict:
+        """psk_version: 2 WPA2, 3 WPA/WPA2, 4 WPA2/WPA3 (AES only).  The
+        firmware has no WPA3-only personal mode.  A wpa2 SSID that is not
+        in transition mode is left as it is (WPA/WPA2 still serves WPA2)."""
+        have = int(cur.get("psk_version") or 0)
+        if want["security"] == "wpa2/wpa3" and have != 4:
+            return {"psk_version": 4, "psk_cipher": 3}
+        if want["security"] == "wpa2" and have == 4:
+            return {"psk_version": 2}
+        return {}
 
     def desired_version(self, dev: dict) -> str | None:
         plan = {f"{k[0]}@{k[1]}": {**v, "passphrase": hashlib.sha256((v["passphrase"] or "").encode()).hexdigest()}
@@ -188,6 +202,7 @@ class OmadaEAPDriver(PushDriver):
         owned = self._owned(mac)
         created = {tuple(x) for x in owned["created"]}
         moved = {tuple(x) for x in owned["moved"]}
+        guested = {tuple(x) for x in owned.get("guest", [])}
         rows = {r: c.ssids(r) for r in (0, 1)}
         # 1. SSIDs: create missing ones, update passphrase/visibility
         for (name, radio), want in sorted(plan.items()):
@@ -198,13 +213,15 @@ class OmadaEAPDriver(PushDriver):
                     raise EAPError(f"SSID {name!r} does not exist on the {BAND_NAME[radio]} band; "
                                    "give a passphrase to create it")
                 tmpl = next((r for r in rows[radio] if int(r.get("securityMode", 0)) == 3), {})
-                row = {"ssidname": name, "ssidbcast": bcast, "guest": 0, "psk_key": want["passphrase"],
-                       "psk_version": tmpl.get("psk_version", 2), "psk_cipher": tmpl.get("psk_cipher", 3),
-                       "psk_key_update": 0}
+                row = {"ssidname": name, "ssidbcast": bcast, "guest": 1 if want["guest"] else 0,
+                       "psk_key": want["passphrase"], "psk_version": tmpl.get("psk_version", 2),
+                       "psk_cipher": tmpl.get("psk_cipher", 3), "psk_key_update": 0}
+                row.update(self._security_changes(row, want))
                 # ours from the moment it is sent: the AP may accept it and
                 # still time out the answer while it restarts its radios
                 created.add((name, radio))
-                self.store.set_setting(f"eap_owned:{mac}", {"created": sorted(created), "moved": sorted(moved)})
+                self.store.set_setting(f"eap_owned:{mac}", {"created": sorted(created), "moved": sorted(moved),
+                                                         "guest": sorted(guested)})
                 c.ssid_insert(radio, row)
             else:
                 changes = {}
@@ -212,6 +229,16 @@ class OmadaEAPDriver(PushDriver):
                     changes["psk_key"] = want["passphrase"]
                 if int(cur.get("ssidbcast", 1)) != bcast:
                     changes["ssidbcast"] = bcast
+                changes.update(self._security_changes(cur, want))
+                # guest: on for guest networks; turned off again only where
+                # UniCLI created the SSID or turned it on
+                if want["guest"] and int(cur.get("guest") or 0) != 1:
+                    changes["guest"] = 1
+                    guested.add((name, radio))
+                elif not want["guest"] and int(cur.get("guest") or 0) == 1 and \
+                        ((name, radio) in created or (name, radio) in guested):
+                    changes["guest"] = 0
+                    guested.discard((name, radio))
                 if changes:
                     idx = rows[radio].index(cur)
                     c.ssid_update(radio, cur, {**cur, **changes}, idx)
@@ -224,7 +251,8 @@ class OmadaEAPDriver(PushDriver):
             if cur is not None:
                 c.ssid_remove(radio, cur["key"], now.index(cur))
             created.discard((name, radio))
-        self.store.set_setting(f"eap_owned:{mac}", {"created": sorted(created), "moved": sorted(moved)})
+        self.store.set_setting(f"eap_owned:{mac}", {"created": sorted(created), "moved": sorted(moved),
+                                                         "guest": sorted(guested)})
         # 3. VLANs, all SSIDs in one request (as the VLAN page does)
         vlans = c.load("wireless.vlan")
         new, changed = [], False
@@ -243,7 +271,8 @@ class OmadaEAPDriver(PushDriver):
                    band="\n".join(str(x[1]) for x in new), vlan="\n".join(str(x[2]) for x in new),
                    vlan_id="\n".join(str(x[3]) for x in new))
         moved = {k for k in moved if k in plan}
-        self.store.set_setting(f"eap_owned:{mac}", {"created": sorted(created), "moved": sorted(moved)})
+        self.store.set_setting(f"eap_owned:{mac}", {"created": sorted(created), "moved": sorted(moved),
+                                                         "guest": sorted(guested)})
         # 4. read back
         vlans = {(v["ssidname"], v["band"]): v for v in c.load("wireless.vlan")}
         for key, want in plan.items():
@@ -257,6 +286,7 @@ class OmadaEAPDriver(PushDriver):
     def network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:
         raw = self.raw(dev)
         vlans = {(v["ssidname"], v["band"]): v for v in raw.get("vlans", [])}
+        rows = {(r.get("ssidname"), int(radio)): r for radio, rs in (raw.get("ssids") or {}).items() for r in rs}
         out = {}
         for vid, n in nets.items():
             if not n["ssids"]:
@@ -264,11 +294,18 @@ class OmadaEAPDriver(PushDriver):
                 continue
             bad, good = [], []
             for s in n["ssids"]:
-                if s.get("security", "wpa2") != "wpa2":
-                    bad.append(f"{s['name']}: {s['security']} is not supported by this driver yet")
-                if s.get("isolation") or n.get("guest"):
-                    bad.append(f"{s['name']}: client isolation is not supported by this driver yet")
+                sec = s.get("security", "wpa2")
+                if sec == "wpa3":
+                    bad.append(f"{s['name']}: the EAP firmware has no WPA3-only mode (use wpa2/wpa3)")
+                if s.get("isolation") and not n.get("guest"):
+                    bad.append(f"{s['name']}: the EAP firmware has no per-SSID isolation (a guest network has it)")
                 for b in s["bands"]:
+                    row = rows.get((s["name"], BAND[b]))
+                    if row is not None:
+                        if sec == "wpa2/wpa3" and int(row.get("psk_version") or 0) != 4:
+                            bad.append(f"{s['name']} ({b}) not in WPA2/WPA3 mode")
+                        if n.get("guest") and int(row.get("guest") or 0) != 1:
+                            bad.append(f"{s['name']} ({b}) not a guest network")
                     v = vlans.get((s["name"], BAND[b]))
                     if v is None:
                         bad.append(f"{s['name']} ({b}) missing")

@@ -828,6 +828,28 @@ class SiteNetworkTest(unittest.TestCase):
         self.assertEqual(sorted(ctl.cfg(self.store.get_device(self.SW))["vlans"]), ["1"])
         self.assertEqual(ctl.api_network_status(), {})
 
+    def test_eap_security_and_guest(self):
+        ctl, eap = self.ctl, self.eap
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
+        ctl.api_network_set(50, "guest", "10.50.0.1/24", guest=True,
+                            ssids=[{"name": "visitors", "passphrase": "pass-guest-1", "security": "wpa2/wpa3"}])
+        rows = {r: next(x for x in eap.rows[r] if x["ssidname"] == "visitors") for r in (0, 1)}
+        self.assertEqual({(x["psk_version"], x["psk_cipher"], x["guest"]) for x in rows.values()}, {(4, 3, 1)})
+        self.assertEqual(self.status(50)["ap"][0], "ok")
+        # an existing SSID moved onto a guest network: guest on, and off again with the network
+        ctl.api_network_set(20, "iot", "10.20.0.1/24", guest=True, ssids=[{"name": "home-iot"}])
+        self.assertEqual({x["guest"] for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "home-iot"}, {1})
+        self.assertEqual({x["psk_version"] for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "home-iot"}, {2})
+        ctl.api_network_set(20, guest=False)
+        self.assertEqual({x["guest"] for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "home-iot"}, {0})
+        # back to WPA2; WPA3-only and per-SSID isolation are reported, not applied
+        ctl.api_network_set(50, ssids=[{"name": "visitors", "security": "wpa2"}])
+        self.assertEqual({x["psk_version"] for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "visitors"}, {2})
+        ctl.api_network_set(50, ssids=[{"name": "visitors", "security": "wpa3"}])
+        st = self.status(50)["ap"]
+        self.assertEqual(st[0], "pending")
+        self.assertIn("no WPA3-only mode", st[1])
+
     def test_guest_network(self):
         from unicli.controller import APIError
         ctl, opn = self.ctl, self.opn

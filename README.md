@@ -461,9 +461,17 @@ unicli site remove 99         # take the network down everywhere
 
 A UniFi access point generates its whole wireless configuration, so it
 serves only SSIDs that have a passphrase; one without is reported as
-pending in `site status`. `--security wpa2/wpa3` or `wpa3`, and client isolation,
-are applied by UniFi APs. The Omada driver does not set them yet and
-reports such SSIDs as pending.
+pending in `site status`. `--security` and isolation per access point:
+
+| | UniFi | Omada EAP (EAP670, fw 1.0.9) |
+|---|---|---|
+| `wpa2/wpa3` | yes | yes (`psk_version` 4, AES) |
+| `wpa3` only | yes | no such mode: reported as pending |
+| guest network | isolated SSIDs | the EAP's Guest Network flag (clients isolated, private subnets blocked; DNS and DHCP at the gateway still work) |
+| `--isolation` on a normal SSID | yes | not offered by the firmware: reported as pending |
+
+UniCLI turns the EAP's guest flag off again only on SSIDs it created or
+turned it on for. A `wpa2` SSID in WPA/WPA2 mode is left as it is.
 
 `site add/set/remove` wait until every device has applied the change and
 then print the status; the exit status is 3 if something did not converge.
