@@ -1,5 +1,5 @@
-"""UniFi switches: the inform protocol, adoption over SSH, layer-2
-discovery, and system.cfg provisioning.
+"""UniFi switches and access points: the inform protocol, adoption over
+SSH, layer-2 discovery, and system.cfg provisioning.
 
 Devices inform the controller over HTTP every few seconds (inform.py); the
 answer carries configuration (setparam with mgmt_cfg and system_cfg, see
@@ -14,12 +14,14 @@ import json
 import logging
 import re
 import secrets
+import threading
 import time
 
 from ...errors import APIError
 from ...sshutil import DeviceSSH, SSHError
 from ..base import Driver, describe, port_status, run_in_thread
-from . import discovery, inform, ssh, syscfg
+from ...devcfg import ConfigError
+from . import apcfg, discovery, inform, ssh, syscfg
 
 log = logging.getLogger("unicli")
 
@@ -27,6 +29,15 @@ PROVISION_RETRY = 90  # seconds before re-sending an unacknowledged setparam
 GUARD_LIFETIME = 600  # the on-device DHCP guard gives up after 15 min; re-arm before that
 GUARD_RETRY = 60
 PROVISION_QUIET = 180  # a provisioning device may not inform for this long
+
+# Access point models, for devices not yet informing (discovery only).
+_AP_MODEL = re.compile(r"^(UAP|U6|U7|UAL|UAE|UACC|UK|UWB|E7)", re.I)
+AP_CAPS = frozenset({"locate", "reboot", "reset", "upgrade", "static_ip", "ssh_login"})
+
+
+def _full(payload: dict) -> bool:
+    """A complete status inform (not a partial notification)."""
+    return "port_table" in payload or "radio_table" in payload
 
 
 class UniFiDriver(Driver):
@@ -48,7 +59,25 @@ class UniFiDriver(Driver):
         self._rejected: dict[str, str] = {}
         self._guard: dict[str, tuple[str, float]] = {}  # mac -> (arming|armed|failed, since)
         self._rekey_sent: dict[str, float] = {}
+        self._baseline_fetch: set[str] = set()
         self.listener: discovery.Listener | None = None
+
+    # ------------------------------------------------------------------
+    # switches and access points
+    # ------------------------------------------------------------------
+    def is_ap(self, dev: dict) -> bool:
+        raw = self.raw(dev)
+        if "radio_table" in raw:
+            return True
+        if "port_table" in raw:
+            return False
+        return bool(_AP_MODEL.match(dev.get("model") or ""))
+
+    def role(self, dev: dict) -> str | None:
+        return "ap" if self.is_ap(dev) else "switch"
+
+    def caps(self, dev: dict) -> frozenset[str]:
+        return AP_CAPS if self.is_ap(dev) else self.capabilities
 
     # ------------------------------------------------------------------
     # lifecycle and discovery
@@ -118,7 +147,22 @@ class UniFiDriver(Driver):
             "uplink": inf.get("uplink"), "has_temperature": inf.get("has_temperature"),
             "has_fan": inf.get("has_fan"), "lldp": inf.get("lldp_table", []),
             "kernel_version": inf.get("kernel_version"),
+            **(self._ap_info(inf) if "radio_table" in inf else {}),
         }
+
+    @staticmethod
+    def _ap_info(inf: dict) -> dict:
+        vaps = [v for v in inf.get("vap_table") or [] if v.get("usage", "user") == "user"]
+        radios = []
+        for r in inf.get("radio_table") or []:
+            mine = [v for v in vaps if v.get("radio_name") == r.get("name")]
+            radios.append({"radio": r.get("name"), "band": apcfg.RADIO_BAND.get(r.get("radio"), r.get("radio")),
+                           "channel": next((v.get("channel") for v in mine), None),
+                           "max_txpower": r.get("max_txpower"), "clients": sum(v.get("num_sta") or 0 for v in mine)})
+        ssids = [{"ssid": v.get("essid"), "band": apcfg.RADIO_BAND.get(v.get("radio"), v.get("radio")),
+                  "bssid": v.get("bssid"), "channel": v.get("channel"), "clients": v.get("num_sta"),
+                  "up": v.get("up")} for v in vaps]
+        return {"radios": radios, "ssids": ssids}
 
     def ports(self, dev: dict) -> list[dict]:
         table = self.raw(dev).get("port_table", [])
@@ -145,7 +189,17 @@ class UniFiDriver(Driver):
             ))
         return out
 
+    def clients(self, dev: dict, ports: list[dict]) -> list[dict]:
+        if not self.is_ap(dev):
+            return super().clients(dev, ports)
+        vlan = {s["name"]: s["vlan"] for s in self._ssids(dev)}
+        return [{"mac": str(c.get("mac") or "").lower(), "ip": c.get("ip") if c.get("ip") != "0.0.0.0" else None,
+                 "port": None, "vlan": vlan.get(v.get("essid"), 1)}
+                for v in self.raw(dev).get("vap_table") or [] for c in v.get("sta_table") or [] if c.get("mac")]
+
     def fdb(self, dev: dict) -> dict[int, set[str]] | None:
+        if self.is_ap(dev):
+            return None
         return {p["port"]: {str(m["mac"]).lower() for m in p["macs"] if m.get("mac")} for p in self.ports(dev)}
 
     def lldp(self, dev: dict) -> list[dict]:
@@ -161,16 +215,78 @@ class UniFiDriver(Driver):
         site = self.ctl.site
         return site.authkey(mac) if site else secrets.token_hex(16)
 
+    def default_config(self, dev: dict) -> dict:
+        if self.is_ap(dev):
+            return apcfg.default_config(self.info(dev).get("hostname") or dev.get("model_display") or "ap")
+        return super().default_config(dev)
+
+    def validate(self, cfg: dict, dev: dict) -> dict:
+        if not self.is_ap(dev):
+            return super().validate(cfg, dev)
+        cfg = apcfg.validate(cfg)
+        if cfg["network"].get("mode") == "static" and "static_ip" not in self.caps(dev):
+            raise ConfigError("this device does not support a static address")
+        site = {s["name"]: vid for vid, n in self.ctl.networks().items() for s in n["ssids"]}
+        for s in cfg["ssids"]:
+            if s["name"] in site:
+                raise ConfigError(f"SSID {s['name']!r} already comes from site network VLAN {site[s['name']]}")
+        return cfg
+
+    def _ssids(self, dev: dict, cfg: dict | None = None) -> list[dict]:
+        """Every SSID the AP serves: the site networks' (those with a
+        passphrase; the AP's configuration is generated whole) and its own."""
+        out = [{"name": s["name"], "passphrase": s["passphrase"], "vlan": int(vid), "bands": s["bands"],
+                "hidden": s.get("hidden", False)}
+               for vid, n in self.ctl.networks().items() for s in n["ssids"] if s.get("passphrase")]
+        cfg = cfg if cfg is not None else self.ctl.cfg(dev)
+        return out + list(cfg.get("ssids") or [])
+
     def render(self, dev: dict) -> tuple[str, str, dict]:
         cfg = self.ctl.cfg(dev)
         creds = self.ctl.device_creds()
+        if self.is_ap(dev):
+            base = dev.get("baseline_cfg")
+            if not base:
+                raise APIError("the access point's factory configuration is not known yet")
+            cfg = apcfg.validate(cfg)
+            sys_cfg = apcfg.render(cfg, base, apcfg.radios_of(self.raw(dev), base), self._ssids(dev, cfg),
+                                   creds["username"], creds["hash"])
+            return sys_cfg, apcfg.cfg_version(sys_cfg, cfg), cfg
         sys_cfg = syscfg.render_system_cfg(cfg, dev.get("baseline_cfg"), creds["username"], creds["hash"])
         return sys_cfg, syscfg.cfg_version(sys_cfg, cfg), cfg
 
     def desired_version(self, dev: dict) -> str | None:
-        return self.render(dev)[1]
+        try:
+            return self.render(dev)[1]
+        except (APIError, ConfigError):
+            return None
+
+    def network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:
+        """Access points: each site SSID on its bands (switches are handled by
+        the core)."""
+        vaps = {(v.get("essid"), apcfg.RADIO_BAND.get(v.get("radio"))) for v in self.raw(dev).get("vap_table") or []}
+        bands = {apcfg.RADIO_BAND.get(r.get("radio")) for r in self.raw(dev).get("radio_table") or []}
+        out = {}
+        for vid, n in nets.items():
+            if not n["ssids"]:
+                out[vid] = ("n/a", "no SSIDs on this network")
+                continue
+            bad, good = [], []
+            for s in n["ssids"]:
+                if not s.get("passphrase"):
+                    bad.append(f"{s['name']} has no passphrase (UniFi APs need one)")
+                    continue
+                for b in s["bands"]:
+                    if b not in bands:
+                        continue
+                    (good if (s["name"], b) in vaps else bad).append(
+                        f"{s['name']} ({b})" + ("" if (s["name"], b) in vaps else " not broadcasting"))
+            out[vid] = ("pending", "; ".join(bad)) if bad else ("ok", ", ".join(good))
+        return out
 
     def config_changed(self, dev: dict, old: dict | None, new: dict) -> None:
+        if self.is_ap(dev):
+            return  # the static->DHCP workaround is for switch firmware
         old_mode = ((old or {}).get("network") or {}).get("mode", "dhcp")
         mode = (new.get("network") or {}).get("mode", "dhcp")
         if old_mode == "static" and mode == "dhcp":
@@ -272,7 +388,7 @@ class UniFiDriver(Driver):
                         full = {}
                     with ctl.lock:
                         store.upsert_device(mac, ip=host, driver=self.name)
-                        if "port_table" in full:
+                        if _full(full):
                             store.upsert_device(mac, last_inform=json.dumps(full),
                                                 model=full.get("model"), model_display=full.get("model_display"),
                                                 version=full.get("version"), serial=full.get("serial"))
@@ -337,7 +453,7 @@ class UniFiDriver(Driver):
 
             # Notification informs ("inform_as_notif") are partial: no port
             # table or stats.  Merge them over the last full payload.
-            full = "port_table" in payload
+            full = _full(payload)
             merged = payload if full else {**self.raw(dev), **payload}
             dev = ctl.observe(mac, merged, full=full, hostname=payload.get("hostname"),
                               model=payload.get("model"), model_display=payload.get("model_display"),
@@ -408,8 +524,12 @@ class UniFiDriver(Driver):
             dev = store.get_device(mac)
             state = "adopted"
 
+        if state == "adopted" and self.is_ap(dev) and not dev.get("baseline_cfg"):
+            self._fetch_baseline(dev)  # adopted over inform: read the factory config over SSH
+            return self._noop()
+
         if state == "adopted" and not dev.get("desired_cfg"):
-            if "port_table" not in self.raw(dev):
+            if not _full(self.raw(dev)):
                 return self._noop()  # wait for a full inform before provisioning
             store.upsert_device(mac, desired_cfg=json.dumps(ctl.initial_config(dev, self.default_config(dev))))
             dev = store.get_device(mac)
@@ -447,7 +567,13 @@ class UniFiDriver(Driver):
                 store.event(mac, "forgotten", "factory reset sent; device removed")
             return self._base(msg.pop("_type"), **msg)
 
-        sys_cfg, version, cfg = self.render(dev)
+        try:
+            sys_cfg, version, cfg = self.render(dev)
+        except (APIError, ConfigError) as e:
+            if dev.get("provision_error") != str(e):
+                store.upsert_device(mac, provision_error=str(e))
+                store.event(mac, "provision_failed", str(e))
+            return self._noop()
         if payload.get("cfgversion") == version and mac not in self._force:
             if mac in self._provision_sent:
                 # The device adopts cfgversion from mgmt_cfg even when it
@@ -478,6 +604,30 @@ class UniFiDriver(Driver):
         log.info("provisioning %s: %s -> %s", mac, payload.get("cfgversion"), version)
         mgmt = syscfg.render_mgmt_cfg(cfg, dev["authkey"], version, ctl.inform_url())
         return self._base("setparam", mgmt_cfg=mgmt, system_cfg=sys_cfg)
+
+    def _fetch_baseline(self, dev: dict) -> None:
+        mac = dev["mac"]
+        if mac in self._baseline_fetch:
+            return
+        self._baseline_fetch.add(mac)
+
+        def run():
+            try:
+                for u, p in self.ssh_candidates(dev):
+                    try:
+                        base = ssh.read_default_cfg(dev["ip"], u, p)
+                    except SSHError:
+                        continue
+                    if base:
+                        with self.ctl.lock:
+                            self.store.upsert_device(mac, baseline_cfg=base)
+                            self.ctl.cond.notify_all()
+                    return
+                log.warning("%s: cannot read the factory configuration over SSH", mac)
+            finally:
+                time.sleep(30)  # do not retry on every inform
+                self._baseline_fetch.discard(mac)
+        threading.Thread(target=run, daemon=True).start()
 
     def _arm_guard(self, mac: str, retry: bool = False) -> None:
         dev = self.store.get_device(mac) or {}

@@ -300,16 +300,17 @@ class Controller:
                 continue
             try:
                 macs = {str(m).lower(): p for m, p in drv.macs(d).items()}
-                if drv.site_role == "ap":
+                role = drv.role(d)
+                if role == "ap":
                     # Wi-Fi clients are reached through the AP: where another
                     # device learns them (e.g. the router's ARP on a VLAN of a
                     # port), the AP is behind that port
                     for c in drv.clients(d, []):
                         if c.get("mac"):
                             macs.setdefault(str(c["mac"]).lower(), None)
-                nodes.append(topology.Node(d["mac"], d["name"] or d["mac"], drv.site_role or "device",
+                nodes.append(topology.Node(d["mac"], d["name"] or d["mac"], role or "device",
                                            drv.ports(d), macs, drv.fdb(d), drv.lldp(d),
-                                           bridge=drv.site_role in ("switch", "router")))
+                                           bridge=role in ("switch", "router")))
             except Exception:  # noqa: BLE001 - a bad status document must not hide the rest
                 log.exception("topology: %s", d["mac"])
         hp = topology.host_ports()
@@ -498,7 +499,7 @@ class Controller:
             with self.lock:
                 d = self.store.get_device(sid)
                 drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
-                if "vlans" not in drv.capabilities:
+                if "vlans" not in drv.caps(d) or drv.role(d) == "ap":
                     continue
                 cfg = self.cfg(d)
                 changed = []
@@ -606,7 +607,7 @@ class Controller:
         plans = []
         for d in self.store.devices():
             drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
-            if d["state"] != "adopted" or not drv or drv.site_role != "switch":
+            if d["state"] != "adopted" or not drv or drv.role(d) != "switch":
                 continue
             cfg = self.cfg(d)
             for vid, n in nets.items():
@@ -637,7 +638,7 @@ class Controller:
             log.exception("VLAN path check failed")
         for d in self.store.devices():
             drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
-            if d["state"] == "adopted" and drv and drv.site_role:
+            if d["state"] == "adopted" and drv and drv.role(d):
                 drv.changed(d["mac"])
         return {"networks": networks.public(nets)}
 
@@ -647,9 +648,10 @@ class Controller:
         res = {vid: {"name": n["name"], "devices": [], "converged": True} for vid, n in nets.items()}
         for d in self.store.devices():
             drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
-            if d["state"] != "adopted" or not drv or not drv.site_role:
+            role = drv.role(d) if drv else None
+            if d["state"] != "adopted" or not role:
                 continue
-            if drv.site_role == "switch":
+            if role == "switch":
                 states = self._switch_network_state(d, drv, nets)
             else:
                 states = drv.network_state(d, nets)
@@ -661,7 +663,7 @@ class Controller:
                 st, detail = states.get(vid, ("missing", "?"))
                 if not self.is_online(d) and st == "ok":
                     st, detail = "unknown", "device offline"
-                res[vid]["devices"].append({"mac": d["mac"], "name": d["name"], "role": drv.site_role,
+                res[vid]["devices"].append({"mac": d["mac"], "name": d["name"], "role": role,
                                             "state": st, "detail": detail})
                 if st not in ("ok", "n/a"):
                     res[vid]["converged"] = False
@@ -714,7 +716,7 @@ class Controller:
             "serial": d["serial"], "first_seen": d["first_seen"], "adopted_at": d["adopted_at"],
             "provisioned_at": d["provisioned_at"], "cfgversion": d["cfgversion"],
             "desired_cfgversion": self.desired_version(d),
-            "ports": len(drv.ports(d)), "capabilities": sorted(drv.capabilities),
+            "ports": len(drv.ports(d)), "capabilities": sorted(drv.caps(d)), "role": drv.role(d),
         })
         return res
 
@@ -846,7 +848,7 @@ class Controller:
         """The device's configuration with the template applied, validated."""
         drv = self.driver_for(dev)
         base = self.cfg(dev)
-        if "ports" not in base or "vlans" not in drv.capabilities:
+        if "ports" not in base or "vlans" not in drv.caps(dev):
             raise APIError(f"templates are for switches; {dev['name'] or dev['mac']} is a {drv.title} device")
         name = None
         if tpl.get("name"):
@@ -869,8 +871,8 @@ class Controller:
             if not name or not d or d["state"] != "adopted":
                 return None
             drv = self.driver_for(d)
-            if not drv.ports(d):
-                return None
+            if not drv.ports(d) and drv.role(d) == "switch":
+                return None  # wait for the port list
             del pending[mac]
             self.store.set_setting("pending_templates", pending)
             tpl = self._templates().get(name)
@@ -981,7 +983,7 @@ class Controller:
         if need_adopted and d["state"] != "adopted":
             raise APIError(f"{d['mac']} is not adopted")
         drv = self.driver_for(d)
-        if ACTIONS[action] not in drv.capabilities:
+        if ACTIONS[action] not in drv.caps(d):
             raise APIError(f"{drv.title} devices do not support {action.replace('_', ' ')}")
         ids = [self.store.add_command(d["mac"], cmd) for cmd in drv.expand(d, {"action": action, **args})]
         with self.lock:
@@ -1007,7 +1009,7 @@ class Controller:
         server; the device verifies the checksums after downloading."""
         d = self.resolve(device)
         drv = self.driver_for(d)
-        if "upgrade" not in drv.capabilities:
+        if "upgrade" not in drv.caps(d):
             raise APIError(f"{drv.title} devices do not support upgrade")
         args: dict = {}
         if file:
@@ -1038,7 +1040,7 @@ class Controller:
             if pending.pop(d["mac"], None):
                 self.store.set_setting("pending_templates", pending)
         drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
-        if reset and d["state"] == "adopted" and drv and "reset" in drv.capabilities:
+        if reset and d["state"] == "adopted" and drv and "reset" in drv.caps(d):
             return self._queue(device, "reset")
         with self.lock:
             self.store.delete_device(d["mac"])
@@ -1185,7 +1187,7 @@ class Controller:
                 self.cond.notify_all()
             for d in self.store.devices():
                 drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
-                if d["state"] == "adopted" and drv and "ssh_login" in drv.capabilities:
+                if d["state"] == "adopted" and drv and "ssh_login" in drv.caps(d):
                     drv.changed(d["mac"])
         return {"username": c["username"], "password": c["password"]}
 

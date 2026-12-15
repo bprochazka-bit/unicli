@@ -518,12 +518,16 @@ def cmd_show(app: App):
     d = app.be.call("device", device=app.a.device)
     if app.out(d):
         return
-    order = ["mac", "name", "hostname", "driver", "model_display", "model", "serial", "ip", "netmask", "version",
-             "state", "online", "uptime", "cpu", "mem", "ports", "total_max_power", "locating",
+    order = ["mac", "name", "hostname", "driver", "role", "model_display", "model", "serial", "ip", "netmask",
+             "version", "state", "online", "uptime", "cpu", "mem", "ports", "total_max_power", "locating",
              "in_sync", "cfgversion", "desired_cfgversion", "pending_commands", "inform_url",
              "first_seen", "adopted_at", "provisioned_at", "last_seen", "last_discovered"]
+    if d.get("role") == "ap":
+        order = [k for k in order if k not in ("ports", "total_max_power")]
     for k in order:
         v = d.get(k)
+        if k == "role" and v is None:
+            continue
         if k in ("first_seen", "adopted_at", "provisioned_at", "last_seen", "last_discovered"):
             v = fmt_ago(v) if v else "-"
         elif k == "uptime":
@@ -539,6 +543,12 @@ def cmd_show(app: App):
         print(f"{'provision_error':20} {d['provision_error']}")
     if d.get("capabilities"):
         print(f"{'capabilities':20} {' '.join(d['capabilities'])}")
+    for r in d.get("radios") or []:
+        print(f"{'radio':20} {r.get('band')} ({r.get('radio')}): channel {r.get('channel') or '-'}, "
+              f"{r.get('clients') or 0} clients, max {r.get('max_txpower')} dBm")
+    for v in d.get("ssids") or []:
+        print(f"{'ssid':20} {v.get('ssid')} on {v.get('band')} channel {v.get('channel')}, "
+              f"{v.get('clients') or 0} clients{'' if v.get('up') else ' (down)'}")
     for n in d.get("lldp") or []:
         print(f"{'lldp neighbor':20} port {n.get('local_port_idx')}: {n.get('chassis_id')} "
               f"{n.get('port_id', '')} {n.get('system_name', '')}")

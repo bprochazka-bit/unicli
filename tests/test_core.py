@@ -1332,3 +1332,136 @@ class TemplateControllerTest(unittest.TestCase):
             ctl.api_adopt("ac:8b:a9:00:00:04", template="nope")
         ctl.api_template_remove("wg")
         self.assertEqual(ctl.api_templates(), {})
+
+
+class UniFiAPTest(unittest.TestCase):
+    """UniFi access points: configuration model, rendering, adoption over inform."""
+
+    MAC = "ac:8b:a9:00:00:77"
+    RADIOS = [{"name": "wifi0", "radio": "ng", "max_txpower": 22}, {"name": "wifi1", "radio": "na", "max_txpower": 26}]
+
+    def setUp(self):
+        import tempfile
+        from unicli.controller import Controller
+        from unicli.settings import Settings
+        from unicli.store import Store
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        st = Settings(state_dir=self.tmp.name, inform_host="10.0.0.1")
+        self.store = Store(st.db_path)
+        self.addCleanup(self.store.close)
+        self.ctl = Controller(st, self.store)
+        self.drv = self.ctl.drivers["unifi"]
+        with open(os.path.join(os.path.dirname(__file__), "data", "u6pro-default.cfg")) as f:
+            self.base = f.read()
+
+    def payload(self, cfgversion="?", vaps=()):
+        return {"mac": self.MAC, "model": "UAP6MP", "model_display": "U6-Pro", "ip": "10.0.0.20",
+                "hostname": "U6-Pro", "version": "6.6.73", "cfgversion": cfgversion, "uptime": 100,
+                "default": cfgversion == "?", "radio_table": self.RADIOS, "if_table": [{"name": "eth0"}],
+                "vap_table": [{"essid": e, "radio": r, "radio_name": "wifi0" if r == "ng" else "wifi1",
+                               "usage": "user", "up": True, "num_sta": 0,
+                               "sta_table": [{"mac": "AA:00:00:00:00:01", "ip": "10.20.0.50"}] if e == "lab-iot" else []}
+                              for e, r in vaps]}
+
+    def inform(self, key: bytes, **kw):
+        raw = inform.encode(self.MAC, json.dumps(self.payload(**kw)).encode(), key, gcm=False)
+        resp = self.drv.handle_inform(raw, "10.0.0.20")
+        return None if resp is None else json.loads(inform.decode(resp, key).payload)
+
+    def test_validate(self):
+        from unicli.devcfg import ConfigError
+        from unicli.drivers.unifi import apcfg
+        c = apcfg.validate({"name": "ap1", "radios": {"5g": {"channel": "36", "power": 20}},
+                            "ssids": [{"name": "lab", "passphrase": "longenough", "vlan": "20", "bands": "5g"}]})
+        self.assertEqual(c["radios"], {"2g": {"channel": "auto", "power": "auto"}, "5g": {"channel": 36, "power": 20}})
+        self.assertEqual(c["ssids"], [{"name": "lab", "passphrase": "longenough", "vlan": 20, "bands": ["5g"],
+                                       "hidden": False}])
+        for bad in ({"ports": {}}, {"radios": {"2g": {"channel": 36}}}, {"radios": {"5g": {"power": 99}}},
+                    {"ssids": [{"name": "x", "passphrase": "short"}]},
+                    {"ssids": [{"name": "x", "passphrase": "longenough", "vlan": 5000}]},
+                    {"ssids": [{"name": "x", "passphrase": "longenough"}, {"name": "x", "passphrase": "longenough"}]},
+                    {"network": {"mode": "static", "ip": "10.0.0.5/24"}}):
+            with self.assertRaises(ConfigError, msg=bad):
+                apcfg.validate({"name": "ap", **bad})
+
+    def test_render(self):
+        from unicli.drivers.unifi import apcfg
+        radios = apcfg.radios_of({"radio_table": self.RADIOS}, self.base)
+        self.assertEqual([(r["index"], r["phy"], r["band"]) for r in radios], [(1, "wifi0", "2g"), (2, "wifi1", "5g")])
+        cfg = apcfg.validate({"name": "ap1", "radios": {"5g": {"channel": 36, "power": 20}}})
+        ssids = [apcfg.validate_ssid(s, "t") for s in (
+            {"name": "lab", "passphrase": "pass-lab-1"},
+            {"name": "lab-iot", "passphrase": "pass-iot-1", "vlan": 20, "bands": ["5g"]})]
+        out = apcfg.render(cfg, self.base, radios, ssids, "admin", "$6$h")
+        lines = set(out.splitlines())
+        # factory SSID, logins and the mesh uplink VAP are gone
+        self.assertNotIn("factorypsk1", out)
+        self.assertNotIn("users.2.name=ubnt", lines)
+        self.assertNotIn("wireless.2.usage=uplink", lines)
+        self.assertNotIn("radio.2.mode=managed", lines)
+        for want in ("users.1.name=admin", "radio.1.devname=ath0", "radio.2.devname=ath1",
+                     "radio.2.virtual.1.devname=ath2", "radio.2.channel=36", "radio.2.txpower=20",
+                     "radio.1.channel=0", "wireless.1.parent=wifi0", "wireless.3.parent=wifi1",
+                     "wireless.3.ssid=lab-iot", "aaa.3.br.devname=br0.20", "aaa.1.br.devname=br0",
+                     "aaa.3.wpa.psk=pass-iot-1", "vlan.1.id=20", "vlan.1.devname=eth0",
+                     "bridge.2.devname=br0.20", "bridge.2.port.1.devname=eth0.20", "bridge.2.port.2.devname=ath2",
+                     "bridge.1.port.2.devname=ath0", "bridge.1.port.3.devname=ath1",
+                     "netconf.1.devname=br0", "dhcpc.1.devname=br0", "resolv.host.1.name=ap1"):
+            self.assertIn(want, lines, want)
+        # the factory per-model radio tuning is kept
+        self.assertIn("radio.2.ieee_mode=11naht40", lines)
+        # no SSIDs: radios off, no VAPs
+        empty = set(apcfg.render(cfg, self.base, radios, [], "admin", "$6$h").splitlines())
+        self.assertIn("radio.1.status=disabled", empty)
+        self.assertIn("wireless.status=disabled", empty)
+        self.assertFalse(any(l.startswith(("wireless.1.", "aaa.1.")) for l in empty))
+        with self.assertRaises(Exception):
+            apcfg.render(cfg, self.base, radios, [dict(ssids[0], name=f"s{i}") for i in range(9)], "a", "h")
+
+    def test_adopt_and_provision(self):
+        drv, store, ctl = self.drv, self.store, self.ctl
+        resp = self.inform(inform.DEFAULT_KEY)
+        dev = store.get_device(self.MAC)
+        self.assertEqual(dev["state"], "pending")
+        self.assertEqual(drv.role(dev), "ap")
+        self.assertNotIn("poe", drv.caps(dev))
+        # adoption as if over SSH: key plus the factory configuration
+        store.upsert_device(self.MAC, state="adopting", authkey="11" * 16, baseline_cfg=self.base)
+        resp = self.inform(inform.DEFAULT_KEY)
+        self.assertIn("authkey=" + "11" * 16, resp["mgmt_cfg"])
+        key = bytes.fromhex("11" * 16)
+        resp = self.inform(key)
+        self.assertEqual(resp["_type"], "setparam")
+        sc = resp["system_cfg"]
+        self.assertIn("netconf.1.devname=br0", sc)
+        self.assertNotIn("switch.", sc)
+        self.assertIn("wireless.status=disabled", sc)
+        dev = store.get_device(self.MAC)
+        self.assertEqual(ctl.cfg(dev)["name"], "U6-Pro")
+        # an SSID of its own, and one from a site network
+        ctl.api_set_config(self.MAC, {**ctl.cfg(dev), "ssids": [
+            {"name": "lab", "passphrase": "pass-lab-1", "bands": ["2g"]}]})
+        ctl.api_network_set(20, "iot", ssids=[{"name": "lab-iot", "passphrase": "pass-iot-1", "bands": ["5g"]}])
+        ctl.api_network_set(30, "cams", ssids=[{"name": "cams"}])  # no passphrase: cannot be generated
+        dev = store.get_device(self.MAC)
+        sys_cfg, version, _ = drv.render(dev)
+        self.assertIn("aaa.1.ssid=lab", sys_cfg)
+        self.assertIn("aaa.2.br.devname=br0.20", sys_cfg)
+        self.assertNotIn("cams", sys_cfg)
+        resp = self.inform(key, cfgversion="0" * 16)
+        self.assertEqual(resp["system_cfg"], sys_cfg)
+        with self.assertRaises(Exception):  # same name as a site SSID
+            ctl.api_set_config(self.MAC, {**ctl.cfg(dev), "ssids": [{"name": "lab-iot", "passphrase": "x" * 8}]})
+        # status: SSIDs per site network, clients on the SSID's VLAN
+        dev = store.get_device(self.MAC)
+        store.upsert_device(self.MAC, last_inform=json.dumps(self.payload(version, [("lab", "ng"), ("lab-iot", "na")])))
+        dev = store.get_device(self.MAC)
+        st = drv.network_state(dev, ctl.networks())
+        self.assertEqual(st["20"][0], "ok")
+        self.assertEqual(st["30"][0], "pending")
+        self.assertEqual(drv.clients(dev, []), [{"mac": "aa:00:00:00:00:01", "ip": "10.20.0.50", "port": None,
+                                                 "vlan": 20}])
+        info = ctl.api_device(self.MAC)
+        self.assertEqual(info["role"], "ap")
+        self.assertEqual([s["ssid"] for s in info["ssids"]], ["lab", "lab-iot"])

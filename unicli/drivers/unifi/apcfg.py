@@ -1,0 +1,291 @@
+"""UniFi access points: their configuration model and its rendering into
+system.cfg.
+
+An access point's configuration is small; its SSIDs come mainly from the
+site networks (unicli/networks.py), each on its network's VLAN::
+
+    {"name": "ap-hall",
+     "led": true,
+     "network": {"mode": "dhcp"},                 # as for switches (devcfg)
+     "ntp": ["0.ubnt.pool.ntp.org"],
+     "syslog": {"host": "", "port": 514},
+     "radios": {"2g": {"channel": "auto", "power": "auto"},
+                "5g": {"channel": 36, "power": 20}},   # dBm
+     "ssids": [...]}                              # extra SSIDs for this AP only
+
+Extra SSIDs are {"name", "passphrase", "vlan", "bands", "hidden"}; vlan 1
+(the default) is untagged.  They suit a lab AP or an untagged SSID, which
+the site networks (VLAN 2 and up) cannot express.
+
+The firmware (ubntconf) builds everything from system.cfg: VAPs from
+wireless.N (parent = radio), hostapd from aaa.N, tagged SSIDs from an
+eth0.VID VLAN device bridged with the VAP in br0.VID.  Management stays
+on br0, untagged.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import ipaddress
+import re
+
+from ...devcfg import ConfigError, _validate_network
+
+BANDS = ("2g", "5g")
+RADIO_BAND = {"ng": "2g", "na": "5g", "6e": "6g"}
+MAX_SSIDS_PER_RADIO = 8
+POWER_RANGE = (1, 30)
+
+AP_KEYS = {"name", "led", "network", "ntp", "syslog", "radios", "ssids"}
+
+# Factory keys rebuilt by render_ap_cfg; the rest of the factory config
+# (radio tuning per model, services) is kept.
+_REBUILT = ("mgmt.is_default", "users.", "aaa.", "wireless.", "bridge.", "vlan.", "netconf.",
+            "connectivity.", "ntpclient.", "syslog.remote.", "resolv.", "sshd.", "dhcpc.", "route.")
+_RADIO_OWN = re.compile(r"^radio\.\d+\.(mode|devname|channel|txpower|txpower_mode|status|virtual\.)")
+
+
+def default_config(name: str) -> dict:
+    return {"name": name or "ap", "led": True, "network": {"mode": "dhcp"},
+            "ntp": ["0.ubnt.pool.ntp.org"], "syslog": {"host": "", "port": 514},
+            "radios": {b: {"channel": "auto", "power": "auto"} for b in BANDS}, "ssids": []}
+
+
+def validate(cfg: dict) -> dict:
+    if not isinstance(cfg, dict):
+        raise ConfigError("access point configuration must be an object")
+    unknown = set(cfg) - AP_KEYS
+    if unknown:
+        raise ConfigError(f"access points have no setting {', '.join(sorted(unknown))} "
+                          f"(settings: {', '.join(sorted(AP_KEYS))})")
+    out = default_config("")
+    out.update(copy.deepcopy(cfg))
+    name = str(out.get("name") or "")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", name):
+        raise ConfigError("name may contain letters, digits, '.', '_' and '-' only")
+    out["name"] = name
+    out["led"] = bool(out["led"])
+    _validate_network(out)
+    ntp = out.get("ntp") or []
+    if isinstance(ntp, str):
+        ntp = [s for s in ntp.split(",") if s]
+    if any(not re.fullmatch(r"[A-Za-z0-9.:-]{1,253}", str(s)) for s in ntp):
+        raise ConfigError("ntp: host names or addresses only")
+    out["ntp"] = [str(s) for s in ntp]
+    sl = out.get("syslog") or {}
+    host = str(sl.get("host") or "")
+    if host and not re.fullmatch(r"[A-Za-z0-9.:-]{1,253}", host):
+        raise ConfigError("syslog.host: a host name or address")
+    out["syslog"] = {"host": host, "port": int(sl.get("port") or 514)}
+
+    radios = out.get("radios") or {}
+    if not isinstance(radios, dict) or set(radios) - set(BANDS):
+        raise ConfigError(f"radios are {', '.join(BANDS)}")
+    rout = {}
+    for b in BANDS:
+        r = {"channel": "auto", "power": "auto", **(radios.get(b) or {})}
+        if set(r) - {"channel", "power"}:
+            raise ConfigError(f"radios.{b}: settings are channel and power")
+        ch = r["channel"]
+        if ch not in (None, "auto", 0, "0"):
+            try:
+                ch = int(ch)
+            except (TypeError, ValueError):
+                raise ConfigError(f"radios.{b}.channel: 'auto' or a channel number") from None
+            ok = 1 <= ch <= 14 if b == "2g" else 32 <= ch <= 177
+            if not ok:
+                raise ConfigError(f"radios.{b}.channel: {ch} is not a {b} channel")
+        else:
+            ch = "auto"
+        pw = r["power"]
+        if pw not in (None, "auto"):
+            try:
+                pw = int(pw)
+            except (TypeError, ValueError):
+                raise ConfigError(f"radios.{b}.power: 'auto' or dBm") from None
+            if not POWER_RANGE[0] <= pw <= POWER_RANGE[1]:
+                raise ConfigError(f"radios.{b}.power: {POWER_RANGE[0]}-{POWER_RANGE[1]} dBm")
+        else:
+            pw = "auto"
+        rout[b] = {"channel": ch, "power": pw}
+    out["radios"] = rout
+
+    ssids, seen = [], set()
+    for s in out.get("ssids") or []:
+        ssids.append(validate_ssid(s, "ssids"))
+        if ssids[-1]["name"] in seen:
+            raise ConfigError(f"SSID {ssids[-1]['name']!r} is listed twice")
+        seen.add(ssids[-1]["name"])
+    out["ssids"] = ssids
+    return out
+
+
+def validate_ssid(s: dict, where: str) -> dict:
+    if not isinstance(s, dict) or set(s) - {"name", "passphrase", "vlan", "bands", "hidden"}:
+        raise ConfigError(f"{where}: an SSID is {{name, passphrase, vlan, bands, hidden}}")
+    name = str(s.get("name") or "")
+    if not 1 <= len(name.encode()) <= 32 or any(c in name for c in "\n\r\t\"\\="):
+        raise ConfigError(f"{where}: SSID name must be 1-32 bytes, without quotes, '=' or '\\'")
+    pw = s.get("passphrase")
+    if not isinstance(pw, str) or not 8 <= len(pw) <= 63 or not pw.isprintable() or not pw.isascii():
+        raise ConfigError(f"SSID {name}: passphrase must be 8-63 printable ASCII characters")
+    try:
+        vlan = int(s.get("vlan") or 1)
+    except (TypeError, ValueError):
+        raise ConfigError(f"SSID {name}: vlan must be a number") from None
+    if not 1 <= vlan <= 4094:
+        raise ConfigError(f"SSID {name}: vlan {vlan} out of range 1-4094")
+    bands = s.get("bands") or list(BANDS)
+    if isinstance(bands, str):
+        bands = [b.strip() for b in bands.split(",") if b.strip()]
+    if not bands or any(b not in BANDS for b in bands):
+        raise ConfigError(f"SSID {name}: bands are {', '.join(BANDS)}")
+    return {"name": name, "passphrase": pw, "vlan": vlan, "bands": sorted(set(bands)),
+            "hidden": bool(s.get("hidden"))}
+
+
+def radios_of(raw: dict, baseline: str | None) -> list[dict]:
+    """The AP's radios: [{"index": N in radio.N, "phy": "wifi0", "band": "2g"}].
+    Bands come from the inform radio_table, indexes from the factory config."""
+    band = {r.get("name"): RADIO_BAND.get(r.get("radio")) for r in raw.get("radio_table") or []}
+    out = []
+    for line in (baseline or "").splitlines():
+        m = re.match(r"^radio\.(\d+)\.phyname=(\S+)$", line.strip())
+        if m and band.get(m.group(2)):
+            out.append({"index": int(m.group(1)), "phy": m.group(2), "band": band[m.group(2)]})
+    return sorted(out, key=lambda r: r["index"])
+
+
+def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
+           ssh_user: str, ssh_hash: str) -> str:
+    """system.cfg for an access point.  ssids: every SSID to serve (site
+    networks and the AP's own), validated, with "vlan"."""
+    lines = []
+    for line in baseline.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith(_REBUILT) or _RADIO_OWN.match(line):
+            continue
+        lines.append(line)
+
+    out = lines + [
+        "users.status=enabled", "users.1.status=enabled", f"users.1.name={ssh_user}",
+        f"users.1.password={ssh_hash}",
+        "sshd.status=enabled", "sshd.auth.passwd=enabled",
+        "resolv.status=enabled", "resolv.host.1.status=enabled", f"resolv.host.1.name={cfg['name']}",
+    ]
+    ntp = cfg.get("ntp") or []
+    out.append(f"ntpclient.status={'enabled' if ntp else 'disabled'}")
+    for i, server in enumerate(ntp, 1):
+        out += [f"ntpclient.{i}.status=enabled", f"ntpclient.{i}.server={server}"]
+    sl = cfg.get("syslog") or {}
+    if sl.get("host"):
+        out += ["syslog.remote.status=enabled", f"syslog.remote.ip={sl['host']}",
+                f"syslog.remote.port={int(sl.get('port') or 514)}"]
+    else:
+        out.append("syslog.remote.status=disabled")
+
+    # VAPs: athN numbered in radio order, then SSID order
+    vaps = []  # (devname, radio, ssid)
+    for r in radios:
+        here = [s for s in ssids if r["band"] in s["bands"]]
+        if len(here) > MAX_SSIDS_PER_RADIO:
+            raise ConfigError(f"{len(here)} SSIDs on the {r['band']} radio; at most {MAX_SSIDS_PER_RADIO}")
+        for s in here:
+            vaps.append((f"ath{len(vaps)}", r, s))
+
+    # radios: AP mode; the first VAP is the radio's main device
+    for r in radios:
+        i = r["index"]
+        rc = (cfg.get("radios") or {}).get(r["band"]) or {}
+        mine = [v[0] for v in vaps if v[1] is r]
+        ch = rc.get("channel", "auto")
+        pw = rc.get("power", "auto")
+        out += [f"radio.{i}.status={'enabled' if mine else 'disabled'}", f"radio.{i}.mode=master",
+                f"radio.{i}.channel={0 if ch == 'auto' else int(ch)}"]
+        if mine:
+            # the first VAP is the radio's own device, the others "virtual"
+            out.append(f"radio.{i}.devname={mine[0]}")
+            for m, dev in enumerate(mine[1:], 1):
+                out += [f"radio.{i}.virtual.{m}.status=enabled", f"radio.{i}.virtual.{m}.devname={dev}",
+                        f"radio.{i}.virtual.{m}.mode=master"]
+        if pw == "auto":
+            out += [f"radio.{i}.txpower_mode=auto", f"radio.{i}.txpower=auto"]
+        else:
+            out += [f"radio.{i}.txpower_mode=custom", f"radio.{i}.txpower={int(pw)}"]
+
+    out.append(f"wireless.status={'enabled' if vaps else 'disabled'}")
+    out.append(f"aaa.status={'enabled' if vaps else 'disabled'}")
+    for n, (dev, r, s) in enumerate(vaps, 1):
+        br = "br0" if s["vlan"] == 1 else f"br0.{s['vlan']}"
+        out += [
+            f"wireless.{n}.mode=master", f"wireless.{n}.devname={dev}", f"wireless.{n}.status=enabled",
+            f"wireless.{n}.authmode=1", f"wireless.{n}.l2_isolation=disabled", f"wireless.{n}.is_guest=false",
+            f"wireless.{n}.security=none", f"wireless.{n}.addmtikie=disabled", f"wireless.{n}.ssid={s['name']}",
+            f"wireless.{n}.hide_ssid={'true' if s['hidden'] else 'false'}",
+            f"wireless.{n}.mac_acl.status=enabled", f"wireless.{n}.mac_acl.policy=deny",
+            f"wireless.{n}.wmm=enabled", f"wireless.{n}.uapsd=disabled", f"wireless.{n}.parent={r['phy']}",
+            f"wireless.{n}.usage=user", f"wireless.{n}.wds=disabled", f"wireless.{n}.autowds=disabled",
+            f"wireless.{n}.vport=disabled", f"wireless.{n}.vwire=disabled",
+            f"wireless.{n}.schedule_enabled=disabled", f"wireless.{n}.bga_filter=disabled",
+            f"aaa.{n}.br.devname={br}", f"aaa.{n}.devname={dev}", f"aaa.{n}.driver=madwifi",
+            f"aaa.{n}.ssid={s['name']}", f"aaa.{n}.status=enabled", f"aaa.{n}.verbose=2",
+            f"aaa.{n}.wpa=2", f"aaa.{n}.eapol_version=2", f"aaa.{n}.wpa.group_rekey=0",
+            f"aaa.{n}.wpa.1.pairwise=CCMP", f"aaa.{n}.wpa.key.1.mgmt=WPA-PSK",
+            f"aaa.{n}.wpa.psk={s['passphrase']}",
+        ]
+
+    # bridges: br0 (management, untagged SSIDs) and br0.VID per tagged VLAN
+    vids = sorted({s["vlan"] for _, _, s in vaps if s["vlan"] != 1})
+    out += ["bridge.status=enabled", "bridge.1.devname=br0", "bridge.1.fd=1", "bridge.1.stp.status=disabled",
+            "bridge.1.port.1.devname=eth0"]
+    k = 1
+    for dev, _, s in vaps:
+        if s["vlan"] == 1:
+            k += 1
+            out.append(f"bridge.1.port.{k}.devname={dev}")
+    out.append(f"vlan.status={'enabled' if vids else 'disabled'}")
+    for b, vid in enumerate(vids, 2):
+        out += [f"vlan.{b - 1}.status=enabled", f"vlan.{b - 1}.devname=eth0", f"vlan.{b - 1}.id={vid}",
+                f"bridge.{b}.devname=br0.{vid}", f"bridge.{b}.fd=1", f"bridge.{b}.stp.status=disabled",
+                f"bridge.{b}.port.1.devname=eth0.{vid}"]
+        k = 1
+        for dev, _, s in vaps:
+            if s["vlan"] == vid:
+                k += 1
+                out.append(f"bridge.{b}.port.{k}.devname={dev}")
+
+    # interfaces: management address on br0
+    net = cfg.get("network") or {"mode": "dhcp"}
+    out += ["netconf.status=enabled", "netconf.1.status=enabled", "netconf.1.devname=br0",
+            "netconf.1.autoip.status=disabled", "netconf.1.up=enabled"]
+    if net.get("mode") == "static":
+        iface = ipaddress.IPv4Interface(net["ip"])
+        out += [f"netconf.1.ip={iface.ip}", f"netconf.1.netmask={iface.netmask}",
+                "dhcpc.status=disabled", "dhcpc.1.status=disabled", "dhcpc.1.devname=br0",
+                "route.status=enabled", "route.1.status=enabled", "route.1.devname=br0",
+                "route.1.ip=0.0.0.0", "route.1.netmask=0", f"route.1.gateway={net['gateway']}"]
+        for i, d in enumerate(net.get("dns") or [], 1):
+            out += [f"resolv.nameserver.{i}.status=enabled", f"resolv.nameserver.{i}.ip={d}"]
+    else:
+        out += ["netconf.1.ip=0.0.0.0", "dhcpc.status=enabled", "dhcpc.1.status=enabled",
+                "dhcpc.1.devname=br0", "route.status=enabled", "route.1.status=enabled",
+                "route.1.devname=br0", "route.1.ip=224.0.0.0", "route.1.netmask=3"]
+    ifs = ["eth0"] + [f"eth0.{v}" for v in vids] + [f"br0.{v}" for v in vids]
+    for n, dev in enumerate(ifs, 2):
+        out += [f"netconf.{n}.status=enabled", f"netconf.{n}.devname={dev}", f"netconf.{n}.ip=0.0.0.0",
+                f"netconf.{n}.autoip.status=disabled", f"netconf.{n}.promisc=enabled", f"netconf.{n}.up=enabled"]
+    for n, (dev, _, _) in enumerate(vaps, len(ifs) + 2):
+        out += [f"netconf.{n}.status=enabled", f"netconf.{n}.devname={dev}", f"netconf.{n}.ip=0.0.0.0",
+                f"netconf.{n}.autoip.status=disabled", f"netconf.{n}.promisc=enabled", f"netconf.{n}.up=disabled"]
+
+    out += ["connectivity.status=enabled", "connectivity.uplink_eth=eth0", "connectivity.uplink_bridge=br0"]
+    return "\n".join(out) + "\n"
+
+
+def cfg_version(system_cfg: str, cfg: dict) -> str:
+    h = hashlib.sha256(system_cfg.encode())
+    h.update(b"led=%d" % bool(cfg.get("led", True)))
+    return h.hexdigest()[:16]

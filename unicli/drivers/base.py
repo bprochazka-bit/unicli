@@ -117,6 +117,15 @@ class Driver:
         self.store = ctl.store
         self.discovering = False  # passive discovery running
 
+    def role(self, dev: dict) -> str | None:
+        """The device's part of the site networks (drivers covering several
+        kinds of device decide per device)."""
+        return self.site_role
+
+    def caps(self, dev: dict) -> frozenset[str]:
+        """What the device supports (see capabilities)."""
+        return self.capabilities
+
     # -- lifecycle ------------------------------------------------------
     def start(self) -> list[str]:
         """Start listeners. Returns warnings to log."""
@@ -167,7 +176,7 @@ class Driver:
     def validate(self, cfg: dict, dev: dict) -> dict:
         """Check a configuration against the model and this driver's limits."""
         cfg = devcfg.validate(cfg)
-        caps = self.capabilities
+        caps = self.caps(dev)
         need = []
         if cfg.get("lags") and "lags" not in caps:
             need.append("lags")

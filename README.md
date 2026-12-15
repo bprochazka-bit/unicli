@@ -1,7 +1,7 @@
 # UniCLI
 
 A Linux-native replacement for the UniFi Network controller, aimed at
-UniFi switches, that also brings an OPNsense router and Omada access points
+UniFi switches and access points, that also brings an OPNsense router and Omada access points
 into the same VLAN plan (see "Site networks"). It adopts devices, provisions their configuration (ports,
 VLANs, PoE, STP, LLDP, SNMP, syslog, NTP, SSH login), runs device commands
 (locate, reboot, PoE power-cycle, firmware upgrade, factory reset), and
@@ -281,7 +281,7 @@ that has not been discovered yet with a driver other than the default one.
 
 | Driver | Devices | How | Site role |
 |---|---|---|---|
-| `unifi` | UniFi switches | inform protocol, SSH for adoption | switch |
+| `unifi` | UniFi switches and access points (tested USW-Lite-8-PoE, U6-Pro fw 6.6) | inform protocol, SSH for adoption | switch or access point, per device |
 | `opnsense` | OPNsense routers (tested 25.7, 26.7) | REST API; before 26.7, SSH to assign interfaces | router |
 | `omada-eap` | TP-Link Omada access points in standalone mode (tested EAP670, fw 1.0.9) | the web interface's JSON API | access point |
 | `easysmart` | TP-Link Easy Smart switches (TL-SG1024DE, TL-SG108E, ...) | the web interface (HTTP) | switch |
@@ -389,6 +389,32 @@ provisioning is already the template. Easy Smart switches get it at
 adoption. Ports a switch doesn't have are skipped with a warning (in
 `unicli events`), so one template can also serve a smaller model.
 
+### UniFi access points
+
+A UniFi AP is adopted like a switch (`unicli adopt <ap>`). Its
+configuration is small. Its SSIDs come from the site networks, plus any it
+has of its own (for a lab AP or an untagged SSID, which site networks,
+VLAN 2 and up, cannot express):
+
+```
+{"name": "ap-hall", "led": true, "network": {"mode": "dhcp"},
+ "ntp": ["0.ubnt.pool.ntp.org"], "syslog": {"host": "", "port": 514},
+ "radios": {"2g": {"channel": "auto", "power": "auto"},
+            "5g": {"channel": 36, "power": 20}},
+ "ssids": [{"name": "lab", "passphrase": "...", "vlan": 1, "bands": ["2g", "5g"], "hidden": false}]}
+```
+
+```
+unicli config set ap-hall radios.5g.channel=36
+unicli show ap-hall            # radios, SSIDs and clients per SSID
+unicli clients ap-hall         # Wi-Fi clients, on their SSID's VLAN
+```
+
+Management stays untagged on the AP's uplink, and tagged SSIDs ride on
+VLANs over the same cable, so the switch port must carry them (the default
+"all" does). Adoption removes the factory setup SSID and the factory
+logins. Mesh (wireless uplink) is not configured.
+
 ### Site networks
 
 A site network is a VLAN defined once for the whole site. UniCLI gives
@@ -411,6 +437,10 @@ unicli site status            # per VLAN: each device's part, "converged" when a
 unicli site remove 99 --ssid test-ssid                   # take one SSID off
 unicli site remove 99         # take the network down everywhere
 ```
+
+A UniFi access point generates its whole wireless configuration, so it
+serves only SSIDs that have a passphrase (WPA2-PSK); one without is
+reported as pending in `site status`.
 
 `site add/set/remove` wait until every device has applied the change and
 then print the status; the exit status is 3 if something did not converge.
@@ -503,6 +533,16 @@ disassembling `mcad`/`ubntconf` (MIPS16):
   command is only generated when the PVID itself changes.
 * Notification informs (`inform_as_notif`) carry no port table. They are
   merged over the last full inform.
+* **Access points** (U6-Pro, 6.6) keep management on `br0`, not `eth0`, so
+  a switch-style `system.cfg` (`dhcpc.1.devname=eth0`) would cut them off.
+  A VAP is `wireless.N` (its radio is `.parent`) plus `aaa.N` (hostapd).
+  The first VAP of a radio is `radio.N.devname`; further ones must be
+  listed as `radio.N.virtual.M.devname`, or `ubntconf` cannot find their
+  radio. A tagged SSID is `vlan.K` (`eth0` + id) and bridge `br0.VID`, with
+  `aaa.N.br.devname=br0.VID`; hostapd then puts the VAP in that bridge
+  through its own `athX.VID` device. `ubntconf -c FILE -o DIR` compiles a
+  config offline, but it still writes `/etc/passwd` and `/etc/hostapd`
+  live.
 * A device with no reachable gateway considers itself isolated and will
   not apply configuration (see above).
 * Device commands that act on a port (`power-cycle`, `clear-counters`)
@@ -545,9 +585,10 @@ disassembling `mcad`/`ubntconf` (MIPS16):
 
 ## Limitations
 
-* Switches only (tested on USW-Lite-8-PoE). Access points and gateways
-  are adopted and monitored, but radio and routing settings are not
-  rendered.
+* Tested on USW-Lite-8-PoE and U6-Pro. UniFi APs get WPA2-PSK SSIDs,
+  VLANs, channel and power. There is no WPA3, RADIUS, guest portal, band
+  steering or mesh, and the factory radio modes (channel width) are kept.
+  UniFi gateways are not supported.
 * Link aggregation always uses LACP active mode (the firmware's only
   option). There is one mirror session with one source port.
 * 802.1X configuration was verified on the switch, but not with a real
