@@ -167,10 +167,31 @@ class Controlled:
                                          provisioned_at=time.time(), provision_error=None)
                 self.store.event(sess.mac, "provisioned", f"configuration {sess.config_version} in place")
             self.ctl.cond.notify_all()
+        proved = (sess.verified.username, sess.verified.password)
+        if not sess.config_error and sess.rebuild is not None and proved != self.account(sess.mac):
+            # the AP does not take the account from a rebuild answer: a SET of its own
+            threading.Thread(target=self._set_login, args=(sess, proved), daemon=True,
+                             name=f"ecsp-login-{sess.mac}").start()
 
     def _runs(self, sess: ctlserver.Session, version: int, cfg: dict) -> bool:
         a = self.store.get_setting(APPLIED_KEY.format(sess.mac)) or {}
         return bool(version) and a.get("version") == version and a.get("digest") == digest(cfg)
+
+    def _set_login(self, sess: ctlserver.Session, current: tuple[str, str]) -> None:
+        user, pw = self.account(sess.mac)
+        try:
+            sess.set({"userAccount": ctlconfig.user_account(user, pw, current=current)})
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: setting its login failed: %s", sess.mac, e)
+            with self.ctl.lock:
+                self.store.event(sess.mac, "login", f"setting its login failed: {e}")
+            return
+        a = self.store.get_setting(APPLIED_KEY.format(sess.mac)) or {}
+        self.store.set_setting(APPLIED_KEY.format(sess.mac), {**a, "version": sess.config_version})
+        with self.ctl.lock:
+            self.store.upsert_device(sess.mac, adopt_user=user, adopt_pass=pw)
+            self.store.event(sess.mac, "login", "its login is now the one UniCLI keeps (unicli login)")
+        log.info("%s: login set", sess.mac)
 
     def _on_close(self, sess: ctlserver.Session) -> None:
         self._applied.pop(sess.mac, None)

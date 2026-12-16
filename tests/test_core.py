@@ -3038,6 +3038,14 @@ class OmadaControllerModeTest(unittest.TestCase):
                          (hashlib.md5(b"admin").hexdigest().upper(), hashlib.md5(pw.encode()).hexdigest().upper()))
         self.assertEqual(set(b["dst"]), {"enable", "start", "end", "offset"})
         ap.send({"header": self.H(8192, seq=7), "body": {"sequenceId": 7, "errcode": 0, "configVersion": 1}})
+        # the login, which the AP does not take from a rebuild answer, follows as a SET
+        login = ap.recv()
+        self.assertEqual(login["header"]["type"], 4096)
+        self.assertEqual((login["body"]["userAccount"]["newPassword"], login["body"]["configVersionInc"]),
+                         (hashlib.md5(pw.encode()).hexdigest().upper(), 1))
+        ap.send({"header": self.H(8192), "body": {"sequenceId": login["body"]["sequenceId"], "errcode": 0,
+                                                  "configVersion": 2}})
+        self.assertTrue(self.wait(lambda: self.store.get_device(self.mac)["adopt_pass"] == pw))
         def in_sync():
             dev = self.store.get_device(self.mac)
             return dev["cfgversion"] == self.drv.desired_version(dev) and not dev["provision_error"]
@@ -3051,8 +3059,8 @@ class OmadaControllerModeTest(unittest.TestCase):
         ap.close()
         self.assertTrue(self.wait(lambda: self.mac not in self.srv.sessions))
         # back again with the version it took: the short answer, nothing resent
-        ap2 = self.verified_channel("admin")
-        ap2.send({"header": self.H(36864, seq=9), "body": {"configVersion": 1}})
+        ap2 = self.verified_channel(pw)
+        ap2.send({"header": self.H(36864, seq=9), "body": {"configVersion": 2}})
         r = ap2.recv()
         self.assertEqual((r["header"]["type"], r["header"]["seq"], r["body"]), (40960, 9, {"errorCode": 0, "reset": 1}))
         self.assertTrue(self.wait(lambda: self.mac in self.srv.sessions and self.srv.sessions[self.mac].configured.is_set()))
