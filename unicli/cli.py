@@ -979,6 +979,18 @@ def _vid(v: str) -> int:
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
+def cmd_serve(app: App):
+    nets = app.a.networks
+    r = app.be.call("serve", device=app.a.device, networks=nets)
+    if app.out(r):
+        return
+    sn = r["site_networks"]
+    label = lambda v: "untagged" if str(v) == "0" else f"VLAN {v}"
+    what = "all site networks" if sn is True else "no site networks" if sn is False else ", ".join(label(v) for v in sn)
+    print(f"{r['name'] or r['mac']}: {what}" + (f" (now: {', '.join(label(v) for v in r['serves'])})"
+                                                if sn is True and r["serves"] else ""))
+
+
 def cmd_mesh(app: App):
     r = app.be.call("mesh", action=app.a.action)
     if app.out(r):
@@ -1440,6 +1452,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--off", action="store_true")
     add("reboot", _simple("reboot", "reboot"), "reboot a device")
     add("login", cmd_login, "show a device's own login, as UniCLI keeps it")
+    p = add("serve", cmd_serve, "which site networks an access point broadcasts (new ones: none)")
+    p.add_argument("networks", nargs="?", help="'all', 'none' or VLAN ids, e.g. 0,20 (0 or 'untagged': untagged)")
     p = add("mesh", cmd_mesh, "UniFi wireless mesh (status, on, off)", dev=False)
     p.add_argument("action", nargs="?", default="status", choices=("status", "on", "off"))
     p = add("omada-mode", cmd_omada_mode, "run an Omada AP in controller or standalone mode")

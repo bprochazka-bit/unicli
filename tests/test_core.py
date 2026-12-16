@@ -872,6 +872,7 @@ class SiteNetworkTest(unittest.TestCase):
         ctl.store.upsert_device(self.SW, state="adopted", last_seen=__import__("time").time(), last_inform=json.dumps(
             {"port_table": [{"port_idx": i, "port_poe": False} for i in range(1, 5)]}))
         self.ap = ctl.api_adopt("10.0.0.20", "admin", "pw", driver="omada-eap")["mac"]
+        ctl.api_serve(self.ap, "all")
         self.fw = "a8:b8:e0:00:00:01"
         ctl.store.upsert_device(self.fw, driver="opnsense", state="adopted", ip="10.0.0.1")
         ctl.drivers["opnsense"].changed(self.fw)
@@ -1347,6 +1348,7 @@ class EasySmartTest(unittest.TestCase):
         ctl.drivers["opnsense"].api = lambda host: self.opn
         self.sw = ctl.api_adopt("10.0.0.30", "admin", "pw", driver="easysmart")["mac"]
         self.ap = ctl.api_adopt("10.0.0.20", "admin", "pw", driver="omada-eap")["mac"]
+        ctl.api_serve(self.ap, "all")
         self.fw = "a8:b8:e0:00:00:01"
         ctl.store.upsert_device(self.fw, driver="opnsense", state="adopted", ip="10.0.0.1")
         ctl.drivers["opnsense"].changed(self.fw)
@@ -1827,6 +1829,29 @@ class UniFiAPTest(unittest.TestCase):
         with self.assertRaises(ConfigError):
             apcfg.validate({"name": "ap", "mesh": "yes"})
 
+    def test_keep_served(self):
+        """Access points adopted before serving was explicit keep serving all
+        site networks (once); new ones serve none."""
+        from unicli.controller import Controller
+        old = "ac:8b:a9:00:00:78"
+        for mac in (self.MAC, old):
+            self.store.upsert_device(mac, state="adopted", model="UAP6MP", last_inform=json.dumps(self.payload()))
+        self.store.upsert_device(old, desired_cfg=json.dumps({"name": "old"}))
+        self.store.upsert_device("f0:00:00:00:fa:01", state="adopted", driver="omada-eap")
+        self.store.set_setting("site_networks_explicit:unifi", None)
+        ctl = Controller(self.ctl.s, self.store)
+        for mac in (self.MAC, old):
+            self.assertIs(ctl.drivers["unifi"].site_networks(self.store.get_device(mac)), True)
+        # a driver enabled later gets its turn then
+        self.assertIsNone(self.store.get_setting("eap_site_networks:f0:00:00:00:fa:01"))
+        import dataclasses
+        Controller(dataclasses.replace(self.ctl.s, drivers=["unifi", "omada-eap"]), self.store)
+        self.assertIs(self.store.get_setting("eap_site_networks:f0:00:00:00:fa:01"), True)
+        self.store.upsert_device("ac:8b:a9:00:00:79", state="adopted", model="UAP6MP",
+                                 last_inform=json.dumps(self.payload()))
+        Controller(self.ctl.s, self.store)   # done once only
+        self.assertIs(ctl.drivers["unifi"].site_networks(self.store.get_device("ac:8b:a9:00:00:79")), False)
+
     def test_mesh_api(self):
         r = self.ctl.api_mesh("status")
         self.assertEqual((r["enabled"], r["essid"]), (False, None))
@@ -2080,6 +2105,7 @@ class UniFiAPTest(unittest.TestCase):
             ctl.api_network_set(20, "corp", ssids=[{"name": "corp", "radius": "lab", "passphrase": "longenough"}])
         ctl.api_network_set(20, "corp", ssids=[{"name": "corp", "security": "wpa2-enterprise", "radius": "lab",
                                                 "radius_vlan": "optional"}])
+        ctl.api_serve(self.MAC, "20")
         sc = drv.render(store.get_device(self.MAC))[0]
         for line in ("aaa.1.ssid=corp", "aaa.1.wpa.key.1.mgmt=WPA-EAP", "aaa.1.radius.auth.1.ip=10.0.0.5",
                      "aaa.1.radius.auth.1.port=1812", "aaa.1.radius.auth.1.secret=s3cret",
@@ -2128,6 +2154,7 @@ class UniFiAPTest(unittest.TestCase):
 
     def test_adopt_and_provision(self):
         drv, store, ctl = self.drv, self.store, self.ctl
+        from unicli.controller import APIError
         resp = self.inform(inform.DEFAULT_KEY)
         dev = store.get_device(self.MAC)
         self.assertEqual(dev["state"], "pending")
@@ -2151,6 +2178,14 @@ class UniFiAPTest(unittest.TestCase):
             {"name": "lab", "passphrase": "pass-lab-1", "bands": ["2g"]}]})
         ctl.api_network_set(20, "iot", ssids=[{"name": "lab-iot", "passphrase": "pass-iot-1", "bands": ["5g"]}])
         ctl.api_network_set(30, "cams", ssids=[{"name": "cams"}])  # no passphrase: cannot be generated
+        # a new access point serves no site network until told to
+        self.assertNotIn("lab-iot", drv.render(store.get_device(self.MAC))[0])
+        self.assertEqual(ctl.api_serve(self.MAC)["serves"], [])
+        self.assertEqual(ctl.api_network_status()["20"]["devices"][0]["state"], "n/a")
+        with self.assertRaises(APIError):
+            ctl.api_serve(self.MAC, "40")   # no such site network
+        self.assertEqual(ctl.api_serve(self.MAC, "20,30")["serves"], ["20", "30"])
+        self.assertEqual(ctl.api_serve(self.MAC, "all")["site_networks"], True)
         dev = store.get_device(self.MAC)
         sys_cfg, version, _ = drv.render(dev)
         self.assertIn("aaa.1.ssid=lab", sys_cfg)
@@ -3011,6 +3046,7 @@ class OmadaControllerModeTest(unittest.TestCase):
             {"name": "corp", "security": "wpa3-enterprise", "radius": "office", "radius_vlan": "optional"}])
         ctl.api_network_set("untagged", "lan", ssids=[{"name": "home", "security": "wpa2/wpa3", "passphrase": "home-pass-1"}])
         self.mac = ctl.api_adopt("10.0.0.20", "admin", "pw", driver="omada-eap")["mac"]
+        ctl.api_serve(self.mac, "all")
 
     def H(self, t, **kw):
         return {"version": "2.3.0", "mac": self.mac.replace(":", "-").upper(), "type": t, "device": "ap",

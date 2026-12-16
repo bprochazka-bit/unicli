@@ -201,9 +201,18 @@ class OmadaEAPDriver(PushDriver):
             raise APIError("access point configuration has only a name; SSIDs come from the site networks")
         return {"name": str(cfg.get("name") or "")}
 
+    SERVE_KEY = "eap_site_networks:{}"
+
+    def site_networks(self, dev: dict) -> bool | list[int]:
+        v = self.store.get_setting(self.SERVE_KEY.format(dev["mac"]))
+        return False if v is None else v
+
+    def set_site_networks(self, dev: dict, value: bool | list[int]) -> None:
+        self.store.set_setting(self.SERVE_KEY.format(dev["mac"]), value)
+
     def _plan(self, dev: dict) -> dict[tuple[str, int], dict]:
         plan = {}
-        for vid, n in self.ctl.networks().items():
+        for vid, n in self.served_networks(dev).items():
             for s in n["ssids"]:
                 radius = None
                 if s.get("radius") and s.get("security", "wpa2") in ENTERPRISE:
@@ -380,6 +389,12 @@ class OmadaEAPDriver(PushDriver):
     # commands and status
     # ------------------------------------------------------------------
     def network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:
+        skip = {vid: ("n/a", "this access point does not serve this network (unicli serve)")
+                for vid in nets if not self.serves(dev, vid)}
+        nets = {vid: n for vid, n in nets.items() if vid not in skip}
+        return {**skip, **self._network_state(dev, nets)}
+
+    def _network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:
         if self.controlled.is_controlled(dev):
             return self.controlled.network_state(dev, nets)
         raw = self.raw(dev)

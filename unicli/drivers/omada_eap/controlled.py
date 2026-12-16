@@ -274,7 +274,7 @@ class Controlled:
             if not p:
                 raise APIError(f"no RADIUS profile {name!r}")
             return p
-        return ctlconfig.full_config(self.ctl.networks(), profile, self.controller_id(),
+        return ctlconfig.full_config(self.drv.served_networks(dev), profile, self.controller_id(),
                                      self.account(dev["mac"]), negotiation, current=current,
                                      radios=self.radio_settings(dev["mac"]))
 
@@ -489,7 +489,7 @@ class Controlled:
         if mode == "controller":
             if not self.server:
                 raise APIError("Omada controller mode is not running (settings omada_controller and omada_cert_dir)")
-            if not any(n.get("ssids") for n in self.ctl.networks().values()):
+            if not any(n.get("ssids") for n in self.drv.served_networks(dev).values()):
                 raise APIError("the site networks have no SSIDs: adopted, the access point would run none "
                                "(its own SSIDs are reset). Add them first: unicli site set VID NAME --ssid ...")
             self.config(dev, {})  # refuses what these access points cannot run

@@ -249,6 +249,23 @@ class Driver:
         network; state is ok, pending, missing or error."""
         return {}
 
+    # -- which site networks an access point serves (unicli serve) ---------
+    def site_networks(self, dev: dict) -> bool | list[int]:
+        """True (all), False (none) or the VLAN ids (0 untagged) of the site
+        networks whose SSIDs this device broadcasts. Access points start
+        with none: they serve a network only when told to."""
+        return True
+
+    def set_site_networks(self, dev: dict, value: bool | list[int]) -> None:
+        raise APIError(f"{self.title} devices broadcast no site SSIDs")
+
+    def serves(self, dev: dict, vid) -> bool:
+        sn = self.site_networks(dev)
+        return sn if isinstance(sn, bool) else int(vid) in sn
+
+    def served_networks(self, dev: dict) -> dict:
+        return {vid: n for vid, n in self.ctl.networks().items() if self.serves(dev, vid)}
+
     # -- physical topology (unicli/topology.py) ----------------------------
     def macs(self, dev: dict) -> dict[str, int | None]:
         """The device's own MAC addresses -> the port each belongs to (None:
@@ -260,10 +277,6 @@ class Driver:
         """Forwarding table: port -> MACs learned there.  None when the
         device has none; ports absent from the dict are unknown."""
         return None
-
-    def serves(self, dev: dict, vid) -> bool:
-        """Whether the device takes part in site network vid."""
-        return True
 
     def fdb_partial(self, dev: dict) -> set:
         """Ports whose fdb() entries are layer-3 neighbours only (ARP), not

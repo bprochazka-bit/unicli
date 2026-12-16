@@ -57,6 +57,29 @@ class Controller:
         self._host_samples: dict[int, list] = {}  # this host's port counters, for topology
         self._topo: tuple = (0.0, None)
         self._last_paths = 0.0
+        self._keep_served()
+
+    def _keep_served(self) -> None:
+        """Once: access points adopted before site networks had to be named
+        (unicli serve) keep serving what they served, all of them unless
+        their configuration said otherwise."""
+        todo = {n for n in ("unifi", "omada-eap")
+                if n in self.drivers and not self.store.get_setting(f"site_networks_explicit:{n}")}
+        if not todo:
+            return
+        for d in self.store.devices():
+            drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+            if d["state"] != "adopted" or drv is None or drv.name not in todo:
+                continue
+            if drv.name == "unifi" and drv.is_ap(d):
+                cfg = json.loads(d["desired_cfg"]) if d.get("desired_cfg") else None
+                if cfg is None or "site_networks" not in cfg:
+                    cfg = {**(cfg or drv.default_config(d)), "site_networks": True}
+                    self.store.upsert_device(d["mac"], desired_cfg=json.dumps(cfg))
+            elif drv.name == "omada-eap" and self.store.get_setting(drv.SERVE_KEY.format(d["mac"])) is None:
+                drv.set_site_networks(d, True)
+        for n in todo:
+            self.store.set_setting(f"site_networks_explicit:{n}", True)
 
     # ------------------------------------------------------------------
     # helpers
@@ -114,6 +137,37 @@ class Controller:
     def networks(self) -> dict:
         """The site networks (see unicli/networks.py)."""
         return self.store.get_setting("networks") or {}
+
+    def api_serve(self, device: str, networks=None) -> dict:
+        """Which site networks an access point broadcasts the SSIDs of:
+        "all", "none" or a list of VLAN ids ("untagged" for 0). Without
+        networks: show it. New access points serve none until told."""
+        d = self.resolve(device)
+        drv = self.driver_for(d)
+        if networks is not None:
+            if networks in ("all", True):
+                value = True
+            elif networks in ("none", False, ""):
+                value = False
+            else:
+                items = networks if isinstance(networks, list) else str(networks).split(",")
+                from . import networks as netmod
+                value = sorted({netmod.parse_vid(v) for v in items if str(v).strip()})
+                unknown = [v for v in value if str(v) not in self.networks()]
+                if unknown:
+                    raise APIError("no such site network: " + ", ".join(netmod.label(v) for v in unknown))
+            drv.set_site_networks(d, value)
+            with self.lock:
+                from . import networks as netmod
+                self.store.event(d["mac"], "serve", "site networks served: " + (
+                    "all" if value is True else "none" if value is False else
+                    ", ".join(netmod.label(v) for v in value)))
+                self.cond.notify_all()
+            drv.changed(d["mac"])
+            d = self.resolve(device)
+        sn = drv.site_networks(d)
+        return {"mac": d["mac"], "name": d["name"], "site_networks": sn,
+                "serves": [vid for vid in sorted(self.networks(), key=int) if drv.serves(d, vid)]}
 
     def mesh(self) -> dict | None:
         """The site's wireless mesh for UniFi access points ({essid, psk}), or

@@ -12,7 +12,7 @@ site networks (unicli/networks.py), each on its network's VLAN::
      "radios": {"2g": {"channel": "auto", "power": "auto", "width": "auto"},
                 "5g": {"channel": 36, "power": 20, "width": 80}},   # dBm, MHz
      "ssids": [...],                              # extra SSIDs for this AP only
-     "site_networks": true}                       # or false, or [VLAN ids] to serve
+     "site_networks": false}                      # or true, or [VLAN ids] to serve (unicli serve)
 
 Extra SSIDs are {"name", "passphrase", "vlan", "bands", "hidden",
 "security", "isolation"}; vlan 1 (the default) is untagged.  security is
@@ -65,7 +65,7 @@ def default_config(name: str) -> dict:
     return {"name": name or "ap", "led": True, "network": {"mode": "dhcp"},
             "ntp": ["0.ubnt.pool.ntp.org"], "syslog": {"host": "", "port": 514},
             "radios": {b: {"channel": "auto", "power": "auto", "width": "auto"} for b in BANDS}, "ssids": [],
-            "site_networks": True}
+            "site_networks": False}
 
 
 def validate(cfg: dict) -> dict:
@@ -144,7 +144,7 @@ def validate(cfg: dict) -> dict:
             raise ConfigError(f"SSID {ssids[-1]['name']!r} is listed twice")
         seen.add(ssids[-1]["name"])
     out["ssids"] = ssids
-    sn = out.get("site_networks", True)
+    sn = out.get("site_networks", False)   # serve site networks only when told to (unicli serve)
     if isinstance(sn, list):
         try:
             sn = sorted({int(v) for v in sn})
@@ -160,7 +160,7 @@ def validate(cfg: dict) -> dict:
 
 
 def serves(cfg: dict, vid) -> bool:
-    sn = cfg.get("site_networks", True)
+    sn = cfg.get("site_networks", False)
     return sn if isinstance(sn, bool) else int(vid) in sn
 
 

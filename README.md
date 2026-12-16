@@ -409,10 +409,19 @@ there, then give the API key's user the privilege "UniCLI: bridge
 forwarding tables (read-only)". Without it UniCLI falls back to SSH
 (`opnsense_ssh_key`), then to ARP only. `uninstall.sh` removes it.
 
-A UniFi access point that is not on the router's network (a lab segment)
-or should only serve some networks says so in its configuration:
-`"site_networks": false` (its own SSIDs only) or `"site_networks": [20, 98]`.
-The others are left off it, and its path is not checked for them.
+An access point (UniFi or Omada) broadcasts a site network's SSIDs only
+once it is told to, so a newly adopted one, perhaps on a lab segment, does
+not put the site's SSIDs on the air:
+
+```
+unicli serve ap-hall              # what it serves
+unicli serve ap-hall all          # every site network, present and future
+unicli serve ap-hall untagged,20  # these only
+unicli serve ap-hall none
+```
+
+The networks it does not serve are left off it, and its path is not checked
+for them. Access points adopted before this rule keep serving all networks.
 
 ### Switch templates
 

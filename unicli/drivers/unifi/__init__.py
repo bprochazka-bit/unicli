@@ -324,13 +324,18 @@ class UniFiDriver(Driver):
             out["parent_bssid"] = bssid
         return out
 
-    def serves(self, dev: dict, vid) -> bool:
+    def site_networks(self, dev: dict) -> bool | list[int]:
         if not self.is_ap(dev):
             return True
         try:
-            return apcfg.serves(apcfg.validate(self.ctl.cfg(dev)), vid)
+            return apcfg.validate(self.ctl.cfg(dev))["site_networks"]
         except ConfigError:
-            return True
+            return False
+
+    def set_site_networks(self, dev: dict, value: bool | list[int]) -> None:
+        if not self.is_ap(dev):
+            raise APIError("only UniFi access points broadcast site SSIDs")
+        self.ctl.api_set_config(dev["mac"], {**self.ctl.cfg(dev), "site_networks": value})
 
     def network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:
         """Access points: each site SSID on its bands (switches are handled by
@@ -343,7 +348,7 @@ class UniFiDriver(Driver):
                 out[vid] = ("n/a", "no SSIDs on this network")
                 continue
             if not self.serves(dev, vid):
-                out[vid] = ("n/a", "this access point does not serve this network (site_networks)")
+                out[vid] = ("n/a", "this access point does not serve this network (unicli serve)")
                 continue
             bad, good = [], []
             for s in n["ssids"]:
