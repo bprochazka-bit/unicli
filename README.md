@@ -521,6 +521,15 @@ unicli site remove 99 --ssid test-ssid                   # take one SSID off
 unicli site remove 99         # take the network down everywhere
 ```
 
+VLAN 1 is the untagged LAN. As a site network it carries SSIDs only (no
+subnet, DHCP or guest flag): the router and switches already have it and
+are left as they are, and the access points put its SSIDs on the LAN
+untagged.
+
+```
+unicli site add 1 lan --ssid home --security wpa2/wpa3 --passphrase -
+```
+
 A UniFi access point generates its whole wireless configuration, so it
 serves only SSIDs that have a passphrase; one without is reported as
 pending in `site status`. `--security` and isolation per access point:

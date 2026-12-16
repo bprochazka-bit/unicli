@@ -32,7 +32,9 @@ client on another VLAN (Tunnel-Private-Group-Id): off (default),
 optional, or required (no VLAN from the server: rejected).  Those VLANs
 must reach the access point, e.g. as site networks.
 
-VLAN 1 is the untagged default network and is not listed here.
+VLAN 1 is the untagged default network (the LAN): it can be listed only
+to carry SSIDs (no subnet, DHCP or guest flag; the router and the
+switches already have it), e.g. the home Wi-Fi on the LAN.
 An SSID without a passphrase must already exist on the access points; it
 keeps its own security settings and is only moved onto the VLAN.
 """
@@ -66,14 +68,16 @@ def validate(nets: dict, profiles: dict | None = None) -> dict:
             vid = int(key)
         except (TypeError, ValueError):
             raise APIError(f"bad VLAN id {key!r}") from None
-        if not 2 <= vid <= 4094:
-            raise APIError(f"VLAN id {vid} out of range 2-4094")
+        if not 1 <= vid <= 4094:
+            raise APIError(f"VLAN id {vid} out of range 1-4094")
         if not isinstance(net, dict):
             raise APIError(f"VLAN {vid}: expected an object")
+        if vid == 1 and (net.get("subnet") or net.get("dhcp") or net.get("guest")):
+            raise APIError("VLAN 1 is the untagged LAN: it carries only SSIDs (no subnet, DHCP or guest flag)")
         unknown = set(net) - {"name", "subnet", "dhcp", "ssids", "guest"}
         if unknown:
             raise APIError(f"VLAN {vid}: unknown settings {', '.join(sorted(unknown))}")
-        name = str(net.get("name") or f"vlan{vid}")
+        name = str(net.get("name") or ("lan" if vid == 1 else f"vlan{vid}"))
         if not _NAME_RE.match(name):
             raise APIError(f"VLAN {vid}: name may use letters, digits, space, _ . - (max 32)")
         n: dict = {"name": name, "subnet": None, "dhcp": None, "ssids": [], "guest": bool(net.get("guest"))}

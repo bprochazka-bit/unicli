@@ -463,7 +463,7 @@ class Controller:
         need: dict = {}
         for vid, net in nets.items():
             out = res.setdefault(vid, [])
-            if not net.get("ssids"):
+            if not net.get("ssids") or vid == "1":  # VLAN 1: untagged, every link carries it
                 continue
             for ap in (n for n in nodes if n.role == "ap"):
                 apdev = self.store.get_device(ap.id)
@@ -656,8 +656,9 @@ class Controller:
                 continue
             cfg = self.cfg(d)
             for vid, n in nets.items():
-                cfg["vlans"].setdefault(vid, {})["name"] = n["name"]
-            for vid in set(old) - set(nets):
+                if vid != "1":  # the untagged LAN: the switch has it, under its own name
+                    cfg["vlans"].setdefault(vid, {})["name"] = n["name"]
+            for vid in set(old) - set(nets) - {"1"}:
                 if vid in cfg["vlans"]:
                     for pidx, p in cfg["ports"].items():
                         if p.get("native_vlan") == int(vid):
@@ -1008,7 +1009,9 @@ class Controller:
             if d["state"] != "adopted" or not role:
                 continue
             if role == "switch":
-                states = self._switch_network_state(d, drv, nets)
+                states = self._switch_network_state(d, drv, {v: n for v, n in nets.items() if v != "1"})
+                if "1" in nets:
+                    states["1"] = ("n/a", "untagged LAN")
             else:
                 states = drv.network_state(d, nets)
                 ok, why = self._synced(d["mac"])

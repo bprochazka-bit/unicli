@@ -879,7 +879,7 @@ class SiteNetworkTest(unittest.TestCase):
         from unicli.controller import APIError
         n = networks.validate({"20": {"name": "iot", "subnet": "10.20.0.1/24"}})
         self.assertEqual(n["20"]["dhcp"], {"start": "10.20.0.100", "end": "10.20.0.199"})
-        for bad in ({"1": {}}, {"20": {"subnet": "10.20.0.0/24"}}, {"20": {"subnet": "10.20.0.1/24"},
+        for bad in ({"1": {"subnet": "10.1.0.1/24"}}, {"20": {"subnet": "10.20.0.0/24"}}, {"20": {"subnet": "10.20.0.1/24"},
                     "30": {"subnet": "10.20.0.129/25"}}, {"20": {"ssids": [{"name": "x", "passphrase": "short"}]}},
                     {"20": {"subnet": "10.20.0.1/24", "dhcp": {"start": "10.20.0.1", "end": "10.20.0.9"}}},
                     {"20": {"ssids": [{"name": "a"}]}, "30": {"ssids": [{"name": "a"}]}}):
@@ -887,6 +887,27 @@ class SiteNetworkTest(unittest.TestCase):
                 networks.validate(bad)
         self.assertEqual(networks.public({"5": {"ssids": [{"passphrase": "x"}]}})["5"]["ssids"][0]["passphrase"],
                          "(set)")
+
+    def test_untagged_lan_ssids(self):
+        """VLAN 1: SSIDs on the untagged LAN; router and switches untouched."""
+        from unicli.controller import APIError
+        ctl, eap = self.ctl, self.eap
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
+        eap.vlan[("home", 0)] = 30   # was on a VLAN: comes back off it
+        sw_before = ctl.cfg(self.store.get_device(self.SW))["vlans"]
+        ctl.api_network_set(1, ssids=[{"name": "home", "passphrase": "home-pass-1"}])
+        self.assertEqual(ctl.networks()["1"]["name"], "lan")
+        self.assertEqual(ctl.cfg(self.store.get_device(self.SW))["vlans"], sw_before)
+        self.assertEqual(self.opn.vlans, [])
+        self.assertEqual((eap.vlan[("home", 0)], eap.vlan[("home", 1)]), (0, 0))
+        self.ctl.drivers["omada-eap"]._run(self.ap, False)
+        st = self.status(1)
+        self.assertEqual((st["switch"][0], st["router"][0], st["ap"][0]), ("n/a", "n/a", "ok"))
+        for bad in ({"subnet": "192.168.1.1/24"}, {"guest": True}):
+            with self.assertRaisesRegex(APIError, "untagged LAN"):
+                ctl.api_network_set(1, **bad)
+        ctl.api_network_remove(1)
+        self.assertEqual(ctl.cfg(self.store.get_device(self.SW))["vlans"], sw_before)
 
     def test_converge_and_take_down(self):
         ctl, opn, eap = self.ctl, self.opn, self.eap
@@ -2870,6 +2891,7 @@ class OmadaControllerModeTest(unittest.TestCase):
         ctl.api_radius_set("office", auth=[{"ip": "10.0.0.1", "port": 1812, "secret": "rs"}])
         ctl.api_network_set(20, "corp", "10.20.0.1/24", ssids=[
             {"name": "corp", "security": "wpa3-enterprise", "radius": "office", "radius_vlan": "optional"}])
+        ctl.api_network_set(1, ssids=[{"name": "home", "security": "wpa2/wpa3", "passphrase": "home-pass-1"}])
         self.mac = ctl.api_adopt("10.0.0.20", "admin", "pw", driver="omada-eap")["mac"]
 
     def H(self, t, **kw):
@@ -2936,6 +2958,7 @@ class OmadaControllerModeTest(unittest.TestCase):
     def test_no_ssids_no_controller_mode(self):
         from unicli.errors import APIError
         self.ctl.api_network_set(20, ssids=[], merge=False, name="corp", subnet="10.20.0.1/24")
+        self.ctl.api_network_remove(1)
         with self.assertRaisesRegex(APIError, "no SSIDs"):
             self.ctl.api_omada_mode(self.mac, "controller")
         self.assertFalse(self.drv.controlled.is_controlled(self.mac))
@@ -2950,7 +2973,8 @@ class OmadaControllerModeTest(unittest.TestCase):
         self.assertEqual(self.neg["userAccount"]["newPassword"], __import__("hashlib").md5(pw.encode()).hexdigest().upper())
         self.assertNotEqual(pw, "pw")
         full = ap.recv()
-        corp = full["body"]["ssid_5G"]["ssid"][0]
+        home, corp = full["body"]["ssid_5G"]["ssid"]
+        self.assertEqual((home["ssidName"], home["vlanId"], home["pskVer"]), ("home", 0, 4))
         self.assertEqual((corp["ssidName"], corp["vlanId"], corp["wpaVer"], corp["pmfMode"], corp["dyVlanMode"]),
                          ("corp", 20, 4, 1, 1))
         self.answer(ap, full)
@@ -2965,7 +2989,7 @@ class OmadaControllerModeTest(unittest.TestCase):
                          ("1.3.13", "controller", 1))
         self.assertEqual(self.drv.clients(dev, [])[0]["vlan"], 20)
         self.assertEqual(self.drv.caps(dev), frozenset())
-        self.assertEqual(self.ctl.api_network_status()["20"]["devices"][0]["state"], "ok")
+        self.assertEqual([self.ctl.api_network_status()[v]["devices"][0]["state"] for v in ("1", "20")], ["ok", "ok"])
         # a changed site network: the whole configuration again, one version on
         import threading
         t = threading.Thread(target=self.ctl.api_network_set, args=(20,),
@@ -2974,7 +2998,7 @@ class OmadaControllerModeTest(unittest.TestCase):
         again = ap.recv()
         self.assertEqual(again["header"]["type"], 4096)
         self.assertEqual(again["body"]["configVersion"], 2)
-        self.assertEqual(sorted(s["ssidName"] for s in again["body"]["ssid_2G"]["ssid"]), ["corp", "corp2"])
+        self.assertEqual(sorted(s["ssidName"] for s in again["body"]["ssid_2G"]["ssid"]), ["corp", "corp2", "home"])
         self.answer(ap, again)
         t.join(10)
         self.assertTrue(self.wait(in_sync))

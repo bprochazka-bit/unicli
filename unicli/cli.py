@@ -1479,7 +1479,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("site", cmd_site, "site-wide VLANs: router interface, switch VLAN and SSIDs at once", dev=False)
     p.add_argument("action", choices=["list", "status", "add", "set", "remove"], help="what to do")
-    p.add_argument("vid", type=int, nargs="?", help="VLAN id 2-4094")
+    p.add_argument("vid", type=int, nargs="?", help="VLAN id 2-4094, or 1 (the untagged LAN) for SSIDs only")
     p.add_argument("name", nargs="?", help="add/set: network name")
     p.add_argument("--subnet", help="router address and prefix, e.g. 10.20.0.1/24 ('' removes the router part)")
     p.add_argument("--dhcp", help="START-END, on (default range) or off")
