@@ -171,14 +171,13 @@ class OmadaEAPDriver(PushDriver):
             raise APIError("access point configuration has only a name; SSIDs come from the site networks")
         return {"name": str(cfg.get("name") or "")}
 
-    def _plan(self) -> dict[tuple[str, int], dict]:
+    def _plan(self, dev: dict) -> dict[tuple[str, int], dict]:
         plan = {}
-        profiles = self.ctl.radius_profiles()
         for vid, n in self.ctl.networks().items():
             for s in n["ssids"]:
                 radius = None
                 if s.get("radius"):
-                    p = profiles.get(s["radius"])
+                    p = self.ctl.radius_profile(s["radius"], dev)
                     if not p:
                         continue  # profile gone: network_state says so
                     radius = {"auth": p["auth"][0], "acct": (p.get("acct") or [None])[0]}
@@ -229,7 +228,7 @@ class OmadaEAPDriver(PushDriver):
 
     def desired_version(self, dev: dict) -> str | None:
         plan = {f"{k[0]}@{k[1]}": {**v, "passphrase": hashlib.sha256((v["passphrase"] or "").encode()).hexdigest()}
-                for k, v in sorted(self._plan().items())}
+                for k, v in sorted(self._plan(dev).items())}
         return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:16]
 
     def _owned(self, mac: str) -> dict:
@@ -238,7 +237,7 @@ class OmadaEAPDriver(PushDriver):
     def apply(self, dev: dict) -> None:
         c = self.client(dev)
         mac = dev["mac"]
-        plan = self._plan()
+        plan = self._plan(dev)
         owned = self._owned(mac)
         created = {tuple(x) for x in owned["created"]}
         moved = {tuple(x) for x in owned["moved"]}
@@ -344,7 +343,6 @@ class OmadaEAPDriver(PushDriver):
         raw = self.raw(dev)
         vlans = {(v["ssidname"], v["band"]): v for v in raw.get("vlans", [])}
         rows = {(r.get("ssidname"), int(radio)): r for radio, rs in (raw.get("ssids") or {}).items() for r in rs}
-        profiles = self.ctl.radius_profiles()
         out = {}
         for vid, n in nets.items():
             if not n["ssids"]:
@@ -353,7 +351,7 @@ class OmadaEAPDriver(PushDriver):
             bad, good = [], []
             for s in n["ssids"]:
                 sec = s.get("security", "wpa2")
-                prof = profiles.get(s["radius"]) if s.get("radius") else None
+                prof = self.ctl.radius_profile(s["radius"], dev) if s.get("radius") else None
                 if s.get("radius") and not prof:
                     bad.append(f"{s['name']}: no RADIUS profile {s['radius']!r}")
                     continue

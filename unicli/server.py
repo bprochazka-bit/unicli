@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 
-from . import __version__, dhcp, sitekey
+from . import __version__, dhcp, radiusd, sitekey
 from .drivers.unifi import inform
 from .controller import APIError, Controller
 from .settings import Settings, load
@@ -265,6 +265,7 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("run", help="run the controller service (default)")
     sub.add_parser("dhcp", help="run only the management-network DHCP/DNS server")
+    sub.add_parser("radius", help="run the built-in RADIUS server (FreeRADIUS; see unicli radius server)")
     sub.add_parser("check-config", help="validate the config file and print effective settings")
     p = sub.add_parser("site-key", help="create or inspect the optional shared site key")
     p.add_argument("action", choices=["generate", "show"])
@@ -289,6 +290,8 @@ def main(argv=None) -> int:
         return site_key_cmd(a, settings)
     if a.cmd == "dhcp":
         return dhcp.run_foreground(settings)
+    if a.cmd == "radius":
+        return radiusd.run_foreground(settings)
     return run_service(settings)
 
 

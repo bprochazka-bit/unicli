@@ -251,10 +251,9 @@ class UniFiDriver(Driver):
                for vid, n in self.ctl.networks().items() if apcfg.serves(cfg, vid)
                for s in n["ssids"] if s.get("passphrase") or s.get("radius")]
         out += [dict(s) for s in cfg.get("ssids") or []]
-        profiles = self.ctl.radius_profiles()
         for s in out:
             if s.get("radius"):
-                s["servers"] = profiles.get(s["radius"])
+                s["servers"] = self.ctl.radius_profile(s["radius"], dev)
         return out
 
     def render(self, dev: dict) -> tuple[str, str, dict]:

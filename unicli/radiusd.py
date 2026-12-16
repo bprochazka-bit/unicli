@@ -1,0 +1,507 @@
+"""Built-in RADIUS server: UniCLI runs FreeRADIUS for its own access points.
+
+The controller keeps three settings:
+
+  * "radius_server": {"enabled", "listen": [IPv4], "secret",
+    "ca": PEM, "cert": PEM, "key": PEM}
+  * "radius_users":  {name: {"nt": NT hash (hex), "vlan": int | None}}
+    -- only the hash PEAP/TTLS with MSCHAPv2 needs, never the password.
+
+`uniclid radius` (the unicli-radius unit) reads them, with the adopted
+access points, every few seconds; when the result changes it writes a
+small self-contained FreeRADIUS configuration and restarts freeradius.
+Logins are recorded as controller events.
+
+Access points use the virtual RADIUS profile "local": each one is sent
+this host's address on the route towards it, and the shared secret.
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import ipaddress
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import signal
+import struct
+import subprocess
+import threading
+import time
+
+from .errors import APIError
+
+log = logging.getLogger("unicli")
+
+LOCAL = "local"  # the profile name of the built-in server
+RUN_DIR = "/run/unicli-radius"  # the unit's RuntimeDirectory; freeradius drops to group freerad
+USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$")
+AP_DRIVERS = ("unifi", "omada-eap")  # devices that can be RADIUS clients
+
+
+# ----------------------------------------------------------------------
+# NT hash (MD4 of the UTF-16LE password): OpenSSL 3 hides MD4, so here
+# ----------------------------------------------------------------------
+def _md4(data: bytes) -> bytes:
+    def f(x, y, z): return (x & y) | (~x & z)
+    def g(x, y, z): return (x & y) | (x & z) | (y & z)
+    def h(x, y, z): return x ^ y ^ z
+    def rol(v, s): v &= 0xFFFFFFFF; return ((v << s) | (v >> (32 - s))) & 0xFFFFFFFF
+    msg = data + b"\x80" + b"\x00" * ((55 - len(data)) % 64) + struct.pack("<Q", len(data) * 8)
+    a, b, c, d = 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476
+    for i in range(0, len(msg), 64):
+        x = struct.unpack("<16I", msg[i:i + 64])
+        aa, bb, cc, dd = a, b, c, d
+        for k in (0, 4, 8, 12):
+            a = rol(a + f(b, c, d) + x[k], 3)
+            d = rol(d + f(a, b, c) + x[k + 1], 7)
+            c = rol(c + f(d, a, b) + x[k + 2], 11)
+            b = rol(b + f(c, d, a) + x[k + 3], 19)
+        for k in (0, 1, 2, 3):
+            a = rol(a + g(b, c, d) + x[k] + 0x5A827999, 3)
+            d = rol(d + g(a, b, c) + x[k + 4] + 0x5A827999, 5)
+            c = rol(c + g(d, a, b) + x[k + 8] + 0x5A827999, 9)
+            b = rol(b + g(c, d, a) + x[k + 12] + 0x5A827999, 13)
+        for k in (0, 2, 1, 3):
+            a = rol(a + h(b, c, d) + x[k] + 0x6ED9EBA1, 3)
+            d = rol(d + h(a, b, c) + x[k + 8] + 0x6ED9EBA1, 9)
+            c = rol(c + h(d, a, b) + x[k + 4] + 0x6ED9EBA1, 11)
+            b = rol(b + h(c, d, a) + x[k + 12] + 0x6ED9EBA1, 15)
+        a, b, c, d = [(v + w) & 0xFFFFFFFF for v, w in ((a, aa), (b, bb), (c, cc), (d, dd))]
+    return struct.pack("<4I", a, b, c, d)
+
+
+def nt_hash(password: str) -> str:
+    return _md4(password.encode("utf-16-le")).hex()
+
+
+# ----------------------------------------------------------------------
+# users and server settings
+# ----------------------------------------------------------------------
+def check_user(name: str, password: str | None, vlan) -> None:
+    if not USER_RE.match(name or ""):
+        raise APIError(f"user name {name!r}: letters, digits and . _ @ + - (max 64)")
+    if password is not None and not 8 <= len(password) <= 128:
+        raise APIError("the password must be 8-128 characters")
+    if vlan is not None and not (isinstance(vlan, int) and 1 <= vlan <= 4094):
+        raise APIError("VLAN must be 1-4094")
+
+
+def new_secret() -> str:
+    return secrets.token_urlsafe(24)
+
+
+def make_certs(name: str = "UniCLI RADIUS") -> dict:
+    """A CA (10 years) and a server certificate it signs (5 years), EC P-256."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+    now = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)
+    ca_key, key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"{name} CA")])
+    ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
+          .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
+          .not_valid_before(now).not_valid_after(now + datetime.timedelta(days=3650))
+          .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+          .add_extension(x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=True,
+                                       content_commitment=False, key_encipherment=False, data_encipherment=False,
+                                       key_agreement=False, encipher_only=False, decipher_only=False), critical=True)
+          .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+          .sign(ca_key, hashes.SHA256()))
+    cn = "unicli-radius"
+    cert = (x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])).issuer_name(ca_name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now).not_valid_after(now + datetime.timedelta(days=1825))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(cn)]), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+            .sign(ca_key, hashes.SHA256()))
+    pem = lambda c: c.public_bytes(serialization.Encoding.PEM).decode()  # noqa: E731
+    return {"ca": pem(ca), "cert": pem(cert),
+            "key": key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                     serialization.NoEncryption()).decode()}
+
+
+def check_certs(cert: str, key: str, ca: str) -> dict:
+    """A certificate, its key and the CA that signed it, given as PEM."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    try:
+        c = x509.load_pem_x509_certificate(cert.encode())
+        x509.load_pem_x509_certificates(ca.encode())
+        k = serialization.load_pem_private_key(key.encode(), None)
+    except (ValueError, TypeError) as e:
+        raise APIError(f"certificate or key: {e}") from None
+    if c.public_key().public_numbers() != k.public_key().public_numbers():
+        raise APIError("the key does not belong to the certificate")
+    return {"cert": cert, "key": key, "ca": ca}
+
+
+def cert_info(pem: str) -> dict:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    c = x509.load_pem_x509_certificate(pem.encode())
+    return {"subject": c.subject.rfc4514_string(), "expires": c.not_valid_after_utc.strftime("%Y-%m-%d"),
+            "sha256": c.fingerprint(hashes.SHA256()).hex(":")}
+
+
+def route_source(ip: str) -> str | None:
+    """This host's address on the route to ip."""
+    try:
+        out = subprocess.run(["ip", "-j", "route", "get", ip], capture_output=True, text=True, timeout=5).stdout
+        return (json.loads(out or "[]") or [{}])[0].get("prefsrc")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def clients(devices: list[dict]) -> list[dict]:
+    """The RADIUS clients: adopted UniFi and Omada devices with an address
+    (access points; switches for port 802.1X)."""
+    out = []
+    for d in devices:
+        if d.get("state") == "adopted" and (d.get("driver") or "unifi") in AP_DRIVERS and d.get("ip"):
+            try:
+                ipaddress.IPv4Address(d["ip"])
+            except ValueError:
+                continue
+            out.append({"mac": d["mac"], "ip": d["ip"], "name": d.get("name") or d["mac"]})
+    return out
+
+
+# ----------------------------------------------------------------------
+# FreeRADIUS configuration
+# ----------------------------------------------------------------------
+def _q(s: str) -> str:
+    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def render(server: dict, users: dict, aps: list[dict], conf_dir: str) -> dict[str, str]:
+    """Every file of the configuration, relative to conf_dir."""
+    listen = "".join(f"""
+    listen {{
+        type = {t}
+        ipaddr = {ip}
+        port = {port}
+    }}""" for ip in server.get("listen") or [] for t, port in (("auth", 1812), ("acct", 1813)))
+    files = {
+        "dictionary": "",
+        "radiusd.conf": f"""# generated by UniCLI -- do not edit
+prefix = /usr
+exec_prefix = /usr
+sysconfdir = /etc
+localstatedir = /var
+sbindir = /usr/sbin
+logdir = {conf_dir}
+raddbdir = {conf_dir}
+radacctdir = {conf_dir}
+name = freeradius
+confdir = {conf_dir}
+modconfdir = {conf_dir}
+certdir = {conf_dir}/certs
+cadir = {conf_dir}/certs
+run_dir = {conf_dir}
+db_dir = {conf_dir}
+libdir = /usr/lib/freeradius
+pidfile = {conf_dir}/radiusd.pid
+max_request_time = 30
+cleanup_delay = 5
+max_requests = 16384
+hostname_lookups = no
+log {{
+    destination = stdout
+    colourise = no
+    auth = yes
+    auth_badpass = no
+    auth_goodpass = no
+}}
+security {{
+    user = freerad
+    group = freerad
+    allow_core_dumps = no
+    max_attributes = 200
+    reject_delay = 1
+    status_server = no
+}}
+thread pool {{
+    start_servers = 2
+    max_servers = 16
+    min_spare_servers = 1
+    max_spare_servers = 4
+    max_requests_per_server = 0
+}}
+modules {{
+    eap {{
+        default_eap_type = peap
+        timer_expire = 60
+        ignore_unknown_eap_types = no
+        max_sessions = 4096
+        tls-config tls-common {{
+            private_key_file = {conf_dir}/certs/server.key
+            certificate_file = {conf_dir}/certs/server.pem
+            ca_file = {conf_dir}/certs/ca.pem
+            cipher_list = "DEFAULT"
+            tls_min_version = "1.2"
+            tls_max_version = "1.2"
+            ecdh_curve = ""
+            cache {{
+                enable = no
+            }}
+        }}
+        peap {{
+            tls = tls-common
+            default_eap_type = mschapv2
+            copy_request_to_tunnel = no
+            use_tunneled_reply = yes
+            virtual_server = "unicli-inner"
+        }}
+        ttls {{
+            tls = tls-common
+            default_eap_type = mschapv2
+            copy_request_to_tunnel = no
+            use_tunneled_reply = yes
+            virtual_server = "unicli-inner"
+        }}
+        mschapv2 {{
+        }}
+    }}
+    mschap {{
+    }}
+    always reject {{
+        rcode = reject
+    }}
+    always ok {{
+        rcode = ok
+    }}
+    files {{
+        filename = {conf_dir}/users
+        acctusersfile = {conf_dir}/acct_users
+    }}
+}}
+instantiate {{
+}}
+$INCLUDE {conf_dir}/clients.conf
+server unicli {{{listen}
+    authorize {{
+        eap {{
+            ok = return
+            updated = return
+        }}
+        reject
+    }}
+    authenticate {{
+        eap
+    }}
+    preacct {{
+    }}
+    accounting {{
+        ok
+    }}
+    post-auth {{
+        Post-Auth-Type REJECT {{
+            eap
+        }}
+    }}
+}}
+server unicli-inner {{
+    authorize {{
+        mschap
+        eap {{
+            ok = return
+        }}
+        files
+    }}
+    authenticate {{
+        Auth-Type MS-CHAP {{
+            mschap
+        }}
+        eap
+    }}
+    post-auth {{
+        Post-Auth-Type REJECT {{
+        }}
+    }}
+}}
+""",
+        "clients.conf": "# generated by UniCLI -- do not edit\n" + "".join(
+            f"client ap_{c['mac'].replace(':', '')} {{\n    ipaddr = {c['ip']}\n    secret = {_q(server['secret'])}\n"
+            f"    shortname = {_q(c['name'])}\n}}\n" for c in aps),
+        "acct_users": "",
+        "users": "# generated by UniCLI -- do not edit\n" + "".join(
+            f"{_q(name)}\tNT-Password := 0x{u['nt']}\n" + (
+                "\tTunnel-Type = VLAN,\n\tTunnel-Medium-Type = IEEE-802,\n"
+                f"\tTunnel-Private-Group-Id = \"{u['vlan']}\"\n"
+                if u.get("vlan") else "") for name, u in sorted(users.items())),
+        "certs/ca.pem": server["ca"],
+        "certs/server.pem": server["cert"],
+        "certs/server.key": server["key"],
+    }
+    return files
+
+
+# ----------------------------------------------------------------------
+# the unicli-radius service
+# ----------------------------------------------------------------------
+_LOGIN = re.compile(r"Auth: \(\d+\) +(Login OK|Login incorrect)(?: \((.*?)\))?: \[([^\]/]*)[^\]]*\] "
+                    r"\(from client (\S+) port \S+(?: cli ([^\s)]+))?")
+
+
+class Supervisor:
+    def __init__(self, store, run_dir: str = RUN_DIR, exe: str | None = None):
+        self.store = store
+        self.dir = os.path.join(run_dir, "raddb")
+        self.exe = exe or shutil.which("freeradius") or "/usr/sbin/freeradius"
+        self.proc: subprocess.Popen | None = None
+        self.version = None
+        self.next_start = 0.0
+        self.failures = 0
+
+    def wanted(self) -> tuple[str | None, dict]:
+        server = self.store.get_setting("radius_server") or {}
+        if not server.get("enabled"):
+            return None, {}
+        files = render(server, self.store.get_setting("radius_users") or {}, clients(self.store.devices()),
+                       self.dir)
+        return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(), files
+
+    def write(self, files: dict) -> None:
+        # readable by freeradius after it drops to group freerad, by no one else
+        try:
+            import grp
+            gid = grp.getgrnam("freerad").gr_gid
+        except (ImportError, KeyError):
+            gid = -1
+        tmp = self.dir + ".new"
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(os.path.dirname(tmp), exist_ok=True)
+        for d in (tmp, os.path.join(tmp, "certs")):
+            os.mkdir(d, 0o750)
+            os.chown(d, -1, gid)
+        for rel, text in files.items():
+            fd = os.open(os.path.join(tmp, rel), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+            os.fchown(fd, -1, gid)
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+        old = self.dir + ".old"
+        shutil.rmtree(old, ignore_errors=True)
+        if os.path.exists(self.dir):
+            os.rename(self.dir, old)
+        os.rename(tmp, self.dir)
+        shutil.rmtree(old, ignore_errors=True)
+
+    def check_config(self) -> str | None:
+        r = subprocess.run([self.exe, "-C", "-d", self.dir], capture_output=True, text=True, timeout=30)
+        if r.returncode:
+            return "\n".join(line for line in (r.stdout + r.stderr).splitlines()
+                             if "rror" in line or "fail" in line.lower())[-800:] or f"exit {r.returncode}"
+        return None
+
+    def start(self) -> None:
+        if not os.path.exists(self.exe):
+            log.error("radius: freeradius is not installed (apt install freeradius)")
+            self.next_start = time.time() + 60
+            return
+        err = self.check_config()
+        if err:
+            log.error("radius: configuration rejected: %s", err)
+            self.store.event(None, "radius", f"configuration rejected: {err.splitlines()[-1]}")
+            self.next_start = time.time() + 60
+            return
+        log.info("radius: starting freeradius")
+        self.proc = subprocess.Popen([self.exe, "-f", "-l", "stdout", "-d", self.dir], stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, bufsize=1)
+        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+
+    def _read(self, proc) -> None:
+        names = {c["ip"]: c for c in clients(self.store.devices())}
+        inner: dict[str, str] = {}  # user -> why the inner (tunneled) login failed
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                log.info("freeradius: %s", line)
+            m = _LOGIN.search(line)
+            if not m:
+                continue
+            ok, why, user, client, station = m.groups()
+            if "via TLS tunnel" in line:
+                if ok != "Login OK" and why:
+                    inner[user] = why
+                continue
+            if ok != "Login OK":
+                why = inner.pop(user, why) or ""
+                why = ("unknown user" if "No NT-Password" in why else
+                       "wrong password" if "Response is incorrect" in why else why)
+            short = client
+            ap = next((c for c in names.values() if c["name"] == client or f"ap_{c['mac'].replace(':', '')}" == client),
+                      None)
+            msg = f"{'accepted' if ok == 'Login OK' else 'rejected'} {user}" + (
+                f" ({station.lower().replace('-', ':')})" if station else "") + f" via {ap['name'] if ap else short}"
+            if why and ok != "Login OK":
+                msg += f": {why}"
+            try:
+                self.store.event(ap["mac"] if ap else None, "radius", msg)
+            except Exception:  # noqa: BLE001 -- the store may be busy; the journal has it
+                log.exception("radius: could not record event")
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.proc = None
+
+    def step(self) -> None:
+        version, files = self.wanted()
+        if version != self.version:
+            self.stop()
+            self.version = version
+            if version is None:
+                log.info("radius: disabled")
+                shutil.rmtree(self.dir, ignore_errors=True)
+                return
+            self.write(files)
+            self.next_start = 0.0
+        if version is None:
+            return
+        if self.proc and self.proc.poll() is not None:
+            log.warning("radius: freeradius exited with %s", self.proc.returncode)
+            self.proc = None
+            self.failures += 1
+            self.next_start = time.time() + min(300, 5 * 2 ** min(self.failures, 6))
+        if self.proc is None and time.time() >= self.next_start:
+            self.start()
+            if self.proc:
+                started = time.time()
+                time.sleep(2)
+                if self.proc.poll() is None and time.time() - started >= 2:
+                    self.failures = 0
+
+
+def run_foreground(settings) -> int:
+    from .store import Store
+    os.makedirs(settings.state_dir, mode=0o700, exist_ok=True)
+    store = Store(os.path.join(settings.state_dir, "state.db"))
+    sup = Supervisor(store)
+    done = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: done.set())
+    signal.signal(signal.SIGINT, lambda *_: done.set())
+    try:
+        while not done.is_set():
+            try:
+                sup.step()
+            except Exception:  # noqa: BLE001 -- keep serving; try again
+                log.exception("radius: step failed")
+            done.wait(5)
+    finally:
+        sup.stop()
+        store.close()
+    return 0

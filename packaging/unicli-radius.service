@@ -1,0 +1,23 @@
+[Unit]
+Description=UniCLI built-in RADIUS server (FreeRADIUS)
+Documentation=file:///opt/unicli/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/uniclid radius
+Restart=always
+RestartSec=5
+StateDirectory=unicli
+StateDirectoryMode=0700
+RuntimeDirectory=unicli-radius
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/unicli
+
+[Install]
+WantedBy=multi-user.target

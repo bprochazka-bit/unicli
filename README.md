@@ -534,6 +534,44 @@ Omada EAPs use only the first server of each kind (the firmware has room
 for one); accounting sends interim updates every 10 minutes. The EAP's
 NAS-Identifier is its own (`TP-Link:<mac>`).
 
+### Built-in RADIUS server
+
+UniCLI can run FreeRADIUS itself, so enterprise SSIDs need no separate
+server (`apt install freeradius`; leave the package's own `freeradius`
+service disabled):
+
+```
+unicli radius server enable [--listen 192.168.1.10,10.77.0.1]
+unicli radius user add alice                  # asks for the password
+unicli radius user add bob --vlan 20          # the server puts bob on VLAN 20
+unicli site add 40 corp --subnet 10.40.0.1/24 --ssid corp --security wpa2/wpa3-enterprise \
+    --radius local --radius-vlan optional
+unicli radius server                          # status, clients, recent logins
+unicli radius ca > unicli-radius-ca.pem       # for devices that check the server
+```
+
+* `enable` starts the `unicli-radius` unit (`uniclid radius`). It reads
+  UniCLI's state every few seconds, writes a FreeRADIUS configuration to
+  `/run/unicli-radius` (group `freerad`, which freeradius drops to) and
+  restarts freeradius when it changes.
+* The profile `local` points each access point at this host's address on
+  the route to it, with a secret UniCLI generated. The RADIUS clients are
+  the adopted UniFi and Omada devices, each from its own address; nothing
+  else gets an answer. `--listen` defaults to this host's addresses towards
+  them; `unicli radius server` shows a device the server does not listen
+  for.
+* Users log in with PEAP or TTLS and MSCHAPv2. UniCLI stores only the NT
+  hash of the password (what MSCHAPv2 needs), never the password itself.
+  `user set NAME --password` changes it; `--vlan none` drops the VLAN.
+* The server certificate comes from UniCLI's own CA (EC P-256, valid 5
+  years; the CA 10). `server new-cert` replaces both; `server --cert F
+  --key F --ca F` installs your own. Devices either trust the CA
+  (`unicli radius ca`) or must be told not to validate the server.
+* Logins are controller events (`unicli events`): "accepted bob
+  (aa:bb:…) via lab-ap", "rejected eve …: wrong password".
+* `server disable` stops it; not while an SSID uses `local`.
+* Not yet: EAP-TLS (client certificates) and MAC authentication.
+
 `site add/set/remove` wait until every device has applied the change and
 then print the status; the exit status is 3 if something did not converge.
 The TUI's Site tab shows the same status.
@@ -704,7 +742,8 @@ disassembling `mcad`/`ubntconf` (MIPS16):
   UniFi APs get WPA2/WPA3 personal and enterprise SSIDs (RADIUS, with
   RADIUS-assigned VLANs; tested with FreeRADIUS and PEAP/MSCHAPv2), VLANs,
   channel, width and power, client isolation. There is no captive portal,
-  band steering, MAC authentication or mesh, and no built-in RADIUS server.
+  band steering, MAC authentication or mesh. The built-in RADIUS server
+  (FreeRADIUS 3.2) does PEAP/TTLS with MSCHAPv2, not EAP-TLS.
   UniFi gateways are not supported.
 * Link aggregation always uses LACP active mode (the firmware's only
   option). There is one mirror session with one source port.

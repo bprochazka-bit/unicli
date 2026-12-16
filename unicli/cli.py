@@ -416,8 +416,104 @@ def cmd_link(app: App):
         print(f"removed the declared link on {r['removed']}")
 
 
+def _read_secret(prompt: str) -> str:
+    import getpass
+    if not sys.stdin.isatty():
+        return sys.stdin.readline().rstrip("\n")
+    pw = getpass.getpass(prompt)
+    if getpass.getpass("again: ") != pw:
+        raise APIError("the two entries differ")
+    return pw
+
+
+def _radius_server(app: App):
+    a = app.a
+    sub = a.name or "status"
+    if sub not in ("status", "enable", "disable", "new-cert"):
+        raise APIError("unicli radius server [status|enable|disable|new-cert] [--listen IP,...] "
+                       "[--cert F --key F --ca F]")
+    kw = {}
+    if a.listen:
+        kw["listen"] = [x for x in a.listen.split(",") if x.strip()]
+    if a.cert or a.key or a.ca:
+        def read(f):
+            if not f:
+                raise APIError("give --cert, --key and --ca together")
+            with open(f) as fh:
+                return fh.read()
+        kw.update(cert=read(a.cert), key=read(a.key), ca=read(a.ca))
+    if sub in ("enable", "disable"):
+        kw["enable"] = sub == "enable"
+    if sub == "new-cert":
+        kw["new_certs"] = True
+    r = app.be.call("radius_server", **kw)
+    if app.out(r):
+        return
+    state = ("enabled" if r["enabled"] else "disabled") + (", running" if r["running"] else ", not running")
+    print(f"built-in RADIUS server: {state}")
+    if r["enabled"]:
+        print(f"listening on:  {', '.join(r['listen'])} (UDP 1812 auth, 1813 accounting)")
+        print(f"profile:       local (use --radius local on an SSID)")
+        print(f"users:         {r['users']} (unicli radius user list)")
+        if r["used_by"]:
+            print(f"used by:       {', '.join(r['used_by'])}")
+    if r.get("certificate"):
+        print(f"certificate:   {r['certificate']['subject']}, expires {r['certificate']['expires']}")
+        print(f"CA:            {r['ca']['subject']}, SHA-256 {r['ca']['sha256']}")
+    if r["clients"]:
+        print("clients:")
+        table([[c["name"], c["ip"], c["server"] or "-",
+                "ok" if c["reachable"] else "not listening on " + (c["server"] or "a route to it")]
+               for c in r["clients"]], ["DEVICE", "ADDRESS", "SERVER ADDRESS", "STATE"])
+    if r["recent"]:
+        print("recent:")
+        for e in r["recent"]:
+            print(f"  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(e['ts']))}  {e['message']}")
+
+
+def _radius_user(app: App):
+    a = app.a
+    sub = a.name or "list"
+    if sub == "list":
+        r = app.be.call("radius_user_list")
+        if app.out(r):
+            return
+        if not r:
+            print("no users; add one with: unicli radius user add NAME [--vlan N]", file=sys.stderr)
+            return
+        table([[n, u["vlan"] or "-"] for n, u in r.items()], ["USER", "VLAN"])
+        return
+    if sub not in ("add", "set", "remove") or not a.arg:
+        raise APIError("unicli radius user list | add NAME [--vlan N] | set NAME [--vlan N|none] [--password] "
+                       "| remove NAME")
+    if sub == "remove":
+        r = app.be.call("radius_user_remove", name=a.arg)
+        if not app.out(r):
+            print(f"removed user {a.arg}")
+        return
+    kw = {"name": a.arg, "create": sub == "add"}
+    if a.vlan is not None:
+        kw["vlan"] = None if a.vlan == "none" else a.vlan
+    if sub == "add" or a.password:
+        kw["password"] = _read_secret(f"password for {a.arg}: ")
+    r = app.be.call("radius_user_set", **kw)
+    if not app.out(r):
+        u = r[a.arg]
+        print(f"user {a.arg}: " + (f"VLAN {u['vlan']}" if u["vlan"] else "the SSID's VLAN"))
+
+
 def cmd_radius(app: App):
     a = app.a
+    if a.action == "server":
+        return _radius_server(app)
+    if a.action == "user":
+        return _radius_user(app)
+    if a.action == "ca":
+        r = app.be.call("radius_ca")
+        if not app.out(r):
+            print(r["ca"], end="")
+            print(f"# {r['subject']}, expires {r['expires']}, SHA-256 {r['sha256']}", file=sys.stderr)
+        return
     if a.action == "list":
         ps = app.be.call("radius_list")
         if app.out(ps):
@@ -1282,9 +1378,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--radius-vlan", choices=("off", "optional", "required"),
                    help="--ssid: let the RADIUS server assign the client's VLAN (default off)")
 
-    p = add("radius", cmd_radius, "RADIUS server profiles for WPA-Enterprise SSIDs", dev=False)
-    p.add_argument("action", choices=["list", "add", "set", "remove"], help="what to do")
-    p.add_argument("name", nargs="?", help="profile name")
+    p = add("radius", cmd_radius, "RADIUS for WPA-Enterprise: server profiles, the built-in server, its users",
+            dev=False)
+    p.add_argument("action", choices=["list", "add", "set", "remove", "server", "user", "ca"],
+                   help="list/add/set/remove: profiles; server: the built-in server (status|enable|disable|"
+                        "new-cert); user: its users (list|add|set|remove NAME); ca: print its CA certificate")
+    p.add_argument("name", nargs="?", help="profile name; or for server/user what to do")
+    p.add_argument("arg", nargs="?", help="user: the user name")
+    p.add_argument("--listen", metavar="IP,...", help="server: addresses to listen on (default: this host's "
+                                                       "addresses towards the adopted devices)")
+    p.add_argument("--cert", help="server: install this certificate (PEM) instead of UniCLI's own")
+    p.add_argument("--key", help="server: the certificate's private key (PEM)")
+    p.add_argument("--ca", help="server: the CA that signed the certificate (PEM)")
+    p.add_argument("--vlan", help="user: VLAN the server assigns ('none': the SSID's own)")
+    p.add_argument("--password", action="store_true", help="user set: change the password (asks)")
     p.add_argument("--auth", action="append", metavar="IP[:PORT]",
                    help="authentication server (port 1812 by default); repeat for more, tried in order")
     p.add_argument("--acct", action="append", metavar="IP[:PORT]",

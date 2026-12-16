@@ -1383,6 +1383,28 @@ class EAPWireFormatTest(unittest.TestCase):
                          ("10.0.0.6", "1813", "a", "600"))
 
 
+class RadiusdTest(unittest.TestCase):
+    def test_nt_hash(self):
+        from unicli import radiusd
+        self.assertEqual(radiusd.nt_hash(""), "31d6cfe0d16ae931b73c59d7e0c089c0")
+        self.assertEqual(radiusd.nt_hash("password"), "8846f7eaee8fb117ad06bdd830b7586c")
+        self.assertEqual(radiusd._md4(b"abc").hex(), "a448017aaf21d8525fc10ae87aa6729d")  # RFC 1320
+        self.assertEqual(radiusd._md4(b"1234567890" * 8).hex(), "e33b4ddc9c38f2199c3e7b164fcc0536")
+
+    def test_users_and_certs(self):
+        from unicli import radiusd
+        from unicli.controller import APIError
+        for bad in (("a b", "longenough", None), ('a"', "longenough", None), ("ok", "short", None),
+                    ("ok", "longenough", 0), ("ok", "longenough", "20")):
+            with self.assertRaises(APIError):
+                radiusd.check_user(*bad)
+        c = radiusd.make_certs()
+        self.assertEqual(radiusd.check_certs(c["cert"], c["key"], c["ca"])["cert"], c["cert"])
+        other = radiusd.make_certs()
+        with self.assertRaises(APIError):
+            radiusd.check_certs(c["cert"], other["key"], c["ca"])
+
+
 class TemplateTest(unittest.TestCase):
     """One configuration for many switches."""
 
@@ -1597,6 +1619,78 @@ class UniFiAPTest(unittest.TestCase):
         self.assertFalse(any(l.startswith(("wireless.1.", "aaa.1.")) for l in empty))
         with self.assertRaises(Exception):
             apcfg.render(cfg, self.base, radios, [dict(ssids[0], name=f"s{i}") for i in range(9)], "a", "h")
+
+    def test_builtin_radius_server(self):
+        from unicli import radiusd
+        from unicli.controller import APIError
+        ctl, store, drv = self.ctl, self.store, self.drv
+        calls = []
+        ctl._systemctl = lambda *a: calls.append(a) or "inactive"
+        ctl.route_source = lambda ip: "10.0.0.1" if ip.startswith("10.0.0.") else None
+        self._adopted()
+        with self.assertRaises(APIError):  # the name is the built-in server's
+            ctl.api_radius_set("local", auth=[{"ip": "10.0.0.5", "secret": "s"}])
+        st = ctl.api_radius_server(enable=True)
+        self.assertEqual(calls[0], ("enable", "--now", "unicli-radius"))
+        self.assertEqual(st["listen"], ["10.0.0.1"])  # this host towards the adopted devices
+        self.assertEqual([(c["ip"], c["reachable"]) for c in st["clients"]], [("10.0.0.20", True)])
+        self.assertIn("UniCLI RADIUS CA", ctl.api_radius_ca()["subject"])
+        self.assertEqual(ctl.api_radius_list()["local"]["auth"][0]["ip"], "(this controller)")
+        # users: the NT hash only
+        with self.assertRaises(APIError):
+            ctl.api_radius_user_set("alice", create=True)  # no password
+        ctl.api_radius_user_set("alice", password="password", create=True)
+        ctl.api_radius_user_set("bob", password="bobs-password", vlan="20", create=True)
+        ctl.api_radius_user_set("bob", vlan=None)
+        ctl.api_radius_user_set("bob", password="bobs-new-password")
+        self.assertEqual(ctl.api_radius_user_list(), {"alice": {"vlan": None}, "bob": {"vlan": None}})
+        users = store.get_setting("radius_users")
+        self.assertEqual(users["alice"], {"nt": "8846f7eaee8fb117ad06bdd830b7586c", "vlan": None})
+        self.assertNotIn("password", json.dumps(users))
+        ctl.api_radius_user_set("bob", vlan=20)
+        # an SSID on the built-in server: the AP gets this host's address towards it
+        ctl.api_set_config(self.MAC, {**ctl.cfg(store.get_device(self.MAC)), "ssids": [
+            {"name": "corp", "security": "wpa2-enterprise", "radius": "local", "radius_vlan": "optional"}]})
+        sc = drv.render(store.get_device(self.MAC))[0]
+        secret = store.get_setting("radius_server")["secret"]
+        for line in ("aaa.1.radius.auth.1.ip=10.0.0.1", f"aaa.1.radius.auth.1.secret={secret}",
+                     "aaa.1.radius.acct.1.ip=10.0.0.1"):
+            self.assertIn(line, sc)
+        with self.assertRaises(APIError):  # in use
+            ctl.api_radius_server(enable=False)
+        # what freeradius gets
+        sup = radiusd.Supervisor(store, run_dir=self.tmp.name)
+        files = sup.wanted()[1]
+        self.assertIn('client ap_ac8ba9000077 {\n    ipaddr = 10.0.0.20\n', files["clients.conf"])
+        self.assertIn(f'secret = "{secret}"', files["clients.conf"])
+        self.assertIn('"alice"\tNT-Password := 0x8846f7eaee8fb117ad06bdd830b7586c\n', files["users"])
+        self.assertIn('Tunnel-Private-Group-Id = "20"', files["users"].split('"bob"')[1])
+        self.assertIn("ipaddr = 10.0.0.1\n        port = 1812", files["radiusd.conf"])
+        self.assertIn("use_tunneled_reply = yes", files["radiusd.conf"])
+        v = sup.wanted()[0]
+        ctl.api_radius_user_remove("alice")
+        self.assertNotEqual(sup.wanted()[0], v)
+        self.assertNotIn("alice", sup.wanted()[1]["users"])
+        # logins become events
+        import io
+        proc = type("P", (), {"stdout": io.StringIO(
+            "Auth: (9) Login OK: [bob] (from client ap_ac8ba9000077 port 0 via TLS tunnel)\n"
+            "Auth: (10) Login OK: [bob] (from client ap_ac8ba9000077 port 0 cli AA-BB-CC-00-00-02)\n"
+            "Auth: (19)   Login incorrect (mschap: MS-CHAP2-Response is incorrect): [eve] (from client U6-Pro port 0 "
+            "via TLS tunnel)\n"
+            "Tue Dec 15 23:14:57 2026 : Auth: (20) Login incorrect (eap_peap: The users session was previously "
+            "rejected: returning reject (again.)): [eve] (from client U6-Pro port 1 cli AA-BB-CC-00-00-03)\n"
+            "Auth: (30) Login incorrect (eap_peap: x (again.)): [mallory] (from client U6-Pro port 1 cli "
+            "AA-BB-CC-00-00-04)\n")})()
+        sup._read(proc)
+        ev = [e["message"] for e in store.events(10) if e["kind"] == "radius" and "via" in e["message"]]
+        self.assertEqual(sorted(ev), ["accepted bob (aa:bb:cc:00:00:02) via U6-Pro",
+                                      "rejected eve (aa:bb:cc:00:00:03) via U6-Pro: wrong password",
+                                      "rejected mallory (aa:bb:cc:00:00:04) via U6-Pro: eap_peap: x (again.)"])
+        ctl.api_set_config(self.MAC, {**ctl.cfg(store.get_device(self.MAC)), "ssids": []})
+        ctl.api_radius_server(enable=False)
+        self.assertNotIn("local", ctl.radius_profiles())
+        self.assertEqual(sup.wanted(), (None, {}))
 
     def _adopted(self):
         self.inform(inform.DEFAULT_KEY)

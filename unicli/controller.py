@@ -9,16 +9,18 @@ row names its driver.  See unicli/drivers/base.py for the split.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
 import shutil
+import subprocess
 import threading
 import time
 
-from . import devcfg, drivers, networks, radius, sitekey, sshutil, templates, topology
+from . import devcfg, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
 from .drivers.base import ACTIONS, Driver
 from .errors import APIError
 from .settings import Settings
@@ -114,8 +116,27 @@ class Controller:
         return self.store.get_setting("networks") or {}
 
     def radius_profiles(self) -> dict:
-        """RADIUS server profiles (see unicli/radius.py), with secrets."""
-        return self.store.get_setting("radius") or {}
+        """RADIUS server profiles (see unicli/radius.py), with secrets; with
+        the built-in server enabled, also its profile "local" (its address
+        differs per device: see radius_profile)."""
+        out = dict(self.store.get_setting("radius") or {})
+        srv = self.store.get_setting("radius_server") or {}
+        if srv.get("enabled"):
+            out[radiusd.LOCAL] = {"auth": [{"ip": "0.0.0.0", "port": 1812, "secret": srv["secret"]}],
+                                  "acct": [{"ip": "0.0.0.0", "port": 1813, "secret": srv["secret"]}]}
+        return out
+
+    # this host's address towards a device (replaced in tests)
+    route_source = staticmethod(radiusd.route_source)
+
+    def radius_profile(self, name: str, dev: dict | None = None) -> dict | None:
+        """A profile as device dev uses it: "local" points at this host's
+        address on the route to the device."""
+        p = self.radius_profiles().get(name)
+        if p and name == radiusd.LOCAL and dev is not None:
+            ip = (self.route_source(dev["ip"]) if dev.get("ip") else None) or "0.0.0.0"
+            p = {k: [{**x, "ip": ip} for x in p[k]] for k in ("auth", "acct")}
+        return p
 
     def desired_version(self, dev: dict) -> str | None:
         if dev["state"] != "adopted":
@@ -661,7 +682,11 @@ class Controller:
 
     # -- RADIUS profiles ---------------------------------------------------
     def api_radius_list(self) -> dict:
-        return radius.public(self.radius_profiles())
+        out = radius.public(self.radius_profiles())
+        if radiusd.LOCAL in out:
+            for x in out[radiusd.LOCAL]["auth"] + out[radiusd.LOCAL]["acct"]:
+                x["ip"] = "(this controller)"
+        return out
 
     def _radius_users(self, name: str) -> list[str]:
         """What uses RADIUS profile name: site SSIDs and devices' own SSIDs."""
@@ -678,7 +703,9 @@ class Controller:
         """Add or replace a RADIUS profile.  auth/acct: [{ip, port, secret}]
         or "IP[:PORT]" strings with the secret given per server; a list not
         given keeps its servers (secrets included)."""
-        cur = self.radius_profiles()
+        if name == radiusd.LOCAL:
+            raise APIError(f"{name!r} is the built-in server's profile (see unicli radius server)")
+        cur = self.store.get_setting("radius") or {}
         old = cur.get(name) or {}
         new = {"auth": auth if auth is not None else old.get("auth") or [],
                "acct": acct if acct is not None else old.get("acct") or []}
@@ -692,7 +719,9 @@ class Controller:
         return radius.public(profiles)
 
     def api_radius_remove(self, name: str) -> dict:
-        cur = self.radius_profiles()
+        if name == radiusd.LOCAL:
+            raise APIError(f"{name!r} is the built-in server's profile: unicli radius server disable")
+        cur = self.store.get_setting("radius") or {}
         if name not in cur:
             raise APIError(f"no RADIUS profile {name!r}")
         users = self._radius_users(name)
@@ -703,6 +732,130 @@ class Controller:
             self.store.set_setting("radius", profiles)
             self.store.event(None, "network", f"RADIUS profile {name} removed")
         return radius.public(profiles)
+
+    # -- built-in RADIUS server (unicli/radiusd.py) -------------------------
+    RADIUS_UNIT = "unicli-radius"
+
+    def _systemctl(self, *args: str) -> str:
+        try:
+            r = subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=30)
+            return (r.stdout or r.stderr).strip()
+        except (OSError, subprocess.SubprocessError) as e:
+            return str(e)
+
+    def api_radius_server(self, enable: bool | None = None, listen: list | None = None,
+                          cert: str | None = None, key: str | None = None, ca: str | None = None,
+                          new_certs: bool = False) -> dict:
+        """Status of the built-in RADIUS server; enable/disable it, set the
+        addresses it listens on, or install a certificate (PEM)."""
+        cur = dict(self.store.get_setting("radius_server") or {})
+        changed = False
+        if listen is not None:
+            try:
+                listen = sorted({str(ipaddress.IPv4Address(str(x).strip())) for x in listen}, key=ipaddress.IPv4Address)
+            except ValueError as e:
+                raise APIError(f"--listen: {e}") from None
+            if not listen:
+                raise APIError("--listen: at least one address")
+            cur["listen"], changed = listen, True
+        if cert or key or ca:
+            if not (cert and key and ca):
+                raise APIError("give the certificate, its key and the CA together")
+            cur.update(radiusd.check_certs(cert, key, ca))
+            changed = True
+        if new_certs:
+            cur.update(radiusd.make_certs())
+            changed = True
+        if enable is False and cur.get("enabled"):
+            users = self._radius_users(radiusd.LOCAL)
+            if users:
+                raise APIError(f"the built-in server is in use: {', '.join(users)}")
+            cur["enabled"], changed = False, True
+        elif enable and not cur.get("enabled"):
+            cur["enabled"], changed = True, True
+        if cur.get("enabled") or enable:
+            if not cur.get("secret"):
+                cur["secret"] = radiusd.new_secret()
+            if not cur.get("cert"):
+                cur.update(radiusd.make_certs())
+            if not cur.get("listen"):
+                cur["listen"] = sorted({ip for c in radiusd.clients(self.store.devices())
+                                        for ip in [self.route_source(c["ip"])] if ip},
+                                       key=ipaddress.IPv4Address) or [self.s.resolved_inform_host()]
+        if changed:
+            with self.lock:
+                self.store.set_setting("radius_server", cur)
+                self.store.event(None, "radius", "built-in server " + (
+                    "enabled" if enable else "disabled" if enable is False else "changed"))
+            if enable is not None:
+                self._systemctl("enable" if enable else "disable", "--now", self.RADIUS_UNIT)
+            if self._radius_users(radiusd.LOCAL):
+                self._resync_aps()
+        return self.radius_server_status()
+
+    def radius_server_status(self) -> dict:
+        cur = self.store.get_setting("radius_server") or {}
+        out = {"enabled": bool(cur.get("enabled")), "listen": cur.get("listen") or [],
+               "running": self._systemctl("is-active", self.RADIUS_UNIT) == "active",
+               "users": len(self.store.get_setting("radius_users") or {}),
+               "used_by": self._radius_users(radiusd.LOCAL) if cur.get("enabled") else []}
+        if cur.get("cert"):
+            out["certificate"] = radiusd.cert_info(cur["cert"])
+            out["ca"] = radiusd.cert_info(cur["ca"])
+        out["clients"] = [{**c, "server": self.route_source(c["ip"])} for c in radiusd.clients(self.store.devices())]
+        for c in out["clients"]:
+            c["reachable"] = c["server"] in out["listen"]
+        out["recent"] = [e for e in self.store.events(500) if e["kind"] == "radius"][-10:]
+        return out
+
+    def api_radius_ca(self) -> dict:
+        cur = self.store.get_setting("radius_server") or {}
+        if not cur.get("ca"):
+            raise APIError("the built-in RADIUS server has no certificate yet: unicli radius server enable")
+        return {"ca": cur["ca"], **radiusd.cert_info(cur["ca"])}
+
+    def api_radius_user_list(self) -> dict:
+        return {n: {"vlan": u.get("vlan")} for n, u in sorted((self.store.get_setting("radius_users") or {}).items())}
+
+    _KEEP = object()
+
+    def api_radius_user_set(self, name: str, password: str | None = None, vlan=_KEEP,
+                            create: bool | None = None) -> dict:
+        """Add or change a user of the built-in server.  vlan: a VLAN id the
+        server returns for the user, or None (the SSID's own)."""
+        users = dict(self.store.get_setting("radius_users") or {})
+        if vlan is self._KEEP:
+            vlan = (users.get(name) or {}).get("vlan")
+        elif vlan is not None:
+            try:
+                vlan = int(vlan)
+            except (TypeError, ValueError):
+                raise APIError("VLAN must be a number") from None
+        radiusd.check_user(name, password, vlan)
+        if create is True and name in users:
+            raise APIError(f"user {name} exists (use set)")
+        if create is False and name not in users:
+            raise APIError(f"no user {name!r}")
+        if name not in users and password is None:
+            raise APIError("a new user needs a password")
+        u = dict(users.get(name) or {})
+        if password is not None:
+            u["nt"] = radiusd.nt_hash(password)
+        u["vlan"] = vlan
+        with self.lock:
+            self.store.set_setting("radius_users", {**users, name: u})
+            self.store.event(None, "radius", f"user {name} {'changed' if name in users else 'added'}")
+        return self.api_radius_user_list()
+
+    def api_radius_user_remove(self, name: str) -> dict:
+        users = dict(self.store.get_setting("radius_users") or {})
+        if name not in users:
+            raise APIError(f"no user {name!r}")
+        del users[name]
+        with self.lock:
+            self.store.set_setting("radius_users", users)
+            self.store.event(None, "radius", f"user {name} removed")
+        return self.api_radius_user_list()
 
     def _resync_aps(self) -> None:
         for d in self.store.devices():

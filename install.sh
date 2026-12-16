@@ -22,7 +22,9 @@ W
 done
 install -d /etc/unicli
 [ -e /etc/unicli/config.toml ] || install -m 644 packaging/config.toml /etc/unicli/config.toml
-install -m 644 packaging/unicli.service packaging/unicli-dhcp.service /etc/systemd/system/
+install -m 644 packaging/unicli.service packaging/unicli-dhcp.service packaging/unicli-radius.service \
+    /etc/systemd/system/
 systemctl daemon-reload
 echo "installed. Service mode:   systemctl enable --now unicli"
 echo "           DHCP only:      systemctl enable --now unicli-dhcp"
+echo "           RADIUS server:  apt install freeradius; unicli radius server enable"
