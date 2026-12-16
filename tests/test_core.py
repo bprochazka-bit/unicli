@@ -2933,6 +2933,13 @@ class OmadaControllerModeTest(unittest.TestCase):
     def test_standalone_ap_is_not_invited(self):
         self.assertIsNone(self.announce())
 
+    def test_no_ssids_no_controller_mode(self):
+        from unicli.errors import APIError
+        self.ctl.api_network_set(20, ssids=[], merge=False, name="corp", subnet="10.20.0.1/24")
+        with self.assertRaisesRegex(APIError, "no SSIDs"):
+            self.ctl.api_omada_mode(self.mac, "controller")
+        self.assertFalse(self.drv.controlled.is_controlled(self.mac))
+
     def test_controller_mode(self):
         r = self.ctl.api_omada_mode(self.mac, "controller")
         self.assertEqual(r["mode"], "controller")
