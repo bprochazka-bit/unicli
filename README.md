@@ -44,7 +44,8 @@ sudoedit /etc/unicli/config.toml
 sudo systemctl enable --now unicli   # service mode (skip for on-demand only)
 ```
 
-`install.sh` installs `python3-cryptography`, `python3-paramiko` and
+`install.sh` installs `python3-cryptography`, `python3-paramiko`,
+`python3-lzo` (Omada controller mode: compressed AP reports) and
 `dnsmasq-base` with apt if they are missing. Run it again after you update
 the source.
 

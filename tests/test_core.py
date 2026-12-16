@@ -2611,11 +2611,13 @@ class ECSPControllerTest(unittest.TestCase):
 
     def setUp(self):
         from unicli.drivers.omada_eap import ctlserver
-        self.synced = []
+        self.negotiations, self.configured = [], []
         self.srv = ctlserver.ECSPServer(
             "127.0.0.1", None, None,
             accounts=lambda mac: [("admin", "s3cret")] if mac == self.MAC else [],
-            build_sync=lambda sess: self.synced.append(sess.negotiation) or {"configVersion": 1, "ssid_2G": {}},
+            build_negotiation=lambda sess: self.negotiations.append(sess.negotiation) or {"userAccount": {"x": 1}},
+            build_config=lambda sess: {"ssid_2G": {"radioId": 0, "ssid": []}},
+            on_configured=lambda sess: self.configured.append(sess.config_error),
             discovery_port=0, manage_port=0)
         self.srv.start()
         self.addCleanup(self.srv.stop)
@@ -2633,34 +2635,45 @@ class ECSPControllerTest(unittest.TestCase):
         except socket.timeout:
             return None
 
-    def ap_adopt(self, mac, pw="s3cret"):
-        """The AP side up to the first inform; returns its channel."""
+    def H(self, t, mac=None, **kw):
+        return {"version": "2.3.0", "mac": (mac or self.MAC).upper(), "type": t, "device": "ap", "error": 0, **kw}
+
+    def ap_adopt(self, mac, pw="s3cret", reported=0):
+        """The AP side through INIT_SYNC_RESULT_ACK; returns (channel, refusal or None)."""
         import socket
         import uuid
         from unicli.drivers.omada_eap import ecsp
         ap = ecsp.Channel(socket.create_connection(("127.0.0.1", self.srv.manage_port), timeout=5), None)
         self.addCleanup(ap.close)
-        H = lambda t, **kw: {"version": "2.3.0", "mac": mac.upper(), "type": t, "device": "ap", "error": 0, **kw}
-        ap.send({"header": H(3, seq=0), "body": {}})
+        ap.send({"header": self.H(3, mac, seq=0), "body": {}})
         r = ap.recv()
-        if r["header"].get("type") != 1048576:
-            return ap, r
         sys_key = str(uuid.uuid4())
         pwh = ecsp.password_hash(pw, None, None)
-        ap.send({"header": H(1048577), "body": {"auth": ecsp.legacy_auth("admin", pwh, r["body"]["randomKeyForDeviceVerify"]),
-                                                "randomKeyForSystemVerify": sys_key}})
+        ap.send({"header": self.H(1048577, mac), "body": {
+            "auth": ecsp.legacy_auth("admin", pwh, r["body"]["randomKeyForDeviceVerify"]),
+            "randomKeyForSystemVerify": sys_key}})
         r = ap.recv()
         if r["header"]["error"] != 0:
             return ap, r
         self.assertEqual(r["body"]["auth"], ecsp.legacy_auth("admin", pwh, sys_key))
-        ap.send({"header": H(1048579)})
+        ap.send({"header": self.H(1048579, mac)})
         self.assertEqual(ap.recv()["header"]["type"], 1048585)
-        ap.send({"header": H(1048580), "body": {"configVersion": 0, "deviceInfo": {"model": "EAP670"}}})
+        ap.send({"header": self.H(1048580, mac), "body": {"configVersion": reported, "deviceInfo": {"model": "EAP670"}}})
         r = ap.recv()
-        self.assertEqual((r["header"]["type"], r["body"]["ssid_2G"]), (1048581, {}))
-        ap.send({"header": H(1048582)})
+        self.assertEqual(r["header"]["type"], 1048581)
+        self.assertNotIn("seq", r["header"])
+        self.assertEqual((r["body"]["configVersion"], r["body"]["userAccount"]), (reported, {"x": 1}))
+        ap.send({"header": self.H(1048582, mac)})
         self.assertEqual(ap.recv()["header"]["type"], 1048586)
         return ap, None
+
+    def wait(self, cond):
+        import time
+        for _ in range(200):
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
 
     def test_only_our_ap_is_invited(self):
         r = self.discover(self.MAC)
@@ -2669,37 +2682,55 @@ class ECSPControllerTest(unittest.TestCase):
         self.assertIsNone(self.discover(self.MAC))                 # not again within 30 s
         self.assertIsNone(self.discover("02:00:00:00:fa:99"))      # not ours: never invited
 
-    def test_adopt_inform_and_set(self):
-        import time
+    def test_adopt_config_on_first_inform_then_changes(self):
+        import base64
+        import json as js
+        import threading
+        from unicli.drivers.omada_eap import ecsp
         ap, err = self.ap_adopt(self.MAC)
         self.assertIsNone(err)
-        self.assertEqual(self.synced[0]["deviceInfo"]["model"], "EAP670")
-        ap.send({"header": {"version": "2.3.0", "mac": self.MAC.upper(), "type": 256, "seq": 7, "error": 0},
-                 "body": {"deviceInfo": {"upTime": 10}}})
+        self.assertEqual(self.negotiations[0]["deviceInfo"]["model"], "EAP670")
+        # the first inform, compressed and in two fragments
+        part1 = ecsp.lzo_pack(js.dumps({"deviceInfo": {"upTime": 10}, "clients": [{"mac": "a"}]}).encode())
+        ap.send({"header": self.H(256, seq=7, compress="lzo-2.07", seqNum="3.1", last=False),
+                 "body": {"compressData": base64.b64encode(part1).decode()}})
+        ap.send({"header": self.H(256, seq=8, seqNum="3.2", last=True), "body": {"clients": [{"mac": "b"}]}})
         r = ap.recv()
-        self.assertEqual((r["header"]["type"], r["header"]["seq"]), (512, 7))
-        for _ in range(50):
-            if self.MAC in self.srv.sessions and self.srv.sessions[self.MAC].informs:
-                break
-            time.sleep(0.02)
+        self.assertEqual((r["header"]["type"], r["header"]["seq"]), (512, 8))
+        full = ap.recv()                               # the full configuration follows the first inform
+        self.assertEqual(full["header"]["type"], 4096)
+        self.assertEqual((full["body"]["configVersion"], full["body"]["ssid_2G"]), (1, {"radioId": 0, "ssid": []}))
+        self.assertNotIn("configVersionInc", full["body"])
+        self.assertEqual(full["header"]["seq"], full["body"]["sequenceId"])
+        ap.send({"header": self.H(8192), "body": {"sequenceId": full["body"]["sequenceId"], "errcode": 0,
+                                                  "configVersion": 1}})
+        self.assertTrue(self.wait(lambda: self.configured))
+        self.assertEqual(self.configured, [None])
         sess = self.srv.sessions[self.MAC]
-        self.assertEqual(sess.informs["deviceInfo"]["upTime"], 10)
-        import threading
+        self.assertEqual([c["mac"] for c in sess.informs["clients"]], ["a", "b"])
+        # an incremental change: the version it starts from, plus configVersionInc
         out = {}
         t = threading.Thread(target=lambda: out.update(r=sess.set({"led": {"enable": 0}})))
         t.start()
         req = ap.recv()
-        self.assertEqual((req["header"]["type"], req["body"]["led"], req["body"]["configVersion"]), (4096, {"enable": 0}, 2))
-        ap.send({"header": {"version": "2.3.0", "mac": self.MAC.upper(), "type": 8192, "error": 0},
-                 "body": {"sequenceId": req["body"]["sequenceId"], "errcode": 0, "configVersion": 2}})
+        self.assertEqual((req["body"]["led"], req["body"]["configVersion"], req["body"]["configVersionInc"]),
+                         ({"enable": 0}, 1, 1))
+        ap.send({"header": self.H(8192), "body": {"sequenceId": req["body"]["sequenceId"], "errcode": 0,
+                                                  "configVersion": 2}})
         t.join(5)
-        self.assertEqual(out["r"]["configVersion"], 2)
+        self.assertEqual((out["r"]["configVersion"], sess.config_version), (2, 2))
         ap.close()
-        for _ in range(100):
-            if self.MAC not in self.srv.sessions:
-                break
-            time.sleep(0.02)
-        self.assertNotIn(self.MAC, self.srv.sessions)
+        self.assertTrue(self.wait(lambda: self.MAC not in self.srv.sessions))
+
+    def test_refused_configuration_is_reported(self):
+        ap, _ = self.ap_adopt(self.MAC, reported=7)
+        ap.send({"header": self.H(256, seq=1), "body": {"deviceInfo": {}}})
+        self.assertEqual(ap.recv()["header"]["type"], 512)
+        full = ap.recv()
+        self.assertEqual(full["body"]["configVersion"], 8)        # rebased on what the AP reported
+        ap.send({"header": self.H(8192), "body": {"sequenceId": full["body"]["sequenceId"], "errcode": -1001}})
+        self.assertTrue(self.wait(lambda: self.configured))
+        self.assertIn("-1001", self.configured[0])
 
     def test_strangers_and_wrong_password(self):
         from unicli.drivers.omada_eap import ecsp
@@ -2707,4 +2738,12 @@ class ECSPControllerTest(unittest.TestCase):
             self.ap_adopt("02:00:00:00:fa:99")   # not ours: dropped after its first message
         ap, r = self.ap_adopt(self.MAC, pw="wrong")
         self.assertEqual(r["header"]["error"], -1)
-        self.assertFalse(self.synced)
+        self.assertFalse(self.negotiations)
+
+    def test_lzo_stream(self):
+        from unicli.drivers.omada_eap import ecsp
+        data = b"x" * 70000 + b"y" * 10
+        self.assertEqual(ecsp.lzo_unpack(ecsp.lzo_pack(data)), data)   # two 64 KiB blocks
+        with self.assertRaises(ecsp.ECSPError):
+            ecsp.lzo_unpack(b"\0\0\0\5")
+        self.assertEqual(ecsp.next_config_version(65533), 1)

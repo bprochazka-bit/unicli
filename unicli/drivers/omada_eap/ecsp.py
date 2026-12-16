@@ -330,3 +330,75 @@ def verify(ch: Channel, accounts, dest_ip: str, timeout: float = 15,
                         f"error {res['header'].get('error')})")
     ch.send(message(header(VERIFY_RESULT_ACK, mac, PROTOCOL_VERSION)))
     return Verified(mac, pci, user, pw)
+
+
+# -- informs: compression and fragments ----------------------------------------
+LZO = "lzo-2.07"
+
+
+def lzo_unpack(data: bytes) -> bytes:
+    """TP-Link's LZO stream: blocks of uint32 raw length, uint32 compressed
+    length, LZO1X data. Needs python3-lzo."""
+    try:
+        import lzo
+    except ImportError:
+        raise ECSPError("a compressed message arrived, and python3-lzo is not installed") from None
+    out, i = [], 0
+    while i < len(data):
+        if len(data) - i < 8:
+            raise ECSPError("truncated LZO block header")
+        raw_len, comp_len = struct.unpack(">II", data[i:i + 8])
+        i += 8
+        if raw_len > MAX_FRAME or comp_len > len(data) - i:
+            raise ECSPError("bad LZO block")
+        try:
+            out.append(lzo.decompress(data[i:i + comp_len], False, raw_len))
+        except lzo.error as e:
+            raise ECSPError(f"LZO: {e}") from None
+        i += comp_len
+    return b"".join(out)
+
+
+def lzo_pack(data: bytes, block: int = 65536) -> bytes:
+    import lzo
+    out = []
+    for i in range(0, len(data), block):
+        c = lzo.compress(data[i:i + block], 1, False)
+        out.append(struct.pack(">II", len(data[i:i + block]), len(c)) + c)
+    return b"".join(out)
+
+
+def body_of(msg: dict) -> dict:
+    """A message's body, decompressed if the header says so."""
+    import base64
+    body = msg.get("body")
+    comp = msg["header"].get("compress")
+    if comp:
+        if comp.lower() != LZO or not isinstance(body, dict) or "compressData" not in body:
+            raise ECSPError(f"unsupported compression {comp!r}")
+        try:
+            raw = base64.b64decode(body["compressData"])
+        except ValueError:
+            raise ECSPError("bad base64 in a compressed message") from None
+        return loads(b'{"header":{},"body":' + lzo_unpack(raw) + b"}")["body"]
+    return body if isinstance(body, dict) else {}
+
+
+def deep_merge(a: dict, b: dict) -> dict:
+    """Fragments of one inform: maps merged recursively, lists concatenated."""
+    out = dict(a)
+    for k, v in b.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        elif isinstance(v, list) and isinstance(out.get(k), list):
+            out[k] = out[k] + v
+        else:
+            out[k] = v
+    return out
+
+
+CONFIG_VERSION_WRAP = 65533
+
+
+def next_config_version(v: int) -> int:
+    return v % CONFIG_VERSION_WRAP + 1

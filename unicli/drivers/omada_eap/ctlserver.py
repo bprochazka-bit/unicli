@@ -7,8 +7,14 @@ returns credentials for it, and a manage connection from any other AP is
 dropped after its first message. Adoption replaces the AP's standalone
 configuration, so nothing here happens to an AP by accident.
 
-What the AP is told to run (the initial sync after DEVICE_NEGOTIATION and
-later SET_REQUESTs) comes from the caller: `build_sync(session)`.
+The order, as TP-Link's controller does it: after verification the AP
+reports itself (DEVICE_NEGOTIATION); the controller answers with
+SYSTEM_NEGOTIATION, which carries only the account, time, controller
+settings and inform subscription (`build_negotiation(session)`); the AP
+confirms (INIT_SYNC_RESULT, acknowledged). The configuration itself
+(SSIDs, radios, LAN) goes out as one full SET_REQUEST when the AP's first
+INFORM arrives (`build_config(session)`); later changes are SET_REQUESTs
+with only the changed keys.
 """
 
 from __future__ import annotations
@@ -37,7 +43,10 @@ class Session:
         self.negotiation: dict = {}         # the AP's DEVICE_NEGOTIATION body
         self.informs: dict = {}             # latest INFORM body per section
         self.last_inform = 0.0
-        self.config_version = 0
+        self.config_version = 0             # UniCLI's version of the AP's configuration
+        self.configured = threading.Event()  # the full configuration was accepted
+        self.config_error: str | None = None
+        self._frags: dict = {}
         self._seq = 0
         self._waiting: dict[int, list] = {}  # sequenceId -> [event, response]
         self._lock = threading.Lock()
@@ -53,10 +62,11 @@ class Session:
         m = self.ch.recv()
         if m["header"].get("type") != T.DEVICE_NEGOTIATION:
             raise ecsp.ECSPError(f"expected DEVICE_NEGOTIATION, got {T.name(m['header'].get('type'))}")
-        self.negotiation = m.get("body") or {}
-        body = self.server.build_sync(self)
-        self.config_version = int(body.get("configVersion") or 1)
-        self.ch.send(ecsp.message(self._hdr(T.SYSTEM_NEGOTIATION, seq=m["header"].get("seq")), body))
+        self.negotiation = ecsp.body_of(m)
+        reported = int(self.negotiation.get("configVersion") or 0)
+        body = {"sequenceId": self._next_seq(), "configVersion": reported, **self.server.build_negotiation(self)}
+        self.config_version = ecsp.next_config_version(reported)
+        self.ch.send(ecsp.message(self._hdr(T.SYSTEM_NEGOTIATION), body))
         r = self.ch.recv()
         if r["header"].get("type") != T.INIT_SYNC_RESULT:
             raise ecsp.ECSPError(f"expected INIT_SYNC_RESULT, got {T.name(r['header'].get('type'))}")
@@ -65,25 +75,61 @@ class Session:
                                  f"{r.get('body')}")
         self.ch.send(ecsp.message(self._hdr(ecsp.INIT_SYNC_RESULT_ACK, seq=r["header"].get("seq"))))
 
+    def _next_seq(self) -> int:
+        with self._lock:
+            self._seq += 1
+            return self._seq
+
+    def _inform(self, m: dict) -> dict | None:
+        """The whole inform body once its last fragment is in, else None."""
+        h = m["header"]
+        b = ecsp.body_of(m)
+        if h.get("last") is None and not h.get("seqNum"):
+            return b
+        key = str(h.get("seqNum") or "").split(".")[0] or str(h.get("seq"))
+        merged = ecsp.deep_merge(self._frags.pop(key, {}), b)
+        if h.get("last") is False:
+            self._frags[key] = merged
+            return None
+        return merged
+
+    def _send_full_config(self) -> None:
+        try:
+            body = self.server.build_config(self)
+            r = self._set(body, full=True)
+            log.info("%s: configuration %s in place", self.mac, r.get("configVersion"))
+            self.configured.set()
+        except Exception as e:  # noqa: BLE001 - reported, the session stays up
+            self.config_error = str(e)
+            log.warning("%s: configuration refused: %s", self.mac, e)
+        self.server.on_configured(self)
+
     # -- steady state ------------------------------------------------------------
     def run(self, idle_timeout: float = 600) -> None:
         """Receive until the AP goes away; answers informs, matches SET_RESPONSEs."""
         self.ch.sock.settimeout(idle_timeout)
-        answered_inform = False
+        first = True
         try:
             while True:
                 m = self.ch.recv()
-                h, b = m["header"], m.get("body") or {}
+                h = m["header"]
                 t = h.get("type")
                 if t == T.INFORM_REQUEST:
-                    self.informs.update(b if isinstance(b, dict) else {"data": b})
-                    self.last_inform = time.time()
-                    if not answered_inform:
+                    b = self._inform(m)
+                    if b is None:
+                        continue
+                    if b.get("needReply", 1) != 0:
                         self.ch.send(ecsp.message(ecsp.header(T.INFORM_RESPONSE, self.mac, h.get("version"),
                                                               seq=h.get("seq"))))
-                        answered_inform = True
+                    self.informs.update(b)
+                    self.last_inform = time.time()
+                    if first:  # the configuration goes out with the first inform, as TP-Link's does
+                        first = False
+                        threading.Thread(target=self._send_full_config, daemon=True,
+                                         name=f"ecsp-cfg-{self.mac}").start()
                     self.server.on_inform(self, b)
                 elif t == T.SET_RESPONSE:
+                    b = ecsp.body_of(m)
                     w = self._waiting.get(b.get("sequenceId"))
                     if w:
                         w[1] = m
@@ -96,12 +142,19 @@ class Session:
             self.close()
 
     def set(self, keys: dict, timeout: float = SET_TIMEOUT) -> dict:
-        """Send configuration keys; returns the SET_RESPONSE body."""
+        """Change some configuration keys; returns the SET_RESPONSE body."""
+        return self._set(keys, False, timeout)
+
+    def _set(self, keys: dict, full: bool, timeout: float = SET_TIMEOUT) -> dict:
+        """A full SET carries the current configVersion; an incremental one
+        the version it starts from and configVersionInc 1, which moves the
+        version on by one."""
+        seq = self._next_seq()
         with self._lock:
-            self._seq += 1
-            seq = self._seq
-            self.config_version += 1
-            body = {**keys, "sequenceId": seq, "configVersion": self.config_version}
+            body = {"sequenceId": seq, "configVersion": self.config_version, **keys}
+            if not full:
+                body["configVersionInc"] = 1
+                self.config_version = ecsp.next_config_version(self.config_version)
             ev = threading.Event()
             self._waiting[seq] = [ev, None]
         try:
@@ -126,13 +179,16 @@ class Session:
 
 
 class ECSPServer:
-    def __init__(self, bind_ip: str, chain: str | None, key: str | None, accounts, build_sync,
-                 on_session=None, on_inform=None, on_close=None, on_discovery=None,
+    def __init__(self, bind_ip: str, chain: str | None, key: str | None, accounts, build_negotiation,
+                 build_config, on_session=None, on_inform=None, on_close=None, on_discovery=None,
+                 on_configured=None,
                  discovery_port: int = ecsp.DISCOVERY_PORT, manage_port: int = ecsp.MANAGE_PORT):
         self.bind_ip = bind_ip
         self.tls = ecsp.server_context(chain, key) if chain and key else None
         self.accounts = accounts            # mac -> [(user, password)] or [] if not ours
-        self.build_sync = build_sync        # Session -> SYSTEM_NEGOTIATION body
+        self.build_negotiation = build_negotiation  # Session -> SYSTEM_NEGOTIATION keys
+        self.build_config = build_config            # Session -> keys of the full configuration SET
+        self.on_configured = on_configured or (lambda s: None)
         self.on_session = on_session or (lambda s: None)
         self.on_inform = on_inform or (lambda s, b: None)
         self.on_close = on_close or (lambda s: None)

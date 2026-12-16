@@ -4,8 +4,8 @@ set -eu
 cd "$(dirname "$0")"
 PREFIX=/opt/unicli
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
-python3 -c 'import cryptography, paramiko' 2>/dev/null || \
-    apt-get install -y python3-cryptography python3-paramiko
+python3 -c 'import cryptography, paramiko, lzo' 2>/dev/null || \
+    apt-get install -y python3-cryptography python3-paramiko python3-lzo
 command -v dnsmasq >/dev/null || apt-get install -y dnsmasq-base
 install -d $PREFIX
 rm -rf $PREFIX/unicli
