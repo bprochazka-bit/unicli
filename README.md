@@ -338,8 +338,20 @@ clear message, before changing anything, if the switch's pages differ.
 **RTLPlayground switches** (cheap RTL8372/RTL8373 2.5G switches flashed
 with the open RTLPlayground firmware): `unicli adopt SWITCH-IP --driver
 rtlplayground` (the factory password 1234 is tried; give another with
-`-p`). Adopting imports the switch's state, so the only change is its
-password, which becomes the site's device password. UniCLI sets the
+`-p`). Adopting imports the switch's state, so the only change is the
+login. Firmware with signed requests (it answers `GET /auth`) gets an API
+key of its own: UniCLI sets a random 256-bit key over the password login,
+then signs every request with it (keyed BLAKE2s with a counter, so a
+request seen on the network cannot be replayed) and switches password
+login off. From then on no password or session cookie crosses the network,
+and the switch's startup configuration holds no password; `unicli show`
+says `login API key (signed requests)`. Switches already adopted move to a
+key at the next poll after their firmware is upgraded. If the switch loses
+its key (factory reset by its button, `apikey off` on its console), UniCLI
+logs in with a password again and gives it a new key; a key UniCLI does not
+know is reported, not overwritten. A signed firmware upgrade takes about
+three minutes, as the switch hashes the image while writing it. With older
+firmware the password becomes the site's device password. UniCLI sets the
 hostname, management address and VLAN, VLANs, PVIDs, port names, enable
 and speed, isolation, LACP LAGs, one mirror, STP, LLDP, jumbo frames
 (the firmware's default; off limits every port to 1536-byte frames), NTP

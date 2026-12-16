@@ -2091,8 +2091,10 @@ class FakeRTLPSwitch:
 
     MAC = "02:00:00:00:f8:01"
 
-    def __init__(self):
+    def __init__(self, signed=False):
         self.pw = "1234"
+        self.signed = signed  # firmware with signed requests (GET /auth)
+        self.apikey, self.password_login = None, True
         self.hostname = "RTLPlayground-00f801"
         self.dhcp, self.ip = True, "10.0.0.40"
         self.vlans = {1: ["", set(range(1, 10)), set()]}
@@ -2114,7 +2116,18 @@ class FakeRTLPSwitch:
         self.sent.append(line)
         w = line.split()
         ok = True
-        if w[0] == "hostname":
+        if w[0] == "apikey" and self.signed:
+            if w[1:] == ["off"]:
+                self.apikey, self.password_login = None, True
+            elif w[1:] == ["password", "off"] and self.apikey:
+                self.password_login = False
+            elif w[1:] == ["password", "on"]:
+                self.password_login = True
+            elif len(w) == 2 and len(w[1]) == 64:
+                self.apikey = w[1]
+            else:
+                ok = False
+        elif w[0] == "hostname":
             self.hostname = w[1]
         elif w[0] == "passwd":
             self.pw = w[1]
@@ -2219,20 +2232,42 @@ class FakeRTLPSwitch:
 
 
 class FakeRTLPClient:
-    def __init__(self, sw, host, password):
+    def __init__(self, sw, host, password, key=None):
         import threading
         self.sw, self.host, self.password = sw, host, password
-        self.cookie, self.lock = None, threading.Lock()
+        self.key = bytes.fromhex(key) if key else None
+        self.cookie, self.epoch, self.lock = None, None, threading.Lock()
+        self.sw.clients.append(self)
+
+    @property
+    def logged_in(self):
+        return bool(self.epoch if self.key else self.cookie)
+
+    def auth_info(self):
+        if not self.sw.signed:
+            return None
+        return {"epoch": "00", "counter": "00000000", "key": bool(self.sw.apikey),
+                "password": self.sw.password_login}
 
     def login(self):
         from unicli.drivers.rtlplayground.client import AuthError
-        if self.password != self.sw.pw:
+        if self.key:
+            if not self.sw.apikey:
+                raise AuthError("the switch has no API key")
+            self.epoch = "00"
+            return
+        if self.password != self.sw.pw or not self.sw.password_login:
             raise AuthError("login refused")
         self.cookie = "1"
 
     def _check(self):
         from unicli.drivers.rtlplayground.client import AuthError
-        if not self.cookie or self.password != self.sw.pw:
+        if not self.logged_in:  # as the real client: logs in first
+            self.login()
+        if self.key:
+            if not self.epoch or self.key.hex() != self.sw.apikey:
+                raise AuthError("bad signature")
+        elif not self.cookie or self.password != self.sw.pw or not self.sw.password_login:
             raise AuthError("not logged in")
 
     def get(self, path):
@@ -2253,7 +2288,9 @@ class FakeRTLPClient:
 
 
 class RTLPlaygroundTest(unittest.TestCase):
+    """Firmware without signed requests: password login."""
     from unicli.errors import APIError
+    SIGNED = False
 
     def setUp(self):
         import tempfile
@@ -2270,9 +2307,10 @@ class RTLPlaygroundTest(unittest.TestCase):
         base.run_in_thread = lambda fn, *a: fn(*a)
         self.addCleanup(setattr, base, "run_in_thread", orig)
         self.ctl = ctl = Controller(st, self.store)
-        self.sw = FakeRTLPSwitch()
+        self.sw = FakeRTLPSwitch(signed=self.SIGNED)
+        self.sw.clients = []
         self.drv = ctl.drivers["rtlplayground"]
-        self.drv.connect = lambda host, pw: FakeRTLPClient(self.sw, host, pw)
+        self.drv.connect = lambda host, pw, key=None: FakeRTLPClient(self.sw, host, pw, key)
         self.home = 1
         ctl.port_toward_controller = lambda mac: self.home
         self.mac = ctl.api_adopt("10.0.0.40", driver="rtlplayground")["mac"]
@@ -2392,3 +2430,52 @@ class RTLPlaygroundTest(unittest.TestCase):
         self.assertEqual(self.sw.sent[-1], "factory-reset")
         self.assertEqual(r, {"mac": self.mac, "removed": True, "reset": True})
         self.assertIsNone(self.store.get_device(self.mac))
+
+
+class RTLPlaygroundKeyTest(RTLPlaygroundTest):
+    """Firmware with signed requests: UniCLI gives the switch a key of its own."""
+    SIGNED = True
+
+    def test_adopt_changes_only_the_password(self):
+        key = self.dev()["authkey"]
+        self.assertRegex(key or "", r"^[0-9a-f]{64}$")
+        self.assertEqual((self.sw.apikey, self.sw.password_login), (key, False))
+        self.assertEqual(self.sw.pw, "1234")  # no password is sent at all
+        self.assertFalse([x for x in self.sw.sent if x.startswith("passwd")])
+        self.assertEqual([x for x in self.sw.sent if not x.startswith("apikey")], [])
+        self.assertTrue(self.ctl.api_device(self.mac)["in_sync"])
+        self.assertFalse([x for x in self.sw.startup.split("\n") if x.startswith(("passwd", "apikey"))])
+        self.assertEqual(self.ctl.api_device(self.mac)["login"], "API key (signed requests)")
+        self.assertNotIn(key, json.dumps(self.ctl.api_device(self.mac)))
+        # every request after the key was set is signed
+        self.assertTrue(all(c.key for c in self.sw.clients[-1:]))
+
+    def test_drift_and_password_recovery(self):
+        # reset by hand (the key is gone, the factory password is back): UniCLI
+        # logs in with the password and gives the switch a new key
+        old = self.dev()["authkey"]
+        self.sw.apikey, self.sw.password_login, self.sw.pw = None, True, "1234"
+        self.drv._job(self.mac, False)
+        new = self.dev()["authkey"]
+        self.assertTrue(new and new != old)
+        self.assertEqual((self.sw.apikey, self.sw.password_login), (new, False))
+        # a key UniCLI does not know (replaced by someone else): refused, not overwritten
+        self.sw.apikey = "ab" * 32
+        self.drv._clients.clear()
+        with self.assertRaisesRegex(self.APIError, "refuses UniCLI's API key"):
+            self.drv._read(self.dev())
+        self.assertEqual(self.sw.apikey, "ab" * 32)
+
+    def test_upgrade_to_signed_firmware(self):
+        # adopted with old firmware, then upgraded: the next poll moves it to a key
+        self.ctl.api_forget(self.mac)
+        self.sw.signed, self.sw.apikey, self.sw.password_login = False, None, True
+        self.mac = self.ctl.api_adopt("10.0.0.40", driver="rtlplayground")["mac"]
+        self.assertIsNone(self.dev()["authkey"])
+        self.sw.signed = True
+        self.drv._job(self.mac, False)
+        self.assertEqual(self.sw.apikey, self.dev()["authkey"])
+        self.assertFalse(self.sw.password_login)
+        self.store.upsert_device(self.mac, cfgversion=None)
+        self.drv._job(self.mac, True)
+        self.assertFalse([x for x in self.sw.startup.split("\n") if x.startswith("passwd")])

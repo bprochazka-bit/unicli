@@ -785,6 +785,8 @@ def cmd_show(app: App):
         print(f"{'uplink':20} {u}")
     if d.get("provision_error"):
         print(f"{'provision_error':20} {d['provision_error']}")
+    if d.get("login"):  # how UniCLI logs in, where a driver has more than one way
+        print(f"{'login':20} {d['login']}")
     if d.get("capabilities"):
         print(f"{'capabilities':20} {' '.join(d['capabilities'])}")
     radios = d.get("radios") or []
@@ -988,7 +990,7 @@ def cmd_upgrade(app: App):
     f = os.path.abspath(app.a.file) if app.a.file else None
     r = app.be.call("upgrade", device=app.a.device, url=app.a.url, file=f, sha256=app.a.sha256)
     app.note("the device downloads and flashes the firmware, then reboots (several minutes)")
-    app.finish(r, "upgrade")
+    app.finish(r, "upgrade", max(app.a.timeout, 600))
 
 
 def _apply(app: App, r: dict, what: str):

@@ -16,8 +16,14 @@ configuration and reads both back.  If the switch's running state later
 drifts from the configuration, it is applied again.
 
 Adoption imports the switch's current state as its desired configuration,
-so adopting changes nothing but the login: the switch's password becomes
-the site's device password (as UniFi devices get the site's SSH login).
+so adopting changes nothing but the login. With firmware that has signed
+requests (GET /auth answers), UniCLI gives the switch an API key of its own
+(stored in the device's authkey), signs every request with it from then
+on, and switches password login off: no password or session cookie
+crosses the network again, and the startup configuration carries no
+password. The key itself crosses the network once, when it is set, over
+the password login. With older firmware the switch's password becomes the
+site's device password (as UniFi devices get the site's SSH login).
 
 Lock-out guard: the port that leads to the controller keeps the management
 VLAN as it carries it now.  If UniCLI does not know which port that is, no
@@ -36,6 +42,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import time
 
 from ... import devcfg
@@ -110,14 +117,14 @@ class RTLPlaygroundDriver(PushDriver):
     # ------------------------------------------------------------------
     # connection
     # ------------------------------------------------------------------
-    def connect(self, host: str, password: str) -> RTLPlayground:
-        return RTLPlayground(host, password)
+    def connect(self, host: str, password: str, key: str | None = None) -> RTLPlayground:
+        return RTLPlayground(host, password, key=key)
 
     def client(self, dev: dict) -> RTLPlayground:
-        key = (dev["ip"], dev["adopt_pass"])
+        ident = (dev["ip"], dev["adopt_pass"], dev.get("authkey"))
         c = self._clients.get(dev["mac"])
-        if c is None or c[0] != key:
-            c = (key, self.connect(*key))
+        if c is None or c[0] != ident:
+            c = (ident, self.connect(*ident))
             self._clients[dev["mac"]] = c
         return c[1]
 
@@ -128,20 +135,31 @@ class RTLPlaygroundDriver(PushDriver):
         return list(dict.fromkeys(p for p in (dev.get("adopt_pass"), site, FACTORY_PASSWORD) if p))
 
     def _login(self, dev: dict, fresh: bool = False) -> RTLPlayground:
-        """A logged-in client, recovering a password that changed."""
+        """A logged-in client, recovering a password that changed or a key
+        the switch lost."""
         c = self.client(dev)
         if fresh:
-            c.cookie = None
+            c.cookie = c.epoch = None
         try:
             with c.lock:
-                if not c.cookie:
+                if not c.logged_in:
                     c.login()
             return c
         except AuthError:
             pass
+        if c.key:
+            info = c.auth_info()
+            if info and info.get("key"):
+                raise APIError(f"{dev['ip']}: the switch refuses UniCLI's API key (was it replaced?)")
+            # reset by its button, or "apikey off" by hand: in with a password,
+            # and the next poll gives it a key again
+            with self.ctl.lock:
+                self.store.upsert_device(dev["mac"], authkey=None)
+                self.store.event(dev["mac"], "login", "the switch has lost its API key; logging in with a password")
+            dev = {**dev, "authkey": None}
         for pw in self._passwords(dev):
-            if pw == c.password:
-                continue
+            if pw == c.password and not c.key:
+                continue  # just refused
             alt = self.connect(dev["ip"], pw)
             try:
                 alt.login()
@@ -149,7 +167,7 @@ class RTLPlaygroundDriver(PushDriver):
                 continue
             with self.ctl.lock:
                 self.store.upsert_device(dev["mac"], adopt_pass=pw)
-            self._clients[dev["mac"]] = ((dev["ip"], pw), alt)
+            self._clients[dev["mac"]] = ((dev["ip"], pw, None), alt)
             return alt
         raise APIError(f"{dev['ip']}: the switch refuses every password UniCLI knows for it")
 
@@ -208,13 +226,47 @@ class RTLPlaygroundDriver(PushDriver):
         c = self._login(dev)
         try:
             return c, self.read(c)
-        except AuthError:  # the password changed under the session
+        except AuthError:  # the password or key changed under the client
             c = self._login(dev, fresh=True)
-            return c, self.read(c)
+            try:
+                return c, self.read(c)
+            except AuthError:
+                if c.key:
+                    raise APIError(f"{dev['ip']}: the switch refuses UniCLI's API key (was it replaced?)") from None
+                raise
+
+    def _secure(self, dev: dict, c: RTLPlayground) -> RTLPlayground:
+        """Give the switch an API key of UniCLI's own and switch password
+        login off, if the firmware has signed requests; c is logged in with
+        the password. Returns the client to use from now on."""
+        if c.key:
+            return c
+        info = c.auth_info()
+        if not info:
+            return c  # firmware without signed requests
+        key = secrets.token_hex(32)
+        c.cmd("apikey " + key)
+        k = self.connect(dev["ip"], c.password, key)
+        try:
+            k.get("/information.json")
+            k.cmd("apikey password off")
+        except RTLPError as e:
+            try:
+                c.cmd("apikey off")
+            except RTLPError:
+                pass
+            raise APIError(f"the switch did not take signed requests: {e}") from None
+        with self.ctl.lock:
+            self.store.upsert_device(dev["mac"], authkey=key)
+            self.store.event(dev["mac"], "login", "UniCLI signs its requests with a key of the switch's own now; "
+                                                  "password login is off")
+        cur = self.store.get_device(dev["mac"]) or dev
+        self._clients[dev["mac"]] = ((cur["ip"], cur["adopt_pass"], key), k)
+        return k
 
     def poll(self, dev: dict) -> tuple[dict, dict]:
         try:
-            _, raw = self._read(dev)
+            c, raw = self._read(dev)
         except RTLPError as e:
             if isinstance(e, AuthError):
                 raise
@@ -222,12 +274,19 @@ class RTLPlaygroundDriver(PushDriver):
             if not ip or ip == dev["ip"]:
                 raise
             dev = {**dev, "ip": ip}
-            _, raw = self._read(dev)
+            c, raw = self._read(dev)
             with self.ctl.lock:
                 self.store.event(dev["mac"], "network", f"found at {ip}")
         inf = raw["info"]
         if inf.get("mac_address", "").lower() != dev["mac"]:
             raise APIError(f"{dev['ip']} is now another device ({inf.get('mac_address')})")
+        if not c.key:
+            try:
+                if self._secure(dev, c).key:
+                    dev = self.store.get_device(dev["mac"])
+            except (RTLPError, APIError) as e:
+                with self.ctl.lock:
+                    self.store.event(dev["mac"], "login", f"could not give the switch an API key: {e}")
         fields = {"ip": dev["ip"], "version": inf.get("sw_ver"), "hostname": inf.get("hostname")}
         want = self.desired_version(dev)
         if want and dev.get("cfgversion") == want and not self.quiet(dev):
@@ -247,6 +306,7 @@ class RTLPlaygroundDriver(PushDriver):
                 "temperature": float(temp.group(1)) if temp else None,
                 "hardware": inf.get("hw_ver"), "pcb": inf.get("pcb_ver"), "firmware_built": inf.get("build_date"),
                 "sfp": inf.get("sfp_slot_0") or None, "address": inf.get("ip_source"),
+                "login": "API key (signed requests)" if dev.get("authkey") else "password",
                 "lldp_enabled": bool(self.raw(dev).get("lldp", {}).get("on")),
                 # neighbours, in the shape of the UniFi LLDP table
                 "lldp": [{"local_port_idx": n["port"], "chassis_id": n["chassis"], "port_id": n["port_id"],
@@ -397,9 +457,12 @@ class RTLPlaygroundDriver(PushDriver):
     # ------------------------------------------------------------------
     # the plan: what the switch should run
     # ------------------------------------------------------------------
-    def password(self, dev: dict) -> str:
+    def password(self, dev: dict) -> str | None:
         """The login the switch should have: the site's device password if
-        the firmware can take it, else the one it has."""
+        the firmware can take it, else the one it has; None with an API key,
+        where password login is off and no password is sent at all."""
+        if dev.get("authkey"):
+            return None
         site = self.ctl.device_creds().get("password") or ""
         return site if _PW_RE.match(site) else dev.get("adopt_pass") or FACTORY_PASSWORD
 
@@ -472,9 +535,9 @@ class RTLPlaygroundDriver(PushDriver):
             out = [f"port {p} {SPEED_WORD[int(mb)]} {dup}"]
         return out + ([] if enabled else [f"port {p} off"])
 
-    def render(self, plan: dict, password: str) -> list[str]:
+    def render(self, plan: dict, password: str | None) -> list[str]:
         """The startup configuration, in the order the switch runs it."""
-        ln = [f"hostname {plan['hostname']}", f"passwd {password}"]
+        ln = [f"hostname {plan['hostname']}"] + ([f"passwd {password}"] if password else [])
         net = plan["network"]
         if net["mode"] == "dhcp":
             ln.append("ip dhcp")
@@ -693,7 +756,7 @@ class RTLPlaygroundDriver(PushDriver):
             if not self.state(raw)["ingress"]:
                 # older firmware does not report the ingress filters: always sent
                 c.cmd(self._ingress_cmd(plan))
-            if pw != c.password:
+            if pw and pw != c.password:
                 c.cmd(f"passwd {pw}")
                 # logins made with the old password end here
                 c.password = pw
@@ -701,7 +764,7 @@ class RTLPlaygroundDriver(PushDriver):
                 with self.ctl.lock:
                     self.store.upsert_device(dev["mac"], adopt_pass=pw)
                     self.store.event(dev["mac"], "login", "the switch's password is now the site's device password")
-                self._clients[dev["mac"]] = ((dev["ip"], pw), c)
+                self._clients[dev["mac"]] = ((dev["ip"], pw, None), c)
             text = "\n".join(lines) + "\n"
             if c.config().strip() != text.strip():
                 c.put_config(text)
@@ -747,7 +810,7 @@ class RTLPlaygroundDriver(PushDriver):
             ip = target or self._find_ip(mac)
             if not ip:
                 continue
-            probe = self.connect(ip, c.password)
+            probe = self.connect(ip, c.password, c.key.hex() if c.key else None)
             try:
                 inf = probe.get("/information.json")
             except RTLPError:
@@ -806,10 +869,16 @@ class RTLPlaygroundDriver(PushDriver):
             self.store.event(mac, "adopted", f"{model} at {host} (firmware {inf.get('sw_ver')}); its configuration "
                                              f"was imported")
             self.ctl.cond.notify_all()
-        self._clients[mac] = ((host, c.password), c)
+        self._clients[mac] = ((host, c.password, None), c)
+        try:
+            c = self._secure(dev, c)
+        except (RTLPError, APIError) as e:
+            with self.ctl.lock:
+                self.store.event(mac, "login", f"could not give the switch an API key: {e}")
         self.changed(mac)
-        return {"mac": mac, "note": "the switch's configuration was imported; only its password changes "
-                                    "(to the site's device password)"}
+        return {"mac": mac, "note": "the switch's configuration was imported; " + (
+            "UniCLI signs its requests with a key of the switch's own and password login is off" if c.key
+            else "only its password changes (to the site's device password)")}
 
     # ------------------------------------------------------------------
     # commands
@@ -852,9 +921,11 @@ class RTLPlaygroundDriver(PushDriver):
                 what = "reboot"
             elif a == "upgrade":
                 data = self._image(dev, cmd)
-                self._quiet_until[dev["mac"]] = time.time() + 120
+                # signed, the switch hashes the image as it writes it: about three minutes
+                self._quiet_until[dev["mac"]] = time.time() + (300 if c.key else 120)
                 c.upload(data)
-                what = "firmware image sent; the switch writes it and restarts (about a minute)"
+                self._quiet_until[dev["mac"]] = time.time() + 120
+                what = "firmware image sent; the switch wrote it and restarts"
             elif a == "reset":
                 try:
                     c.cmd("factory-reset")
