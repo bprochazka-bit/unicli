@@ -556,6 +556,42 @@ Tested on an EAP670 from 1.0.9 through 1.1.1 and 1.3.6 to 1.3.13, the
 path TP-Link's release notes require (1.3.6 cannot be skipped and cannot
 be downgraded from); the SSID settings came through each step unchanged.
 
+#### Omada controller mode (in development)
+
+Instead of editing an EAP's standalone settings, UniCLI can adopt it the
+way TP-Link's Omada controller does and send it its whole configuration.
+That brings what standalone mode lacks: `wpa3-enterprise` only (CCMP-128,
+PMF required), `--radius-vlan optional`, `--mac-auth`, per-SSID
+`--isolation`, and every server of the RADIUS profile.
+
+```
+# /etc/unicli/unicli.toml
+omada_controller = true
+omada_cert_dir = "/etc/unicli/omada"   # controller-chain.pem, controller-key.pem
+
+unicli omada-mode EAP670-… controller --yes
+unicli omada-mode EAP670-… standalone --yes   # releases it: it resets to factory settings
+```
+
+The access points accept only a controller certificate chain signed by
+TP-Link's CA; UniCLI does not ship one. `omada_cert_dir` must hold one you
+are entitled to use (as TP-Link's own controller software installs it).
+
+Only access points switched to controller mode are invited (UDP 29810);
+they connect back over TLS (TCP 29814), prove they know the AP's login
+and check UniCLI's, then take the configuration. **Adoption resets the
+access point's own settings**: from then on it runs only what UniCLI sends,
+and its local login is a random one UniCLI keeps for it. Any change to
+the site networks or RADIUS profiles sends the whole configuration again
+(radios restart, clients reconnect). Status, clients and their VLANs come
+from the reports the access point sends every few seconds. Locate, reboot
+and upgrade are not available in controller mode yet. `wpa3` personal
+(SAE only) and `--radius-vlan required` have no setting on these access
+points and are refused.
+
+Built from TP-Link's protocol (Omada Network Application 6.4) and tested
+against a simulated access point; adoption of a real EAP670 is the next step.
+
 ### RADIUS (WPA-Enterprise)
 
 An enterprise SSID has no passphrase. The access points send each client

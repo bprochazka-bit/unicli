@@ -1,0 +1,229 @@
+"""Omada access points in controller mode: UniCLI adopts them the way
+TP-Link's controller does (ECSP, see ctlserver.py) and sends them their
+whole configuration, instead of editing their standalone web settings.
+
+Only access points switched to controller mode (`unicli omada-mode DEVICE
+controller`) are invited; every other Omada device on the network is left
+alone. Adoption resets the access point's own settings: from then on it
+runs only what UniCLI sends (the SSIDs of the site networks, with RADIUS,
+RADIUS-assigned VLANs and MAC authentication), and its local login is the
+one UniCLI keeps for it.
+
+Needs settings omada_controller = true and the controller certificate
+chain and key in omada_cert_dir (controller-chain.pem, controller-key.pem):
+the access points accept only a chain signed by TP-Link's CA.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import secrets
+import threading
+import time
+
+from ...errors import APIError
+from . import ctlconfig, ctlserver, ecsp
+
+log = logging.getLogger("unicli")
+
+MODE_KEY = "eap_mode:{}"        # "controller" or absent
+ACCOUNT_KEY = "eap_ctl_account:{}"  # the login UniCLI gives an adopted AP
+SECRET_WORDS = ("key", "pwd", "password", "psk", "secret")
+
+
+def _scrub(o):
+    """Inform data without anything that looks like a secret."""
+    if isinstance(o, dict):
+        return {k: ("(set)" if any(w in k.lower() for w in SECRET_WORDS) and v else _scrub(v)) for k, v in o.items()}
+    if isinstance(o, list):
+        return [_scrub(x) for x in o]
+    return o
+
+
+class Controlled:
+    """The controller-mode side of the Omada EAP driver."""
+    PORTS = (ecsp.DISCOVERY_PORT, ecsp.MANAGE_PORT)
+
+    def __init__(self, drv):
+        self.drv = drv
+        self.ctl, self.store, self.s = drv.ctl, drv.store, drv.s
+        self.server: ctlserver.ECSPServer | None = None
+        self._applied: dict[str, dict] = {}   # mac -> configuration the AP accepted
+        self._lock = threading.Lock()
+
+    # -- which APs ---------------------------------------------------------------
+    def is_controlled(self, dev_or_mac) -> bool:
+        mac = dev_or_mac if isinstance(dev_or_mac, str) else dev_or_mac["mac"]
+        return self.store.get_setting(MODE_KEY.format(mac)) == "controller"
+
+    def account(self, mac: str) -> tuple[str, str]:
+        a = self.store.get_setting(ACCOUNT_KEY.format(mac))
+        if not a:
+            a = {"user": "admin", "password": secrets.token_urlsafe(18)}
+            self.store.set_setting(ACCOUNT_KEY.format(mac), a)
+        return a["user"], a["password"]
+
+    def accounts(self, mac: str) -> list[tuple[str, str]]:
+        """The logins an AP of ours may have: the one UniCLI gave it, its
+        standalone login, the factory one. [] for an AP that is not ours."""
+        mac = mac.lower()
+        dev = self.store.get_device(mac)
+        if not dev or dev.get("driver") != self.drv.name or dev["state"] != "adopted" or not self.is_controlled(mac):
+            return []
+        out = [self.account(mac)]
+        for a in ((dev.get("adopt_user"), dev.get("adopt_pass")), ("admin", "admin")):
+            if a[0] and a not in out:
+                out.append(a)
+        return out
+
+    def controller_id(self) -> str:
+        cid = self.store.get_setting("omada_controller_id")
+        if not cid:
+            cid = secrets.token_hex(16)
+            self.store.set_setting("omada_controller_id", cid)
+        return cid
+
+    # -- service ---------------------------------------------------------------
+    def start(self) -> list[str]:
+        if not self.s.omada_controller:
+            return []
+        d = self.s.omada_cert_dir
+        chain, key = os.path.join(d, "controller-chain.pem"), os.path.join(d, "controller-key.pem")
+        if not (os.path.exists(chain) and os.path.exists(key)):
+            return [f"omada_controller: no {chain} and {key}; Omada controller mode disabled"]
+        try:
+            self.server = ctlserver.ECSPServer(
+                self.s.resolved_inform_host(), chain, key, self.accounts,
+                build_negotiation=lambda sess: ctlconfig.negotiation(self.controller_id(), self.account(sess.mac)),
+                build_config=self._initial_config, on_session=self._on_session,
+                on_configured=self._on_configured, on_close=self._on_close,
+                discovery_port=self.PORTS[0], manage_port=self.PORTS[1])
+            self.server.start()
+        except (OSError, RuntimeError, ValueError) as e:
+            self.server = None
+            return [f"Omada controller mode disabled: {e}"]
+        log.info("Omada controller listening on %s (discovery %d, management %d)", self.server.bind_ip,
+                 self.server.discovery_port, self.server.manage_port)
+        return []
+
+    def stop(self) -> None:
+        if self.server:
+            self.server.stop()
+
+    def session(self, mac: str) -> ctlserver.Session | None:
+        return self.server.sessions.get(mac) if self.server else None
+
+    # -- configuration -------------------------------------------------------------
+    def config(self, dev: dict, negotiation: dict) -> dict:
+        def profile(name):
+            p = self.ctl.radius_profile(name, dev)
+            if not p:
+                raise APIError(f"no RADIUS profile {name!r}")
+            return p
+        return ctlconfig.full_config(self.ctl.networks(), profile, self.controller_id(),
+                                     self.account(dev["mac"]), negotiation)
+
+    def _initial_config(self, sess: ctlserver.Session) -> dict:
+        dev = self.store.get_device(sess.mac)
+        cfg = self.config(dev, sess.negotiation)
+        sess.pending = cfg
+        return cfg
+
+    def _on_session(self, sess: ctlserver.Session) -> None:
+        with self.ctl.lock:
+            self.store.event(sess.mac, "connected", f"adopted over ECSP from {sess.ch.peer[0] if sess.ch.peer else '?'}")
+            self.ctl.cond.notify_all()
+
+    def _on_configured(self, sess: ctlserver.Session) -> None:
+        dev = self.store.get_device(sess.mac)
+        with self.ctl.lock:
+            if sess.config_error:
+                self.store.upsert_device(sess.mac, provision_error=sess.config_error)
+                self.store.event(sess.mac, "provision_failed", sess.config_error)
+            else:
+                self._applied[sess.mac] = sess.pending
+                self.store.upsert_device(sess.mac, cfgversion=self.drv.desired_version(dev),
+                                         provisioned_at=time.time(), provision_error=None)
+                self.store.event(sess.mac, "provisioned", f"configuration {sess.config_version} in place")
+            self.ctl.cond.notify_all()
+
+    def _on_close(self, sess: ctlserver.Session) -> None:
+        self._applied.pop(sess.mac, None)
+
+    def apply(self, dev: dict) -> None:
+        """Send the configuration again if the site networks changed. The
+        AP gets all of it (as TP-Link's controller does when it
+        re-provisions); its version moves on by one."""
+        sess = self.session(dev["mac"])
+        if not sess:
+            raise APIError("waiting for the access point to connect")
+        if not sess.configured.wait(60):
+            raise APIError(sess.config_error or "the access point has not taken its first configuration")
+        cfg = self.config(dev, sess.negotiation)
+        if self._applied.get(dev["mac"]) == cfg:
+            return
+        sess.push_full(cfg)
+        self._applied[dev["mac"]] = cfg
+
+    # -- status -------------------------------------------------------------------
+    def poll(self, dev: dict) -> tuple[dict, dict]:
+        sess = self.session(dev["mac"])
+        if not sess or not sess.informs:
+            raise APIError("not connected (controller mode)")
+        d = sess.informs.get("deviceInfo") or {}
+        raw = {"ecsp": _scrub(sess.informs), "last_inform": sess.last_inform}
+        fields = {"version": d.get("firmwareVersion"), "model": d.get("model"), "model_display": d.get("model"),
+                  "hostname": d.get("name")}
+        if d.get("ip"):
+            fields["ip"] = d["ip"]
+        return raw, {k: v for k, v in fields.items() if v}
+
+    @staticmethod
+    def info(raw: dict) -> dict:
+        e = raw["ecsp"]
+        d = e.get("deviceInfo") or {}
+        return {"hostname": d.get("name"), "uptime": d.get("upTime"), "cpu": d.get("cpuUti"),
+                "mem": d.get("memUti"), "netmask": d.get("mask"), "mode": "controller",
+                "ssids": sorted({c["ssid"] for c in e.get("clients") or [] if c.get("ssid")}),
+                "wifi_clients": len(e.get("clients") or [])}
+
+    @staticmethod
+    def clients(raw: dict) -> list[dict]:
+        out = []
+        for c in raw["ecsp"].get("clients") or []:
+            if c.get("mac"):
+                out.append({"mac": c["mac"].replace("-", ":").lower(), "ip": c.get("ip") or None, "port": None,
+                            "vlan": int(c.get("vlan") or 1)})
+        return out
+
+    def network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:
+        try:
+            self.config(dev, (self.session(dev["mac"]).negotiation if self.session(dev["mac"]) else {}))
+        except APIError as e:
+            return {vid: ("pending", str(e)) for vid in nets}
+        in_sync = dev.get("cfgversion") and dev.get("cfgversion") == self.drv.desired_version(dev)
+        return {vid: (("ok" if in_sync else "pending"),
+                      ", ".join(s["name"] for s in n["ssids"]) if in_sync else "applying")
+                if n["ssids"] else ("n/a", "no SSIDs on this network") for vid, n in nets.items()}
+
+    # -- mode ---------------------------------------------------------------------
+    def set_mode(self, dev: dict, mode: str) -> dict:
+        mac = dev["mac"]
+        if mode == "controller":
+            if not self.server:
+                raise APIError("Omada controller mode is not running (settings omada_controller and omada_cert_dir)")
+            self.account(mac)
+            self.store.set_setting(MODE_KEY.format(mac), "controller")
+            self.store.upsert_device(mac, cfgversion=None, provision_error=None)
+            self.store.event(mac, "mode", "controller mode: UniCLI adopts it when it next announces itself")
+        elif mode == "standalone":
+            sess = self.session(mac)
+            if sess:
+                sess.forget()
+            self.store.set_setting(MODE_KEY.format(mac), None)
+            self.store.upsert_device(mac, cfgversion=None, provision_error=None)
+            self.store.event(mac, "mode", "standalone mode" + (": told to reset to factory settings" if sess else ""))
+        else:
+            raise APIError("mode is controller or standalone")
+        return {"mac": mac, "mode": mode}

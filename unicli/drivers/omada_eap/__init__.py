@@ -16,6 +16,11 @@ standalone mode no VLANs assigned by RADIUS.
 
 Changing SSIDs makes the access point restart its radios: every Wi-Fi
 client reconnects (a few seconds).
+
+An access point can instead be run in controller mode (controlled.py):
+UniCLI adopts it as TP-Link's controller would and sends it its whole
+configuration, which brings WPA3-Enterprise-only, RADIUS-assigned VLANs
+and RADIUS MAC authentication.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from ...errors import APIError
 from ...radius import ENTERPRISE
 from ..base import PushDriver, port_status
 from .client import EAPClient, EAPError
+from .controlled import Controlled
 
 BAND = {"2g": 0, "5g": 1}
 BAND_NAME = {0: "2g", 1: "5g"}
@@ -62,6 +68,14 @@ class OmadaEAPDriver(PushDriver):
     def __init__(self, ctl):
         super().__init__(ctl)
         self._clients: dict[str, EAPClient] = {}
+        self.controlled = Controlled(self)
+
+    def start(self) -> list[str]:
+        return self.controlled.start()
+
+    def caps(self, dev: dict) -> frozenset[str]:
+        # commands go over the web interface, which a controlled AP has not
+        return frozenset() if self.controlled.is_controlled(dev) else self.capabilities
 
     def connect(self, host: str, username: str, password: str):
         return EAPClient(host, username, password)
@@ -75,6 +89,7 @@ class OmadaEAPDriver(PushDriver):
         return c[1]
 
     def stop(self) -> None:
+        self.controlled.stop()
         for _, c in self._clients.values():
             c.logout()
 
@@ -111,6 +126,8 @@ class OmadaEAPDriver(PushDriver):
         return {"mac": mac}
 
     def poll(self, dev: dict) -> tuple[dict, dict]:
+        if self.controlled.is_controlled(dev):
+            return self.controlled.poll(dev)
         c = self.client(dev)
         info = c.device()
         raw = {
@@ -126,6 +143,8 @@ class OmadaEAPDriver(PushDriver):
 
     def info(self, dev: dict) -> dict:
         raw = self.raw(dev)
+        if "ecsp" in raw:
+            return self.controlled.info(raw)
         d = raw.get("device", {})
         vl = {(v["ssidname"], v["band"]): v["vlan_id"] if v.get("vlan") else None for v in raw.get("vlans", [])}
         ssids: dict[str, dict] = {}
@@ -143,6 +162,8 @@ class OmadaEAPDriver(PushDriver):
 
     def ports(self, dev: dict) -> list[dict]:
         raw = self.raw(dev)
+        if "ecsp" in raw:
+            return []
         out = []
         lan = raw.get("lan", {})
         for i, p in enumerate(raw.get("device", {}).get("lan_port_list", []), 1):
@@ -157,6 +178,8 @@ class OmadaEAPDriver(PushDriver):
 
     def clients(self, dev: dict, ports: list[dict]) -> list[dict]:
         raw = self.raw(dev)
+        if "ecsp" in raw:
+            return self.controlled.clients(raw)
         vl = {(v["ssidname"], v["band"]): v["vlan_id"] if v.get("vlan") else 1 for v in raw.get("vlans", [])}
         return [{"mac": _mac(c["MAC"]), "ip": c.get("IP") or None, "port": None,
                  "vlan": vl.get((c.get("SSID"), c.get("Radio")), 1)} for c in raw.get("clients", []) if c.get("MAC")]
@@ -230,12 +253,16 @@ class OmadaEAPDriver(PushDriver):
     def desired_version(self, dev: dict) -> str | None:
         plan = {f"{k[0]}@{k[1]}": {**v, "passphrase": hashlib.sha256((v["passphrase"] or "").encode()).hexdigest()}
                 for k, v in sorted(self._plan(dev).items())}
+        if self.controlled.is_controlled(dev):
+            plan["mode"] = "controller"
         return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:16]
 
     def _owned(self, mac: str) -> dict:
         return self.store.get_setting(f"eap_owned:{mac}") or {"created": [], "moved": []}
 
     def apply(self, dev: dict) -> None:
+        if self.controlled.is_controlled(dev):
+            return self.controlled.apply(dev)
         c = self.client(dev)
         mac = dev["mac"]
         plan = self._plan(dev)
@@ -341,6 +368,8 @@ class OmadaEAPDriver(PushDriver):
     # commands and status
     # ------------------------------------------------------------------
     def network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:
+        if self.controlled.is_controlled(dev):
+            return self.controlled.network_state(dev, nets)
         raw = self.raw(dev)
         vlans = {(v["ssidname"], v["band"]): v for v in raw.get("vlans", [])}
         rows = {(r.get("ssidname"), int(radio)): r for radio, rs in (raw.get("ssids") or {}).items() for r in rs}

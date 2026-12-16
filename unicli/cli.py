@@ -970,6 +970,16 @@ def cmd_forget(app: App):
     app.finish(r, "forget")
 
 
+def cmd_omada_mode(app: App):
+    if not app.a.yes:
+        raise SystemExit("this resets the access point's own settings: in controller mode it runs only what UniCLI "
+                         "sends, and back in standalone mode it starts from factory settings. Add --yes to go ahead.")
+    r = app.be.call("omada_mode", device=app.a.device, mode=app.a.eap_mode)
+    if not app.out(r):
+        print(f"{r['mac']}: {r['mode']} mode" + (" -- adopted when it next announces itself (about 15 s); "
+                                                 "'unicli show' follows it" if r["mode"] == "controller" else ""))
+
+
 def _simple(method, label):
     def run(app: App):
         params = {"device": app.a.device}
@@ -1392,6 +1402,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("locate", _simple("locate", "locate"), "flash the device LEDs")
     p.add_argument("--off", action="store_true")
     add("reboot", _simple("reboot", "reboot"), "reboot a device")
+    p = add("omada-mode", cmd_omada_mode, "run an Omada AP in controller or standalone mode")
+    p.add_argument("eap_mode", metavar="mode", choices=("controller", "standalone"))
+    p.add_argument("--yes", action="store_true", help="confirm: the AP's own settings are reset")
     p = add("power-cycle", _simple("power_cycle", "power-cycle"), "power-cycle PoE on a port")
     p.add_argument("port", type=int, help="port number")
     p = add("clear-counters", _simple("clear_counters", "clear-counters"), "reset port counters")

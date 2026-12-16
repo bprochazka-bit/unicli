@@ -1350,6 +1350,19 @@ class Controller:
     def api_locate(self, device: str, on: bool = True) -> dict:
         return self._queue(device, "locate", on=bool(on))
 
+    def api_omada_mode(self, device: str, mode: str) -> dict:
+        """Run an Omada access point in controller or standalone mode (see
+        unicli/drivers/omada_eap/controlled.py)."""
+        d = self.resolve(device)
+        drv = self.driver_for(d)
+        if drv.name != "omada-eap" or d["state"] != "adopted":
+            raise APIError(f"{d['mac']} is not an adopted Omada access point")
+        with self.lock:
+            r = drv.controlled.set_mode(d, mode)
+            self.cond.notify_all()
+        drv.changed(d["mac"])
+        return r
+
     def api_reboot(self, device: str) -> dict:
         return self._queue(device, "reboot")
 

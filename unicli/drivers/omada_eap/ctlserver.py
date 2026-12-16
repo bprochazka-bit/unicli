@@ -47,6 +47,7 @@ class Session:
         self.configured = threading.Event()  # the full configuration was accepted
         self.config_error: str | None = None
         self._frags: dict = {}
+        self.pending: dict | None = None      # the full configuration being sent
         self._seq = 0
         self._waiting: dict[int, list] = {}  # sequenceId -> [event, response]
         self._lock = threading.Lock()
@@ -98,11 +99,14 @@ class Session:
             body = self.server.build_config(self)
             r = self._set(body, full=True)
             log.info("%s: configuration %s in place", self.mac, r.get("configVersion"))
-            self.configured.set()
         except Exception as e:  # noqa: BLE001 - reported, the session stays up
             self.config_error = str(e)
             log.warning("%s: configuration refused: %s", self.mac, e)
-        self.server.on_configured(self)
+        try:
+            self.server.on_configured(self)
+        finally:
+            if not self.config_error:
+                self.configured.set()  # after on_configured has recorded what the AP runs
 
     # -- steady state ------------------------------------------------------------
     def run(self, idle_timeout: float = 600) -> None:
@@ -168,6 +172,21 @@ class Session:
         if rb.get("errcode", resp["header"].get("error", 0)) not in (0, None):
             raise ecsp.ECSPError(f"{self.mac}: the AP refused the change (errcode {rb.get('errcode')})")
         return rb
+
+    def push_full(self, keys: dict, timeout: float = SET_TIMEOUT) -> dict:
+        """The whole configuration again, under the next version."""
+        with self._lock:
+            self.config_version = ecsp.next_config_version(self.config_version)
+        return self._set(keys, True, timeout)
+
+    def forget(self, reset: bool = True) -> None:
+        """Release the AP (reset: back to its factory settings)."""
+        t = T.FORGET_REQUEST if reset else T.FORGET_REQUEST_NO_RESET
+        try:
+            self.ch.send(ecsp.message(self._hdr(t), {}))
+        except OSError:
+            pass
+        self.close()
 
     def close(self) -> None:
         if not self.closed.is_set():

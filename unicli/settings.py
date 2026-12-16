@@ -48,6 +48,11 @@ class Settings:
     opnsense_api_file: str = "/etc/unicli/opnsense-api.txt"
     opnsense_ssh_key: str = "/etc/unicli/opnsense_ssh"
     opnsense_ssh_user: str = "root"
+    # Omada access points in controller mode (unicli/drivers/omada_eap/
+    # controlled.py): listen for them, with TP-Link's controller certificate
+    # chain and key from this directory (kept off the repository).
+    omada_controller: bool = False
+    omada_cert_dir: str = "/etc/unicli/omada"
     dhcp: DHCPSettings = field(default_factory=DHCPSettings)
 
     @property

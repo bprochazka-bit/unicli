@@ -157,13 +157,13 @@ def _server(s: dict) -> dict:
     return {"ip": s["ip"], "port": s["port"], "pwd": s["secret"]}
 
 
-def ssid_entry(s: dict, vid: int, profile: dict | None, ssid_id: int, index: int) -> dict:
-    """One SSID of a site network (on VLAN vid) as the AP's SsidC."""
+def ssid_entry(s: dict, vid: int, profile: dict | None, ssid_id: int, index: int, guest: bool = False) -> dict:
+    """One SSID of a site network (on VLAN vid; guest: the network's guest flag) as the AP's SsidC."""
     name, sec = s["name"], s.get("security") or "wpa2"
     c: dict[str, Any] = {
         "id": ssid_id, "index": index, "operation": 1, "ssidName": name,
         "vlanId": 0 if vid == 1 else vid, "ssidBcast": not s.get("hidden"),
-        "portal": False, "ssidIsolation": bool(s.get("isolation")), "rateCtl": 0,
+        "portal": False, "ssidIsolation": bool(s.get("isolation") or guest), "rateCtl": 0,
         "multiCast": {"multiCastEn": True, "chUtil": 100, "arpCastEn": True, "ipv6CastEn": True, "mode": 1},
         "greEn": False,
     }
@@ -230,7 +230,7 @@ def full_config(networks: dict, profile, omadac_id: str, account: tuple[str, str
             ssid_id += 1
             prof = profile(s["radius"]) if s.get("radius") else None
             for b in s.get("bands") or ("2g", "5g"):
-                bands[b].append(ssid_entry(s, int(vid), prof, ssid_id, len(bands[b])))
+                bands[b].append(ssid_entry(s, int(vid), prof, ssid_id, len(bands[b]), bool(n.get("guest"))))
     for b, lst in bands.items():
         limit = (caps.get(0 if b == "2g" else 1) or {}).get("supportSsidNum", 8)
         if len(lst) > limit:

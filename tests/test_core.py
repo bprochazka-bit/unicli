@@ -2818,3 +2818,160 @@ class ECSPConfigTest(unittest.TestCase):
                          (3, {"enable": False}))
         self.assertEqual(list(n["informSubscribe"]), sorted(n["informSubscribe"]))
         self.assertRegex(n["timeSetting"]["date"], r"^\d{4}/\d\d/\d\d$")
+
+
+class OmadaControllerModeTest(unittest.TestCase):
+    """The Omada driver as TP-Link's controller: an AP switched to controller
+    mode is invited, adopted, configured from the site networks and polled
+    from its reports."""
+
+    def setUp(self):
+        import datetime
+        import os
+        import tempfile
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+        from unicli.controller import Controller
+        from unicli.drivers import base
+        from unicli.drivers.omada_eap import controlled
+        from unicli.settings import Settings
+        from unicli.store import Store
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        k = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(k.public_key())
+                .serial_number(1).not_valid_before(now).not_valid_after(now + datetime.timedelta(days=1))
+                .sign(k, hashes.SHA256()))
+        with open(os.path.join(self.tmp.name, "controller-chain.pem"), "wb") as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
+        with open(os.path.join(self.tmp.name, "controller-key.pem"), "wb") as f:
+            f.write(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                    serialization.NoEncryption()))
+        st = Settings(state_dir=self.tmp.name, inform_host="127.0.0.1", drivers=["omada-eap"],
+                      omada_controller=True, omada_cert_dir=self.tmp.name)
+        self.store = Store(st.db_path)
+        self.addCleanup(self.store.close)
+        self.ctl = ctl = Controller(st, self.store)
+        self.eap = FakeEAP()
+        self.drv = ctl.drivers["omada-eap"]
+        self.drv.connect = lambda *a: self.eap
+        self._orig = base.run_in_thread
+        base.run_in_thread = lambda fn, *a: fn(*a)
+        self.addCleanup(setattr, base, "run_in_thread", self._orig)
+        self.addCleanup(setattr, controlled.Controlled, "PORTS", controlled.Controlled.PORTS)
+        controlled.Controlled.PORTS = (0, 0)
+        self.assertEqual(ctl.start(), [])
+        self.addCleanup(ctl.stop)
+        self.srv = self.drv.controlled.server
+        ctl.api_radius_set("office", auth=[{"ip": "10.0.0.1", "port": 1812, "secret": "rs"}])
+        ctl.api_network_set(20, "corp", "10.20.0.1/24", ssids=[
+            {"name": "corp", "security": "wpa3-enterprise", "radius": "office", "radius_vlan": "optional"}])
+        self.mac = ctl.api_adopt("10.0.0.20", "admin", "pw", driver="omada-eap")["mac"]
+
+    def H(self, t, **kw):
+        return {"version": "2.3.0", "mac": self.mac.replace(":", "-").upper(), "type": t, "device": "ap",
+                "error": 0, **kw}
+
+    def announce(self):
+        import socket
+        from unicli.drivers.omada_eap import ecsp
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(u.close)
+        u.settimeout(1)
+        u.sendto(ecsp.udp_pack({"header": {**self.H(1, version="1.3.0"), "verCap": 3}, "body": {}}),
+                 ("127.0.0.1", self.srv.discovery_port))
+        try:
+            return ecsp.udp_unpack(u.recv(4096))
+        except socket.timeout:
+            return None
+
+    def connect(self):
+        """The AP's side up to its first inform; returns the channel."""
+        import socket
+        from unicli.drivers.omada_eap import ecsp
+        ap = ecsp.Channel(socket.create_connection(("127.0.0.1", self.srv.manage_port), timeout=5), None)
+        self.addCleanup(ap.close)
+        ap.send({"header": self.H(3, seq=0), "body": {}})
+        r = ap.recv()
+        pwh = ecsp.password_hash("pw", None, None)   # still its standalone login
+        ap.send({"header": self.H(1048577), "body": {
+            "auth": ecsp.legacy_auth("admin", pwh, r["body"]["randomKeyForDeviceVerify"]),
+            "randomKeyForSystemVerify": str(__import__("uuid").uuid4())}})
+        self.assertEqual(ap.recv()["header"]["error"], 0)
+        ap.send({"header": self.H(1048579)})
+        ap.recv()
+        ap.send({"header": self.H(1048580), "body": {"configVersion": 0, "radioCap": [
+            {"radioId": 0, "maxPow": 25, "supportSsidNum": 8}, {"radioId": 1, "maxPow": 28, "supportSsidNum": 8}]}})
+        neg = ap.recv()
+        self.assertEqual(neg["header"]["type"], 1048581)
+        self.neg = neg["body"]
+        ap.send({"header": self.H(1048582)})
+        ap.recv()
+        ap.send({"header": self.H(256, seq=1), "body": {
+            "deviceInfo": {"name": "ap", "model": "EAP670", "firmwareVersion": "1.3.13", "ip": "10.0.0.20",
+                           "upTime": 100},
+            "clients": [{"mac": "02-00-00-00-FA-02", "ip": "10.20.0.50", "ssid": "corp", "vlan": 20}]}})
+        self.assertEqual(ap.recv()["header"]["type"], 512)
+        return ap
+
+    def answer(self, ap, req, errcode=0):
+        ap.send({"header": self.H(8192), "body": {"sequenceId": req["body"]["sequenceId"], "errcode": errcode,
+                                                  "configVersion": req["body"]["configVersion"]}})
+
+    def wait(self, cond):
+        import time
+        for _ in range(250):
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_standalone_ap_is_not_invited(self):
+        self.assertIsNone(self.announce())
+
+    def test_controller_mode(self):
+        r = self.ctl.api_omada_mode(self.mac, "controller")
+        self.assertEqual(r["mode"], "controller")
+        self.assertEqual(self.announce()["header"]["type"], 2)
+        ap = self.connect()
+        # UniCLI gives the AP its own login
+        user, pw = self.drv.controlled.account(self.mac)
+        self.assertEqual(self.neg["userAccount"]["newPassword"], __import__("hashlib").md5(pw.encode()).hexdigest().upper())
+        self.assertNotEqual(pw, "pw")
+        full = ap.recv()
+        corp = full["body"]["ssid_5G"]["ssid"][0]
+        self.assertEqual((corp["ssidName"], corp["vlanId"], corp["wpaVer"], corp["pmfMode"], corp["dyVlanMode"]),
+                         ("corp", 20, 4, 1, 1))
+        self.answer(ap, full)
+        def in_sync():
+            dev = self.store.get_device(self.mac)
+            return dev["cfgversion"] == self.drv.desired_version(dev) and not dev["provision_error"]
+        self.assertTrue(self.wait(in_sync))
+        # status comes from its reports
+        self.drv._run(self.mac, False)
+        dev = self.store.get_device(self.mac)
+        self.assertEqual((dev["version"], self.drv.info(dev)["mode"], self.drv.info(dev)["wifi_clients"]),
+                         ("1.3.13", "controller", 1))
+        self.assertEqual(self.drv.clients(dev, [])[0]["vlan"], 20)
+        self.assertEqual(self.drv.caps(dev), frozenset())
+        self.assertEqual(self.ctl.api_network_status()["20"]["devices"][0]["state"], "ok")
+        # a changed site network: the whole configuration again, one version on
+        import threading
+        t = threading.Thread(target=self.ctl.api_network_set, args=(20,),
+                             kwargs={"ssids": [{"name": "corp2", "security": "wpa2", "passphrase": "p" * 10}]})
+        t.start()
+        again = ap.recv()
+        self.assertEqual(again["header"]["type"], 4096)
+        self.assertEqual(again["body"]["configVersion"], 2)
+        self.assertEqual(sorted(s["ssidName"] for s in again["body"]["ssid_2G"]["ssid"]), ["corp", "corp2"])
+        self.answer(ap, again)
+        t.join(10)
+        self.assertTrue(self.wait(in_sync))
+        # back to standalone: the AP is told to reset
+        self.ctl.api_omada_mode(self.mac, "standalone")
+        self.assertEqual(ap.recv()["header"]["type"], 16384)
+        self.assertFalse(self.drv.controlled.is_controlled(self.mac))
