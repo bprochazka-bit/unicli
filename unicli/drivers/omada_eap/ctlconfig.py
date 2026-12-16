@@ -242,7 +242,7 @@ def full_config(networks: dict, profile, omadac_id: str, account: tuple[str, str
                 "channel": 0, "txPower": cap.get("maxPow", 20), "freq": 0}
 
     nego = negotiation(omadac_id, account, now)
-    return prune({
+    cfg = prune({
         "userAccount": nego["userAccount"], "timeSetting": nego["timeSetting"], "dst": nego["dst"],
         "lanSetting": lan or negotiation_body.get("lanSetting"),
         "managementVlan": {"managementVlanEnable": "off"},
@@ -250,5 +250,7 @@ def full_config(networks: dict, profile, omadac_id: str, account: tuple[str, str
         "wirelessAdv_2G": wireless_adv(0), "wirelessAdv_5G": wireless_adv(1),
         "ssid_2G": {"radioId": 0, "ssid": bands["2g"]},
         "ssid_5G": {"radioId": 1, "ssid": bands["5g"]},
-        "controllerInfo": {"ip": "", "discoverPort": ecsp.DISCOVERY_PORT, "destOmadacId": omadac_id},
     })
+    # ControllerInfo drops only nulls: TP-Link sends ip "" (no host override)
+    cfg["controllerInfo"] = {"ip": "", "discoverPort": ecsp.DISCOVERY_PORT, "destOmadacId": omadac_id}
+    return cfg

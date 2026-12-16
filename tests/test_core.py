@@ -2853,7 +2853,7 @@ class ECSPConfigTest(unittest.TestCase):
         import hashlib
         self.assertEqual(cfg["userAccount"]["newPassword"], hashlib.md5(b"pw").hexdigest().upper())
         self.assertEqual(cfg["lanSetting"]["fallBackIp"], "192.168.0.254")
-        self.assertEqual(cfg["controllerInfo"]["destOmadacId"], "ab" * 16)
+        self.assertEqual(cfg["controllerInfo"], {"ip": "", "discoverPort": 29810, "destOmadacId": "ab" * 16})
 
     def test_refused(self):
         from unicli.errors import APIError
