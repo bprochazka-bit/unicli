@@ -861,7 +861,8 @@ def cmd_clients(app: App):
         return
     names = {d["mac"]: d["name"] or d["mac"] for d in app.be.call("devices")}
     table([[r["mac"], r["ip"], names.get(r["device"], r["device"]), "-" if r["port"] is None else r["port"],
-            r["vlan"], fmt_ago(r["first_seen"]), fmt_ago(r["last_seen"])] for r in rows],
+            "-" if r["vlan"] is None else "untagged" if r["vlan"] == 0 else r["vlan"], fmt_ago(r["first_seen"]),
+            fmt_ago(r["last_seen"])] for r in rows],
           ["MAC", "IP", "SEEN ON", "PORT", "VLAN", "FIRST SEEN", "LAST SEEN"])
     if not app.a.all:
         app.note("(MACs learned on uplink ports hidden; use --all)")

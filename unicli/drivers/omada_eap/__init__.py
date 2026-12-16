@@ -180,9 +180,9 @@ class OmadaEAPDriver(PushDriver):
         raw = self.raw(dev)
         if "ecsp" in raw:
             return self.controlled.clients(raw)
-        vl = {(v["ssidname"], v["band"]): v["vlan_id"] if v.get("vlan") else 1 for v in raw.get("vlans", [])}
-        return [{"mac": _mac(c["MAC"]), "ip": c.get("IP") or None, "port": None,
-                 "vlan": vl.get((c.get("SSID"), c.get("Radio")), 1)} for c in raw.get("clients", []) if c.get("MAC")]
+        vl = {(v["ssidname"], v["band"]): v["vlan_id"] if v.get("vlan") else 0 for v in raw.get("vlans", [])}
+        return [{"mac": _mac(c["MAC"]), "ip": c.get("IP") or None, "port": None,   # 0 = untagged
+                 "vlan": vl.get((c.get("SSID"), c.get("Radio")))} for c in raw.get("clients", []) if c.get("MAC")]
 
     # ------------------------------------------------------------------
     # configuration: the SSIDs of the site networks

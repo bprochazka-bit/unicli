@@ -278,7 +278,7 @@ class OPNsenseDriver(PushDriver):
     def clients(self, dev: dict, ports: list[dict]) -> list[dict]:
         raw = self.raw(dev)
         tag = {v["vlanif"]: int(v["tag"]) for v in raw.get("vlans", []) if v.get("vlanif")}
-        return [{"mac": a["mac"], "ip": a.get("ip"), "port": None, "vlan": tag.get(a.get("intf"), 1)}
+        return [{"mac": a["mac"], "ip": a.get("ip"), "port": None, "vlan": tag.get(a.get("intf"), 0)}  # 0 = untagged
                 for a in raw.get("arp", []) if a.get("mac") and a.get("intf") != "lo0"]
 
     # ------------------------------------------------------------------

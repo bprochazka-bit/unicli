@@ -286,7 +286,7 @@ class Controlled:
         for c in raw["ecsp"].get("clients") or []:
             if c.get("mac"):
                 out.append({"mac": c["mac"].replace("-", ":").lower(), "ip": c.get("ip") or None, "port": None,
-                            "vlan": int(c.get("vlan") or 1)})
+                            "vlan": int(c.get("vlan") or 0)})   # 0 = untagged
         return out
 
     def network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:

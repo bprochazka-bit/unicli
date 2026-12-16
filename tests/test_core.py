@@ -3011,6 +3011,11 @@ class OmadaControllerModeTest(unittest.TestCase):
         self.assertEqual(uptime_seconds(12), 12)
         self.assertIsNone(uptime_seconds("soon"))
 
+    def test_untagged_clients_are_not_vlan1(self):
+        from unicli.drivers.omada_eap.controlled import Controlled
+        raw = {"ecsp": {"clients": [{"mac": "02-00-00-00-FA-03", "vlan": 0}, {"mac": "02-00-00-00-FA-04", "vlan": 20}]}}
+        self.assertEqual([c["vlan"] for c in Controlled.clients(raw)], [0, 20])
+
     def test_rebuild(self):
         """An AP that already belongs to UniCLI comes back with REBUILD_REQUEST:
         the answer carries its whole configuration (and its login)."""

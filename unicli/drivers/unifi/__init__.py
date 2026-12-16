@@ -192,10 +192,11 @@ class UniFiDriver(Driver):
     def clients(self, dev: dict, ports: list[dict]) -> list[dict]:
         if not self.is_ap(dev):
             return super().clients(dev, ports)
-        vlan = {s["name"]: s["vlan"] for s in self._ssids(dev)}
+        # UniFi's 1 is untagged (site networks are 0 or 2-4094): reported as 0; None = not known
+        vlan = {s["name"]: 0 if s["vlan"] == 1 else s["vlan"] for s in self._ssids(dev)}
         # vlan_id: a VLAN the RADIUS server assigned (dynamic VLAN)
         return [{"mac": str(c.get("mac") or "").lower(), "ip": c.get("ip") if c.get("ip") != "0.0.0.0" else None,
-                 "port": None, "vlan": int(c.get("vlan_id") or 0) or vlan.get(v.get("essid"), 1)}
+                 "port": None, "vlan": int(c.get("vlan_id") or 0) or vlan.get(v.get("essid"))}
                 for v in self.raw(dev).get("vap_table") or [] for c in v.get("sta_table") or [] if c.get("mac")]
 
     def fdb(self, dev: dict) -> dict[int, set[str]] | None:
