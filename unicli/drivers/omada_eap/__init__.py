@@ -7,6 +7,13 @@ creates are removed again when they leave the site networks; SSIDs that
 already existed are only moved back off the VLAN.  Other SSIDs and every
 other setting are left alone.
 
+WPA-Enterprise SSIDs use the first authentication and the first
+accounting server of their RADIUS profile: the firmware has room for one
+of each.  Its "WPA3-Enterprise" is 802.1X with management frame
+protection optional -- WPA3-Enterprise transition mode, which UniCLI calls
+wpa2/wpa3-enterprise; there is no WPA3-only enterprise mode, and in
+standalone mode no VLANs assigned by RADIUS.
+
 Changing SSIDs makes the access point restart its radios: every Wi-Fi
 client reconnects (a few seconds).
 """
@@ -166,16 +173,47 @@ class OmadaEAPDriver(PushDriver):
 
     def _plan(self) -> dict[tuple[str, int], dict]:
         plan = {}
+        profiles = self.ctl.radius_profiles()
         for vid, n in self.ctl.networks().items():
             for s in n["ssids"]:
+                radius = None
                 if s.get("radius"):
-                    continue  # WPA-Enterprise: not done by this driver (network_state says so)
+                    p = profiles.get(s["radius"])
+                    if not p:
+                        continue  # profile gone: network_state says so
+                    radius = {"auth": p["auth"][0], "acct": (p.get("acct") or [None])[0]}
                 for b in s["bands"]:
                     plan[(s["name"], BAND[b])] = {"vid": int(vid), "passphrase": s.get("passphrase"),
                                                   "hidden": s.get("hidden", False),
                                                   "security": s.get("security", "wpa2"),
-                                                  "guest": bool(n.get("guest"))}
+                                                  "guest": bool(n.get("guest")), "radius": radius}
         return plan
+
+    # wpa_version of an enterprise SSID: 2 WPA2, 3 WPA/WPA2, 4 "WPA3"
+    # (802.1X, PMF optional: WPA3-Enterprise transition mode)
+    WPA_VERSION = {"wpa2-enterprise": 2, "wpa2/wpa3-enterprise": 4, "wpa3-enterprise": 4}
+
+    @classmethod
+    def _enterprise(cls, want: dict) -> dict:
+        """The row fields of a WPA-Enterprise SSID."""
+        auth, acct = want["radius"]["auth"], want["radius"]["acct"]
+        out = {"securityMode": 2, "wpa_version": cls.WPA_VERSION[want["security"]], "wpa_cipher": 3,
+               "server": auth["ip"], "port": auth["port"], "wpa_key": auth["secret"],
+               "acct_enable": 1 if acct else 0}
+        if acct:
+            out.update(acct_server=acct["ip"], acct_port=acct["port"], acct_key=acct["secret"],
+                       acct_update_enable=1, acct_update_interval=600)
+        return out
+
+    @classmethod
+    def _enterprise_changes(cls, cur: dict, want: dict) -> dict:
+        new = cls._enterprise(want)
+        if want["security"] == "wpa2-enterprise" and int(cur.get("wpa_version") or 0) == 3:
+            new["wpa_version"] = 3  # WPA/WPA2 still serves WPA2 clients: left alone
+        if not new["acct_enable"]:
+            for k in ("acct_server", "acct_port", "acct_key", "acct_update_enable", "acct_update_interval"):
+                new.pop(k, None)
+        return {k: v for k, v in new.items() if str(cur.get(k)) != str(v)}
 
     @staticmethod
     def _security_changes(cur: dict, want: dict) -> dict:
@@ -210,13 +248,20 @@ class OmadaEAPDriver(PushDriver):
         for (name, radio), want in sorted(plan.items()):
             cur = next((s for s in rows[radio] if s["ssidname"] == name), None)
             bcast = 0 if want["hidden"] else 1
-            if cur is None:
+            if cur is None and want["radius"]:
+                row = {"ssidname": name, "ssidbcast": bcast, "guest": 1 if want["guest"] else 0,
+                       "psk_version": 2, **self._enterprise(want)}
+                created.add((name, radio))
+                self.store.set_setting(f"eap_owned:{mac}", {"created": sorted(created), "moved": sorted(moved),
+                                                         "guest": sorted(guested)})
+                c.ssid_insert(radio, row)
+            elif cur is None:
                 if not want["passphrase"]:
                     raise EAPError(f"SSID {name!r} does not exist on the {BAND_NAME[radio]} band; "
                                    "give a passphrase to create it")
                 tmpl = next((r for r in rows[radio] if int(r.get("securityMode", 0)) == 3), {})
                 row = {"ssidname": name, "ssidbcast": bcast, "guest": 1 if want["guest"] else 0,
-                       "psk_key": want["passphrase"], "psk_version": tmpl.get("psk_version", 2),
+                       "securityMode": 3, "psk_key": want["passphrase"], "psk_version": tmpl.get("psk_version", 2),
                        "psk_cipher": tmpl.get("psk_cipher", 3), "psk_key_update": 0}
                 row.update(self._security_changes(row, want))
                 # ours from the moment it is sent: the AP may accept it and
@@ -227,11 +272,21 @@ class OmadaEAPDriver(PushDriver):
                 c.ssid_insert(radio, row)
             else:
                 changes = {}
-                if want["passphrase"] and cur.get("psk_key") != want["passphrase"]:
-                    changes["psk_key"] = want["passphrase"]
+                if want["radius"]:
+                    changes.update(self._enterprise_changes(cur, want))
+                elif int(cur.get("securityMode") or 0) != 3:
+                    # back from enterprise (or open) to WPA-Personal
+                    if not want["passphrase"]:
+                        raise EAPError(f"SSID {name!r} ({BAND_NAME[radio]}) is not WPA-Personal; "
+                                       "give a passphrase to change it")
+                    changes.update(securityMode=3, psk_key=want["passphrase"], psk_version=2, psk_cipher=3)
+                    changes.update(self._security_changes({"psk_version": 2}, want))
+                else:
+                    if want["passphrase"] and cur.get("psk_key") != want["passphrase"]:
+                        changes["psk_key"] = want["passphrase"]
+                    changes.update(self._security_changes(cur, want))
                 if int(cur.get("ssidbcast", 1)) != bcast:
                     changes["ssidbcast"] = bcast
-                changes.update(self._security_changes(cur, want))
                 # guest: on for guest networks; turned off again only where
                 # UniCLI created the SSID or turned it on
                 if want["guest"] and int(cur.get("guest") or 0) != 1:
@@ -289,6 +344,7 @@ class OmadaEAPDriver(PushDriver):
         raw = self.raw(dev)
         vlans = {(v["ssidname"], v["band"]): v for v in raw.get("vlans", [])}
         rows = {(r.get("ssidname"), int(radio)): r for radio, rs in (raw.get("ssids") or {}).items() for r in rs}
+        profiles = self.ctl.radius_profiles()
         out = {}
         for vid, n in nets.items():
             if not n["ssids"]:
@@ -297,20 +353,34 @@ class OmadaEAPDriver(PushDriver):
             bad, good = [], []
             for s in n["ssids"]:
                 sec = s.get("security", "wpa2")
-                if s.get("radius"):
-                    bad.append(f"{s['name']}: WPA-Enterprise is not supported by the Omada EAP driver yet")
+                prof = profiles.get(s["radius"]) if s.get("radius") else None
+                if s.get("radius") and not prof:
+                    bad.append(f"{s['name']}: no RADIUS profile {s['radius']!r}")
                     continue
+                if sec == "wpa3-enterprise":
+                    bad.append(f"{s['name']}: the EAP firmware has no WPA3-Enterprise-only mode "
+                               "(its WPA3-Enterprise leaves PMF optional: use wpa2/wpa3-enterprise)")
+                if s.get("radius") and s.get("radius_vlan", "off") != "off":
+                    bad.append(f"{s['name']}: the EAP firmware in standalone mode cannot take VLANs from RADIUS")
                 if sec == "wpa3":
                     bad.append(f"{s['name']}: the EAP firmware has no WPA3-only mode (use wpa2/wpa3)")
                 if s.get("isolation") and not n.get("guest"):
                     bad.append(f"{s['name']}: the EAP firmware has no per-SSID isolation (a guest network has it)")
                 for b in s["bands"]:
                     row = rows.get((s["name"], BAND[b]))
-                    if row is not None:
-                        if sec == "wpa2/wpa3" and int(row.get("psk_version") or 0) != 4:
-                            bad.append(f"{s['name']} ({b}) not in WPA2/WPA3 mode")
-                        if n.get("guest") and int(row.get("guest") or 0) != 1:
-                            bad.append(f"{s['name']} ({b}) not a guest network")
+                    if row is not None and prof:
+                        auth = prof["auth"][0]
+                        if int(row.get("securityMode") or 0) != 2 or \
+                                int(row.get("wpa_version") or 0) not in ((2, 3) if sec == "wpa2-enterprise" else (4,)):
+                            bad.append(f"{s['name']} ({b}) not in {sec} mode")
+                        elif (row.get("server"), int(row.get("port") or 0)) != (auth["ip"], auth["port"]):
+                            bad.append(f"{s['name']} ({b}) uses RADIUS server {row.get('server')}:{row.get('port')}")
+                    elif row is not None and int(row.get("securityMode") or 0) != 3:
+                        bad.append(f"{s['name']} ({b}) not WPA-Personal")
+                    if row is not None and not prof and sec == "wpa2/wpa3" and int(row.get("psk_version") or 0) != 4:
+                        bad.append(f"{s['name']} ({b}) not in WPA2/WPA3 mode")
+                    if row is not None and n.get("guest") and int(row.get("guest") or 0) != 1:
+                        bad.append(f"{s['name']} ({b}) not a guest network")
                     v = vlans.get((s["name"], BAND[b]))
                     if v is None:
                         bad.append(f"{s['name']} ({b}) missing")

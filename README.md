@@ -488,6 +488,11 @@ pending in `site status`. `--security` and isolation per access point:
 | `wpa3` only | yes | no such mode: reported as pending |
 | guest network | isolated SSIDs | the EAP's Guest Network flag (clients isolated, private subnets blocked; DNS and DHCP at the gateway still work) |
 | `--isolation` on a normal SSID | yes | not offered by the firmware: reported as pending |
+| `wpa2-enterprise` | yes | yes (`wpa_version` 2, AES) |
+| `wpa2/wpa3-enterprise` | yes | yes: the firmware's "WPA3-Enterprise" (`wpa_version` 4) is 802.1X with PMF optional, i.e. transition mode |
+| `wpa3-enterprise` only | yes | no such mode: set up as transition mode and reported as pending |
+| RADIUS servers | up to four of each | the first auth and the first accounting server of the profile |
+| `--radius-vlan` | yes | not in standalone mode: reported as pending |
 
 UniCLI turns the EAP's guest flag off again only on SSIDs it created or
 turned it on for. A `wpa2` SSID in WPA/WPA2 mode is left as it is.
@@ -525,8 +530,9 @@ unicli radius set office --auth 10.0.0.7 --secret -      # new servers/secret re
 With PEAP or TTLS the VLAN attributes are in the inner reply; the server
 has to copy them to the outer Access-Accept (FreeRADIUS:
 `use_tunneled_reply = yes` in the `peap`/`ttls` sections of `mods-enabled/eap`).
-Omada EAPs do not take enterprise SSIDs from UniCLI yet; `site status`
-reports them as pending there.
+Omada EAPs use only the first server of each kind (the firmware has room
+for one); accounting sends interim updates every 10 minutes. The EAP's
+NAS-Identifier is its own (`TP-Link:<mac>`).
 
 `site add/set/remove` wait until every device has applied the change and
 then print the status; the exit status is 3 if something did not converge.
@@ -683,6 +689,14 @@ disassembling `mcad`/`ubntconf` (MIPS16):
   *Selfrun* and keeps working. A reboot takes a few minutes when the
   device has no internet, because it first tries `ping.ui.com` and a trace
   upload.
+* Omada EAP670 (standalone, fw 1.0.9): SSID edits must look exactly like
+  the web page's own (every value a string in the `new` row JSON; numbers
+  or booleans crash its web server until a power cycle). WPA-Enterprise is
+  `securityMode` 2 with `wpa_version`, `wpa_cipher`, `server`, `port`,
+  `wpa_key` and, when `acct_enable` is 1, the `acct_*` fields (left out of
+  the form otherwise). Its "WPA3-Enterprise" (`wpa_version` 4) advertises
+  only the 802.1X AKM with PMF capable, so WPA2-Enterprise clients still
+  join and WPA-EAP-SHA256-only clients find no match.
 
 ## Limitations
 

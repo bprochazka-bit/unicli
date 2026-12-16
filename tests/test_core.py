@@ -849,12 +849,41 @@ class SiteNetworkTest(unittest.TestCase):
         st = self.status(50)["ap"]
         self.assertEqual(st[0], "pending")
         self.assertIn("no WPA3-only mode", st[1])
-        # WPA-Enterprise: reported, nothing created
-        ctl.api_radius_set("corp", auth=[{"ip": "10.0.0.5", "secret": "s3cret"}])
+        # WPA-Enterprise: the first auth and acct server of the profile
+        ctl.api_radius_set("corp", auth=[{"ip": "10.0.0.5", "secret": "s3cret"}, {"ip": "10.0.0.6", "secret": "x"}])
         ctl.api_network_set(51, "corp", "10.51.0.1/24", ssids=[{"name": "corp", "security": "wpa2-enterprise",
                                                                  "radius": "corp"}])
+        rows = [x for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "corp"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({(x["securityMode"], x["wpa_version"], x["server"], x["port"], x["wpa_key"],
+                           x["acct_enable"]) for x in rows}, {(2, 2, "10.0.0.5", 1812, "s3cret", 0)})
+        self.assertEqual(eap.vlan[("corp", 1)], 51)
+        self.assertEqual(self.status(51)["ap"][0], "ok")
+        # accounting, transition mode, a new secret: updated in place
+        eap.writes.clear()
+        ctl.api_radius_set("corp", acct=[{"ip": "10.0.0.7", "secret": "acct"}])
+        ctl.api_network_set(51, ssids=[{"name": "corp", "security": "wpa2/wpa3-enterprise"}])
+        rows = [x for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "corp"]
+        self.assertEqual({(x["wpa_version"], x["acct_enable"], x["acct_server"], x["acct_port"], x["acct_key"])
+                          for x in rows}, {(4, 1, "10.0.0.7", 1813, "acct")})
+        self.assertNotIn("insert", [w[0] for w in eap.writes])
+        self.assertEqual(self.status(51)["ap"][0], "ok")
+        # what the firmware cannot do is reported
+        ctl.api_network_set(51, ssids=[{"name": "corp", "security": "wpa3-enterprise", "radius_vlan": "optional"}])
+        st = self.status(51)["ap"]
+        self.assertEqual(st[0], "pending")
+        self.assertIn("no WPA3-Enterprise-only mode", st[1])
+        self.assertIn("cannot take VLANs from RADIUS", st[1])
+        # back to WPA-Personal: needs a passphrase, then PSK fields
+        ctl.api_network_set(51, ssids=[{"name": "corp", "security": "wpa2", "passphrase": "corp-pass-1"}])
+        rows = [x for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "corp"]
+        self.assertEqual({(x["securityMode"], x["psk_key"], x["psk_version"]) for x in rows}, {(3, "corp-pass-1", 2)})
+        self.assertEqual(self.status(51)["ap"][0], "ok")
+        # an existing PSK SSID turned enterprise
+        ctl.api_network_set(51, ssids=[{"name": "corp", "security": "wpa2-enterprise", "radius": "corp"}])
+        self.assertEqual({x["securityMode"] for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "corp"}, {2})
+        ctl.api_network_remove(51)
         self.assertFalse([x for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "corp"])
-        self.assertIn("not supported by the Omada EAP driver", self.status(51)["ap"][1])
 
     def test_guest_network(self):
         from unicli.controller import APIError
@@ -1329,6 +1358,29 @@ class EAPWireFormatTest(unittest.TestCase):
         self.assertEqual((new["securityMode"], new["radioID"], new["limit"], new["psk_key"]), ("3", "0", "", "x" * 8))
         self.assertEqual((upd["key"], json.loads(upd["old"])["key"], json.loads(upd["new"])["ssidbcast"],
                           json.loads(upd["new"])["radioID"]), (4, 4, "0", "1"))
+
+
+    def test_enterprise(self):
+        from unicli.drivers.omada_eap.client import EAPClient
+        c = object.__new__(EAPClient)
+        sent = []
+        c.call = lambda name, **kw: sent.append((name, kw))
+        row = {"ssidname": "t", "ssidbcast": 1, "guest": 0, "psk_version": 2, "securityMode": 2, "wpa_version": 4,
+               "wpa_cipher": 3, "server": "10.0.0.5", "port": 1812, "wpa_key": "s"}
+        c.ssid_insert(1, {**row, "acct_enable": 0})
+        c.ssid_insert(1, {**row, "acct_enable": 1, "acct_server": "10.0.0.6", "acct_port": 1813, "acct_key": "a",
+                          "acct_update_enable": 1, "acct_update_interval": 600})
+        plain, acct = (json.loads(kw["new"]) for _, kw in sent)
+        for new in (plain, acct):
+            self.assertTrue(all(isinstance(v, str) for v in new.values()), new)
+            self.assertEqual((new["securityMode"], new["wpa_version"], new["server"], new["port"], new["wpa_key"]),
+                             ("2", "4", "10.0.0.5", "1812", "s"))
+            self.assertNotIn("psk_key", new)
+        # accounting inputs are disabled (not sent) while accounting is off
+        self.assertEqual(plain["acct_enable"], "0")
+        self.assertNotIn("acct_server", plain)
+        self.assertEqual((acct["acct_server"], acct["acct_port"], acct["acct_key"], acct["acct_update_interval"]),
+                         ("10.0.0.6", "1813", "a", "600"))
 
 
 class TemplateTest(unittest.TestCase):

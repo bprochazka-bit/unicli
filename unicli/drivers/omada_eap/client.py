@@ -145,24 +145,51 @@ class EAPClient:
     FORM = ("ssidname", "ssidbcast", "securityMode", "radioID", "psk_version", "psk_cipher", "psk_key",
             "psk_key_update", "wpa_version", "acct_enable", "guest", "limit", "limit_download_unit",
             "limit_upload_unit")
+    # WPA-Enterprise (securityMode 2): the enterprise fieldset instead of the
+    # personal one.  The accounting inputs are disabled -- and so not sent --
+    # while accounting is off.  wpa_version: 1 WPA, 2 WPA2, 3 WPA/WPA2,
+    # 4 WPA3; wpa_cipher 3 is AES.
+    FORM_ENT = ("ssidname", "ssidbcast", "securityMode", "radioID", "psk_version", "wpa_version", "wpa_cipher",
+                "server", "port", "wpa_key", "acct_enable", "acct_server", "acct_port", "acct_key",
+                "acct_update_enable", "acct_update_interval", "wpa_key_update", "guest", "limit",
+                "limit_download_unit", "limit_upload_unit")
+    ACCT = ("acct_server", "acct_port", "acct_key", "acct_update_enable", "acct_update_interval")
+
+    @staticmethod
+    def _text(v) -> str:
+        if v is True:
+            return "1"
+        if v is False or v is None:
+            return ""
+        return str(v)
 
     @classmethod
     def form_row(cls, radio: int, row: dict) -> str:
-        """A WPA-Personal SSID as the add/edit form serialises it."""
-        def text(v):
-            if v is True:
-                return "1"
-            if v is False or v is None:
-                return ""
-            return str(v)
-        out = {"ssidname": text(row["ssidname"]), "ssidbcast": text(row.get("ssidbcast", 1)),
-               "securityMode": "3", "radioID": str(radio),
-               "psk_version": text(row.get("psk_version", 2)), "psk_cipher": text(row.get("psk_cipher", 3)),
+        """A WPA-Personal or WPA-Enterprise SSID as the add/edit form
+        serialises it."""
+        text = cls._text
+        common = {"ssidname": text(row["ssidname"]), "ssidbcast": text(row.get("ssidbcast", 1)),
+                  "radioID": str(radio), "guest": text(row.get("guest", 0)), "limit": text(row.get("limit") or False),
+                  "limit_download_unit": text(row.get("limit_download_unit") or 1),
+                  "limit_upload_unit": text(row.get("limit_upload_unit") or 1),
+                  "psk_version": text(row.get("psk_version") or 2)}
+        if int(row.get("securityMode") or 3) == 2:
+            acct = int(row.get("acct_enable") or 0) == 1
+            out = {**common, "securityMode": "2", "wpa_version": text(row.get("wpa_version") or 2),
+                   "wpa_cipher": text(row.get("wpa_cipher") or 3), "server": text(row["server"]),
+                   "port": text(row.get("port") or 1812), "wpa_key": text(row["wpa_key"]),
+                   "acct_enable": "1" if acct else "0", "acct_server": text(row.get("acct_server") or "0.0.0.0"),
+                   "acct_port": text(row.get("acct_port") or 1813), "acct_key": text(row.get("acct_key")),
+                   "acct_update_enable": text(row.get("acct_update_enable", 0)),
+                   "acct_update_interval": text(row.get("acct_update_interval") or 600),
+                   "wpa_key_update": text(row.get("wpa_key_update", 0))}
+            keys = [k for k in cls.FORM_ENT if acct or k not in cls.ACCT]
+            if acct and out["acct_update_enable"] != "1":
+                keys.remove("acct_update_interval")
+            return json.dumps({k: out[k] for k in keys}, separators=(",", ":"))
+        out = {**common, "securityMode": "3", "psk_cipher": text(row.get("psk_cipher", 3)),
                "psk_key": text(row["psk_key"]), "psk_key_update": text(row.get("psk_key_update", 0)),
-               "wpa_version": text(row.get("wpa_version") or 3), "acct_enable": text(row.get("acct_enable", 0)),
-               "guest": text(row.get("guest", 0)), "limit": text(row.get("limit") or False),
-               "limit_download_unit": text(row.get("limit_download_unit") or 1),
-               "limit_upload_unit": text(row.get("limit_upload_unit") or 1)}
+               "wpa_version": text(row.get("wpa_version") or 3), "acct_enable": text(row.get("acct_enable", 0))}
         return json.dumps({k: out[k] for k in cls.FORM}, separators=(",", ":"))
 
     def ssid_update(self, radio: int, old: dict, new: dict, index: int) -> None:
