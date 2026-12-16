@@ -275,7 +275,7 @@ class Verified:
         self.mac, self.pre_connect, self.username, self.password = mac, pre_connect, username, password
 
 
-def verify(ch: Channel, accounts: list[tuple[str, str]], dest_ip: str, timeout: float = 15,
+def verify(ch: Channel, accounts, dest_ip: str, timeout: float = 15,
            offer_spake: bool = True) -> Verified:
     """Run the controller side of verification on a fresh manage channel,
     up to VERIFY_RESULT_ACK. accounts: (username, password) candidates for
@@ -289,6 +289,10 @@ def verify(ch: Channel, accounts: list[tuple[str, str]], dest_ip: str, timeout: 
     if h.get("type") != MessageType.PRE_CONNECT_INFO:
         raise ECSPError(f"expected PRE_CONNECT_INFO, got {MessageType.name(h.get('type'))}")
     mac = mac_plain(h.get("mac", ""))
+    if callable(accounts):  # accounts may depend on which AP this is
+        accounts = accounts(mac)
+    if not accounts:
+        raise ECSPError(f"{mac} is not to be adopted by UniCLI")
     body = pci.get("body") or {}
     if body.get("preVerify") or body.get("pake") or body.get("features") or body.get("secureCap"):
         raise ECSPError("this AP asks for SPAKE2+ or quick adoption, which UniCLI does not do yet")
