@@ -323,20 +323,39 @@ class Controlled:
     def _on_close(self, sess: ctlserver.Session) -> None:
         self._applied.pop(sess.mac, None)
 
+    RESYNC_TIMEOUT = 150   # reconnect (~5 s) + the AP applying it all (~30 s) + slack
+
     def apply(self, dev: dict) -> None:
-        """Send the configuration again if the site networks changed. The
-        AP gets all of it (as TP-Link's controller does when it
-        re-provisions); its version moves on by one."""
-        sess = self.session(dev["mac"])
+        """Bring the AP to the site networks after a change. A second full
+        SET on a managed EAP670 is refused (errcode 100), after it has
+        reset itself part-way; TP-Link's controller re-sends everything
+        only through a rebuild. So does UniCLI: it drops the connection,
+        the AP comes back with REBUILD_REQUEST under the version it runs,
+        and as the configuration differs it gets all of it (login
+        included) in the answer. Radios restart, clients reconnect."""
+        mac = dev["mac"]
+        sess = self.session(mac)
         if not sess:
             raise APIError("waiting for the access point to connect")
         if not sess.configured.wait(60):
             raise APIError(sess.config_error or "the access point has not taken its first configuration")
         cfg = self.config(dev, sess.negotiation)
-        if self._applied.get(dev["mac"]) == digest(cfg):   # the clock alone is no change
+        want = digest(cfg)
+        if self._applied.get(mac) == want:   # the clock alone is no change
             return
-        sess.push_full(cfg)
-        self._record(sess, cfg)
+        log.info("%s: configuration changed; resynchronising through a reconnect", mac)
+        sess.close()
+        deadline = time.time() + self.RESYNC_TIMEOUT
+        while time.time() < deadline:
+            new = self.session(mac)
+            if new is not None and new is not sess and new.configured.wait(2):
+                if self._applied.get(mac) == want:
+                    return
+                if new.config_error:
+                    raise APIError(new.config_error)
+            time.sleep(1)
+        raise APIError("the access point did not come back with the new configuration "
+                       f"within {self.RESYNC_TIMEOUT} s")
 
     # -- status -------------------------------------------------------------------
     def poll(self, dev: dict) -> tuple[dict, dict]:

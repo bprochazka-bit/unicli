@@ -32,6 +32,24 @@ log = logging.getLogger("unicli.omada.ctl")
 
 INVITE_EVERY = 30.0          # seconds between PRE_ADOPT_REQUESTs to one AP
 SET_TIMEOUT = 30.0
+
+
+def refusal_detail(rb: dict, sent: dict) -> str:
+    """What the AP said about a refused SET: the keys it refused (those with
+    an errcode of their own) and its other result fields."""
+    bad = [k for k, v in rb.items() if isinstance(v, dict) and v.get("errcode") not in (0, None)]
+    other = {k: v for k, v in rb.items() if not isinstance(v, (dict, list)) and k not in ("errcode", "sequenceId")}
+    parts = []
+    if bad:
+        parts.append("refused: " + ", ".join(f"{k} ({rb[k].get('errcode')})" for k in bad))
+    if other:
+        parts.append(", ".join(f"{k} {v}" for k, v in other.items()))
+    lists = [k for k, v in rb.items() if isinstance(v, list)]
+    if lists:
+        parts.append("lists: " + ", ".join(f"{k}={str(rb[k])[:200]}" for k in lists))
+    if not parts and sent:
+        parts.append("no detail; sent " + ", ".join(sorted(sent)))
+    return "; " + "; ".join(parts) if parts else ""
 REBUILD_TIMEOUT = 120.0   # the EAP670 takes ~30 s to apply a whole configuration (radios restart)
 
 
@@ -226,7 +244,10 @@ class Session:
                         log.info("%s: unexpected %s (seq %s; %s)", self.mac, T.name(t), h.get("seq"),
                                  ", ".join(sorted(b)) or "no body")
         except (OSError, ConnectionError, ecsp.ECSPError) as e:
-            log.info("%s: manage channel closed: %s", self.mac, e)
+            if self.closed.is_set():
+                log.info("%s: manage channel closed by UniCLI", self.mac)
+            else:
+                log.info("%s: manage channel closed: %s", self.mac, e)
         finally:
             self.close()
 
@@ -257,7 +278,8 @@ class Session:
             self._waiting.pop(seq, None)
         rb = resp.get("body") or {}
         if rb.get("errcode", resp["header"].get("error", 0)) not in (0, None):
-            raise ecsp.ECSPError(f"{self.mac}: the AP refused the change (errcode {rb.get('errcode')})")
+            raise ecsp.ECSPError(f"{self.mac}: the AP refused the change (errcode {rb.get('errcode')}"
+                                 f"{refusal_detail(rb, keys)})")
         return rb
 
     def _request(self, type_: int, body: dict, timeout: float) -> dict:
@@ -293,12 +315,6 @@ class Session:
     def local_ip(self) -> str:
         """The address of this end of the connection: the one the AP reaches."""
         return self.ch.sock.getsockname()[0]
-
-    def push_full(self, keys: dict, timeout: float = REBUILD_TIMEOUT) -> dict:
-        """The whole configuration again, under the next version."""
-        with self._lock:
-            self.config_version = ecsp.next_config_version(self.config_version)
-        return self._set(keys, True, timeout)
 
     def forget(self, reset: bool = True) -> None:
         """Release the AP (reset: back to its factory settings)."""

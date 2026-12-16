@@ -603,8 +603,11 @@ access point's own settings**: from then on it runs only what UniCLI sends,
 and its local login is a random one UniCLI keeps for it (`unicli login
 DEVICE` shows it; every device's own login is shown the same way, and
 each showing is logged as an event). Any change to
-the site networks or RADIUS profiles sends the whole configuration again
-(radios restart, clients reconnect). Status, clients and their VLANs come
+the site networks or RADIUS profiles reaches the access point as TP-Link's
+controller resynchronises one: UniCLI drops the connection, the access
+point comes back within a few seconds asking to rebuild, and gets the whole
+configuration in the answer (about a minute in all; radios restart, clients
+reconnect). Status, clients and their VLANs come
 from the reports the access point sends every few seconds. SSH on a managed access point is kept off. An access point that
 loses its connection (a UniCLI restart, a network blip) comes back on its
 own and keeps running; if its configuration has changed meanwhile it gets

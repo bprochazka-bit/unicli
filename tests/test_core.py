@@ -3179,17 +3179,25 @@ class OmadaControllerModeTest(unittest.TestCase):
                                                          "tx_power": "28dBm"}])
         self.assertEqual(self.drv.caps(dev), frozenset({"locate", "reboot", "upgrade"}))
         self.assertEqual([self.ctl.api_network_status()[v]["devices"][0]["state"] for v in ("0", "20")], ["ok", "ok"])
-        # a changed site network: the whole configuration again, one version on
+        # a changed site network: UniCLI drops the connection; the AP comes back
+        # with a rebuild request and gets the whole configuration (login included)
         import threading
+        from unicli.drivers.omada_eap import ecsp
         t = threading.Thread(target=self.ctl.api_network_set, args=(20,),
                              kwargs={"ssids": [{"name": "corp2", "security": "wpa2", "passphrase": "p" * 10}]})
         t.start()
+        with self.assertRaises((OSError, ConnectionError, ecsp.ECSPError)):
+            ap.recv()
+        ap = self.verified_channel(pw)
+        ap.send({"header": self.H(36864, seq=5), "body": {"configVersion": 1}})
         again = ap.recv()
-        self.assertEqual(again["header"]["type"], 4096)
-        self.assertEqual(again["body"]["configVersion"], 2)
+        self.assertEqual((again["header"]["type"], again["body"]["configVersion"], again["body"]["reset"]),
+                         (40960, 2, 0))
         self.assertEqual(sorted(s["ssidName"] for s in again["body"]["ssid_2G"]["ssid"]), ["corp", "corp2", "home"])
-        self.answer(ap, again)
-        t.join(10)
+        self.assertEqual(again["body"]["userAccount"]["curPassword"], hashlib.md5(b"admin").hexdigest().upper())
+        ap.send({"header": self.H(86016, seq=5), "body": {"errcode": 0}})
+        t.join(20)
+        self.assertFalse(t.is_alive())
         self.assertTrue(self.wait(in_sync))
         # applying again with only the clock moved on: nothing sent
         self.drv.controlled.apply(self.store.get_device(self.mac))
