@@ -2479,3 +2479,44 @@ class RTLPlaygroundKeyTest(RTLPlaygroundTest):
         self.store.upsert_device(self.mac, cfgversion=None)
         self.drv._job(self.mac, True)
         self.assertFalse([x for x in self.sw.startup.split("\n") if x.startswith("passwd")])
+
+
+class ECSPTransportTest(unittest.TestCase):
+    """Omada ECSP framing, against the shapes an EAP670 (fw 1.3.13) sends."""
+    DISCOVERY = {"header": {"version": "1.3.0", "mac": "02-00-00-00-FA-01", "type": 1, "device": "ap", "error": 0,
+                            "dest": "c21f969b5f03d33d43e04f8f136e7682", "verCap": 3},
+                 "body": {"deviceInfo": {"model": "EAP670", "firmwareVersion": "1.3.13 Build 20260828 Rel. 12552",
+                                         "ip": "10.0.0.9"}}}
+
+    def test_udp_and_pre_adopt(self):
+        from unicli.drivers.omada_eap import ecsp
+        d = ecsp.udp_pack(self.DISCOVERY)
+        self.assertEqual(int.from_bytes(d[:4], "big"), len(d) - 4)
+        self.assertEqual(ecsp.udp_unpack(d), self.DISCOVERY)
+        with self.assertRaises(ecsp.ECSPError):
+            ecsp.udp_unpack(d[:-1])
+        r = ecsp.pre_adopt_request(self.DISCOVERY)
+        self.assertEqual(r, {"header": {"version": "1.3.0", "mac": "02-00-00-00-FA-01", "type": 2, "error": 0,
+                                        "dest": "c21f969b5f03d33d43e04f8f136e7682"},
+                             "body": {"adoptPort": 29814}})
+        self.assertEqual(list(r["header"]), ["version", "mac", "type", "error", "dest"])  # TP-Link's order
+        self.assertEqual((ecsp.ecsp_major("1.3.0"), ecsp.ecsp_major("x 4.0.0"), ecsp.ecsp_major(None)), (1, 4, 1))
+
+    def test_tcp_frames_and_ping(self):
+        import socket
+        from unicli.drivers.omada_eap import ecsp
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        ch = ecsp.Channel(a, None)
+        msg = ecsp.message(ecsp.header(ecsp.MessageType.INFORM_REQUEST, "02:00:00:00:fa:01", "1.3.0"), {"x": 1})
+        b.sendall(ecsp.frame(msg, False))                       # old format
+        self.assertEqual(ch.recv(), msg)
+        b.sendall(ecsp.frame(None, True, ecsp.FRAME_PING) + ecsp.frame(msg, True))  # ping, then a magic frame
+        self.assertEqual(ch.recv(), msg)
+        self.assertEqual(b.recv(100), b"\x00\x00\x00\x02\xf0\x02")  # the pong
+        ch.magic = True
+        ch.send(msg)
+        raw = b.recv(1000)
+        self.assertEqual(raw[4:6], b"\xf0\x03")
+        self.assertEqual(json.loads(raw[6:]), msg)

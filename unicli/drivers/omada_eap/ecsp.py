@@ -1,0 +1,219 @@
+"""ECSP, the protocol between Omada access points and their controller:
+the transport layer (no adoption logic yet).
+
+- Discovery: the AP broadcasts DISCOVERY (type 1) to UDP 29810 every ~13 s
+  while it has no controller. A controller answers with a unicast
+  PRE_ADOPT_REQUEST (type 2) giving the TCP port to connect to; the AP takes
+  the controller's address from the datagram's source.
+- Manage channel: the AP connects to TCP 29814 with TLS (the controller is
+  the TLS server) and the two sides exchange JSON messages.
+
+Every message is JSON: {"header": {...}, "body": {...}}; header fields are
+sent in TP-Link's order and nulls are left out. On UDP a datagram is a
+uint32 big-endian length and the JSON. On TCP (inside TLS) a frame is a
+uint32 big-endian length, then either the JSON ("old format") or, once
+both sides agreed on the "magic" feature, 0xF0, a type byte (1 PING,
+2 PONG, 3 DATA) and the JSON.
+
+The AP checks the controller's TLS certificate against the TP-Link root
+built into its firmware, so the TLS server needs a certificate chain the
+AP accepts. UniCLI does not ship one: it is read from the paths given in
+the configuration.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import ssl
+import struct
+import threading
+
+DISCOVERY_PORT = 29810
+MANAGE_PORT = 29814
+
+MAGIC = 0xF0
+FRAME_PING, FRAME_PONG, FRAME_DATA = 1, 2, 3
+MAX_FRAME = 10 * 1024 * 1024
+MAX_UDP = 2000
+
+
+class MessageType:
+    DISCOVERY = 1
+    PRE_ADOPT_REQUEST = 2
+    PRE_CONNECT_INFO = 3
+    PRE_CONNECT_INFO_ACK = 4
+    INFORM_REQUEST = 256
+    INFORM_RESPONSE = 512
+    SET_REQUEST = 4096
+    INIT_SYNC = 4352
+    SET_RESPONSE = 8192
+    FORGET_REQUEST = 16384
+    GET_REQUEST = 24576
+    GET_RESPONSE = 28672
+    UPGRADE_REQUEST_V2 = 69632
+    UPGRADE_NOTIFY_REQUEST = 77824
+    FORGET_REQUEST_NO_RESET = 131072
+    PRE_CONNECT_INFO_RESPONSE = 1048576
+    DEVICE_VERIFY_INFO = 1048577
+    DEVICE_VERIFY_RESPONSE = 1048578
+    SYSTEM_VERIFY_RESULT = 1048579
+    DEVICE_NEGOTIATION = 1048580
+    SYSTEM_NEGOTIATION = 1048581
+    INIT_SYNC_RESULT = 1048582
+    VERIFY_SYS_REQ = 1048592
+    VERIFY_DEV_REQ = 1048593
+    VERIFY_DEV_RESP = 1048594
+    DEVICE_NEGOTIATION_REQUEST = 1048595
+    REPORT = 1376256
+
+    @classmethod
+    def name(cls, value: int) -> str:
+        for k, v in vars(cls).items():
+            if v == value and k.isupper():
+                return k
+        return str(value)
+
+
+class ECSPError(Exception):
+    pass
+
+
+HEADER_ORDER = ("seq", "version", "verCap", "device", "mac", "type", "error", "compress", "dest",
+                "timestamp", "ip", "seqNum", "last")
+
+
+def mac_db(mac: str) -> str:
+    """TP-Link's form of a MAC address in messages: AA-BB-CC-DD-EE-FF."""
+    return mac.replace(":", "-").upper()
+
+
+def mac_plain(mac: str) -> str:
+    """aa:bb:cc:dd:ee:ff, UniCLI's form."""
+    return mac.replace("-", ":").lower()
+
+
+def ecsp_major(version: str | None) -> int:
+    """The protocol major version from a header version such as "1.3.0" or
+    "<x> 4.0.0" (the part after the last blank counts)."""
+    if not version:
+        return 1
+    v = version.rsplit(" ", 1)[-1]
+    try:
+        return int(v.split(".")[0])
+    except ValueError:
+        return 1
+
+
+def header(type_: int, mac: str, version: str | None = None, seq: int | None = None, error: int = 0,
+           **extra) -> dict:
+    h = {"seq": seq, "version": version, "mac": mac_db(mac), "type": type_, "error": error, **extra}
+    return {k: h[k] for k in (*HEADER_ORDER, *[k for k in h if k not in HEADER_ORDER]) if h.get(k) is not None}
+
+
+def message(hdr: dict, body: dict | None = None) -> dict:
+    m = {"header": hdr}
+    if body is not None:
+        m["body"] = {k: v for k, v in body.items() if v is not None}
+    return m
+
+
+def dumps(msg: dict) -> bytes:
+    return json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def loads(data: bytes) -> dict:
+    try:
+        msg = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as e:
+        raise ECSPError(f"not ECSP JSON: {e}") from None
+    if not isinstance(msg, dict) or not isinstance(msg.get("header"), dict):
+        raise ECSPError("ECSP message without a header")
+    return msg
+
+
+# -- UDP ---------------------------------------------------------------------
+def udp_pack(msg: dict) -> bytes:
+    payload = dumps(msg)
+    if len(payload) > MAX_UDP:
+        raise ECSPError(f"UDP message of {len(payload)} bytes (at most {MAX_UDP})")
+    return struct.pack(">I", len(payload)) + payload
+
+
+def udp_unpack(datagram: bytes) -> dict:
+    if len(datagram) < 4:
+        raise ECSPError("short datagram")
+    n = struct.unpack(">I", datagram[:4])[0]
+    if n != len(datagram) - 4 or n > MAX_UDP:
+        raise ECSPError("datagram length does not match")
+    return loads(datagram[4:])
+
+
+def pre_adopt_request(discovery: dict, adopt_port: int = MANAGE_PORT) -> dict:
+    """The answer to an AP's DISCOVERY that sends it to our manage port."""
+    h = discovery["header"]
+    return message(header(MessageType.PRE_ADOPT_REQUEST, h["mac"], h.get("version"), dest=h.get("dest")),
+                   {"adoptPort": adopt_port})
+
+
+# -- TCP frames ----------------------------------------------------------------
+def frame(msg: dict | None, magic: bool, kind: int = FRAME_DATA) -> bytes:
+    payload = dumps(msg) if msg is not None else b""
+    if magic:
+        payload = bytes((MAGIC, kind)) + payload
+    return struct.pack(">I", len(payload)) + payload
+
+
+class Channel:
+    """One AP's manage connection: reads and writes ECSP frames, answers
+    PINGs. Thread-safe for sending."""
+
+    def __init__(self, sock: socket.socket, peer: tuple):
+        self.sock = sock
+        self.peer = peer
+        self.magic = False          # set once PRE_CONNECT_INFO_ACK negotiated it
+        self.lock = threading.Lock()
+
+    def _read(self, n: int) -> bytes:
+        buf = b""
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("the AP closed the connection")
+            buf += chunk
+        return buf
+
+    def recv(self) -> dict:
+        """The next message; PINGs are answered on the way."""
+        while True:
+            n = struct.unpack(">I", self._read(4))[0]
+            if n < 2 or n > MAX_FRAME:
+                raise ECSPError(f"bad frame length {n}")
+            data = self._read(n)
+            if data[0] == MAGIC and data[1] in (FRAME_PING, FRAME_DATA):
+                if data[1] == FRAME_PING:
+                    with self.lock:
+                        self.sock.sendall(frame(None, True, FRAME_PONG))
+                    continue
+                data = data[2:]
+            return loads(data)
+
+    def send(self, msg: dict, magic: bool | None = None) -> None:
+        with self.lock:
+            self.sock.sendall(frame(msg, self.magic if magic is None else magic))
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def server_context(chain: str, key: str) -> ssl.SSLContext:
+    """TLS server context for the manage port. The AP may present a client
+    certificate; it is not needed and not checked."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(chain, key)
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
