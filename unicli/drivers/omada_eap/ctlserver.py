@@ -292,7 +292,8 @@ class ECSPServer:
                     raise ecsp.ECSPError("the AP wants TLS, but no controller certificate is configured")
                 raw = self.tls.wrap_socket(raw, server_side=True)
             ch = ecsp.Channel(raw, peer)
-            v = ecsp.verify(ch, self.accounts, self.bind_ip)
+            # the address the AP reached us on: the one it should come back to
+            v = ecsp.verify(ch, self.accounts, raw.getsockname()[0])
             sess = Session(self, ch, v)
             old = self.sessions.get(v.mac)
             if old:

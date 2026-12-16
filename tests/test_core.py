@@ -2957,6 +2957,7 @@ class OmadaControllerModeTest(unittest.TestCase):
         self.addCleanup(ap.close)
         ap.send({"header": self.H(3, seq=0), "body": {}})
         r = ap.recv()
+        self.assertEqual(r["body"]["destIp"], "127.0.0.1")   # the address it reached, not inform_host
         pwh = ecsp.password_hash("pw", None, None)   # still its standalone login
         ap.send({"header": self.H(1048577), "body": {
             "auth": ecsp.legacy_auth("admin", pwh, r["body"]["randomKeyForDeviceVerify"]),

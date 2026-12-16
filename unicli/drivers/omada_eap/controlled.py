@@ -94,7 +94,7 @@ class Controlled:
             return [f"omada_controller: no {chain} and {key}; Omada controller mode disabled"]
         try:
             self.server = ctlserver.ECSPServer(
-                self.s.resolved_inform_host(), chain, key, self.accounts,
+                self.s.listen or "0.0.0.0", chain, key, self.accounts,
                 build_negotiation=lambda sess: ctlconfig.negotiation(self.controller_id(), self.account(sess.mac)),
                 build_config=self._initial_config, on_session=self._on_session,
                 on_configured=self._on_configured, on_close=self._on_close,
