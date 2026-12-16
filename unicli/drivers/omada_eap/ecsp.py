@@ -255,7 +255,8 @@ class Verified:
         self.mac, self.pre_connect, self.username, self.password = mac, pre_connect, username, password
 
 
-def verify(ch: Channel, accounts: list[tuple[str, str]], dest_ip: str, timeout: float = 15) -> Verified:
+def verify(ch: Channel, accounts: list[tuple[str, str]], dest_ip: str, timeout: float = 15,
+           offer_spake: bool = True) -> Verified:
     """Run the controller side of verification on a fresh manage channel,
     up to VERIFY_RESULT_ACK. accounts: (username, password) candidates for
     the AP's local account. Changes nothing on the AP: what follows
@@ -274,8 +275,8 @@ def verify(ch: Channel, accounts: list[tuple[str, str]], dest_ip: str, timeout: 
     dev_key = str(uuid.uuid4())
     ch.send(message(header(MessageType.PRE_CONNECT_INFO_RESPONSE, mac, PROTOCOL_VERSION, seq=h.get("seq")), {
         "randomKeyForDeviceVerify": dev_key, "destIp": dest_ip, "destPort": MANAGE_PORT,
-        "destDiscPort": DISCOVERY_PORT, "cipherCap": [CIPHER_SHA256, CIPHER_MD5], "encryptCap": 65540,
-        "spakeEnable": 1}))
+        "destDiscPort": DISCOVERY_PORT, "cipherCap": [CIPHER_SHA256, CIPHER_MD5],
+        "encryptCap": 65540 if offer_spake else 65536, "spakeEnable": 1 if offer_spake else 0}))
     dvi = ch.recv()
     if dvi["header"].get("type") != MessageType.DEVICE_VERIFY_INFO:
         raise ECSPError(f"expected DEVICE_VERIFY_INFO, got {MessageType.name(dvi['header'].get('type'))}")
