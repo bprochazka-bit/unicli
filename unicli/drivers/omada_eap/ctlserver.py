@@ -208,8 +208,14 @@ class Session:
                         threading.Thread(target=self._send_full_config, daemon=True,
                                          name=f"ecsp-cfg-{self.mac}").start()
                     self.server.on_inform(self, b)
+                elif t == T.UPGRADE_NOTIFY_REQUEST:
+                    b = ecsp.body_of(m) if isinstance(m.get("body"), dict) else {}
+                    if b.get("needReply", True):
+                        self.ch.send(ecsp.message(self._hdr(T.UPGRADE_NOTIFY_RESPONSE, seq=self._next_seq()), {}))
+                    self.server.on_upgrade(self, b.get("content") or {})
                 else:
-                    # a result: SET_RESPONSE, or the AP's answer to a rebuild, matched by sequence
+                    # a result: SET_RESPONSE, the AP's answer to a rebuild or an
+                    # upgrade request, matched by sequence
                     b = ecsp.body_of(m) if isinstance(m.get("body"), dict) else {}
                     key = b.get("sequenceId", h.get("seq"))
                     w = self._waiting.get(key)
@@ -229,14 +235,16 @@ class Session:
         return self._set(keys, False, timeout)
 
     def _set(self, keys: dict, full: bool, timeout: float = SET_TIMEOUT) -> dict:
-        """A full SET carries the current configVersion; an incremental one
-        the version it starts from and configVersionInc 1, which moves the
-        version on by one."""
+        """A full SET carries the configVersion the AP is to run; an
+        incremental one only configVersionInc 1, and the AP moves its version
+        on by one itself (TP-Link's controller leaves configVersion out: the
+        EAP670 takes one given there as is, and the versions part)."""
         seq = self._next_seq()
         with self._lock:
-            body = {"sequenceId": seq, "configVersion": self.config_version, **keys}
-            if not full:
-                body["configVersionInc"] = 1
+            if full:
+                body = {"sequenceId": seq, "configVersion": self.config_version, **keys}
+            else:
+                body = {"sequenceId": seq, "configVersionInc": 1, **keys}
                 self.config_version = ecsp.next_config_version(self.config_version)
             ev = threading.Event()
             self._waiting[seq] = [ev, None]
@@ -251,6 +259,40 @@ class Session:
         if rb.get("errcode", resp["header"].get("error", 0)) not in (0, None):
             raise ecsp.ECSPError(f"{self.mac}: the AP refused the change (errcode {rb.get('errcode')})")
         return rb
+
+    def _request(self, type_: int, body: dict, timeout: float) -> dict:
+        """Send a message and wait for the answer with the same seq; its body."""
+        seq = self._next_seq()
+        ev = threading.Event()
+        with self._lock:
+            self._waiting[seq] = [ev, None]
+        try:
+            self.ch.send(ecsp.message(self._hdr(type_, seq=seq), {"sequenceId": seq, **body}
+                                      if type_ == T.SET_REQUEST else body))
+            if not ev.wait(timeout):
+                raise ecsp.ECSPError(f"{self.mac}: no answer within {timeout:.0f}s")
+            resp = self._waiting[seq][1]
+        finally:
+            self._waiting.pop(seq, None)
+        rb = resp.get("body") if isinstance(resp.get("body"), dict) else {}
+        code = rb.get("errcode", resp["header"].get("error", 0))
+        if code not in (0, None) or resp["header"].get("error", 0) != 0:
+            raise ecsp.ECSPError(f"{self.mac}: the AP refused it (errcode {code})")
+        return rb
+
+    def action(self, keys: dict, timeout: float = 60) -> dict:
+        """A SET that changes no configuration (reboot): no version fields."""
+        return self._request(T.SET_REQUEST, keys, timeout)
+
+    def upgrade(self, link: str, timeout: float = 60) -> dict:
+        """Ask the AP to fetch firmware from link, write it and reboot."""
+        return self._request(T.UPGRADE_REQUEST_V2, {"rebootAfterUpgrade": True, "downloadLink": link,
+                                                    "maxDownloadTime": 600, "upgradeSceneCode": 3}, timeout)
+
+    @property
+    def local_ip(self) -> str:
+        """The address of this end of the connection: the one the AP reaches."""
+        return self.ch.sock.getsockname()[0]
 
     def push_full(self, keys: dict, timeout: float = REBUILD_TIMEOUT) -> dict:
         """The whole configuration again, under the next version."""
@@ -289,6 +331,7 @@ class ECSPServer:
         self.on_configured = on_configured or (lambda s: None)
         self.load_negotiation = lambda mac: None  # mac -> the AP's last DEVICE_NEGOTIATION body
         self.runs = lambda sess, version, cfg: False  # does the AP run cfg already, under version?
+        self.on_upgrade = lambda sess, content: None  # upgrade progress the AP reports
         self.on_session = on_session or (lambda s: None)
         self.on_inform = on_inform or (lambda s, b: None)
         self.on_close = on_close or (lambda s: None)

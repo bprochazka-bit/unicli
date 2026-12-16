@@ -54,8 +54,10 @@ class MessageType:
     FORGET_REQUEST = 16384
     GET_REQUEST = 24576
     GET_RESPONSE = 28672
-    UPGRADE_REQUEST_V2 = 69632
-    UPGRADE_NOTIFY_REQUEST = 77824
+    UPGRADE_REQUEST_V2 = 69632      # controller -> AP: {rebootAfterUpgrade, downloadLink, maxDownloadTime}
+    UPGRADE_RESPONSE_V2 = 73728     # AP -> controller, seq echoed: {errcode, estimateUpgradeTime, ...}
+    UPGRADE_NOTIFY_REQUEST = 77824  # AP -> controller: progress {content: {errcode, stage, reboot}}
+    UPGRADE_NOTIFY_RESPONSE = 81920
     FORGET_REQUEST_NO_RESET = 131072
     PRE_CONNECT_INFO_RESPONSE = 1048576
     DEVICE_VERIFY_INFO = 1048577

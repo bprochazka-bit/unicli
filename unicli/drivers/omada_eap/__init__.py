@@ -74,8 +74,7 @@ class OmadaEAPDriver(PushDriver):
         return self.controlled.start()
 
     def caps(self, dev: dict) -> frozenset[str]:
-        # commands go over the web interface, which a controlled AP has not
-        return frozenset() if self.controlled.is_controlled(dev) else self.capabilities
+        return self.capabilities   # standalone over the web interface, controlled over ECSP
 
     def connect(self, host: str, username: str, password: str):
         return EAPClient(host, username, password)
@@ -472,6 +471,10 @@ class OmadaEAPDriver(PushDriver):
     def expand(self, dev: dict, cmd: dict) -> list[dict]:
         # commands are carried out at once; nothing is queued
         a = cmd["action"]
+        if self.controlled.is_controlled(dev):
+            what = self.controlled.command(dev, cmd)
+            self.store.event(dev["mac"], "command", what)
+            return []
         try:
             if a == "locate":
                 self.client(dev).locate(cmd.get("on", True))

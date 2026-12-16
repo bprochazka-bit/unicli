@@ -608,8 +608,12 @@ the site networks or RADIUS profiles sends the whole configuration again
 from the reports the access point sends every few seconds. SSH on a managed access point is kept off. An access point that
 loses its connection (a UniCLI restart, a network blip) comes back on its
 own and keeps running; if its configuration has changed meanwhile it gets
-the new one, otherwise nothing is resent. Locate, reboot
-and upgrade are not available in controller mode yet. `wpa3` personal
+the new one, otherwise nothing is resent. Locate, reboot and upgrade work as usual (`unicli locate|reboot|upgrade`):
+locate turns itself off after 10 minutes, and for an upgrade the access
+point downloads the image itself from UniCLI over HTTPS (TCP 8044, a random
+link per upgrade, with the same certificate as the manage port).
+Daylight-saving changes reach the access point without a restart, and
+`unicli show` counts its Wi-Fi clients per band. `wpa3` personal
 (SAE only) and `--radius-vlan required` have no setting on these access
 points and are refused.
 

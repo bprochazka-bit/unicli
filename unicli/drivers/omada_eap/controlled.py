@@ -24,7 +24,7 @@ import threading
 import time
 
 from ...errors import APIError
-from . import ctlconfig, ctlserver, ecsp
+from . import ctlconfig, ctlserver, ecsp, fwserver
 
 log = logging.getLogger("unicli")
 
@@ -43,6 +43,9 @@ def uptime_seconds(v) -> int | None:
         return None
     d, h, mi, s = (int(x or 0) for x in m.groups())
     return ((d * 24 + h) * 60 + mi) * 60 + s
+
+
+BANDS = {0: "2.4 GHz", 1: "5 GHz", 2: "5 GHz (2)", 3: "6 GHz"}   # a client's "rid": the radio it is on
 
 
 def digest(cfg: dict) -> str:
@@ -66,12 +69,15 @@ def _scrub(o):
 class Controlled:
     """The controller-mode side of the Omada EAP driver."""
     PORTS = (ecsp.DISCOVERY_PORT, ecsp.MANAGE_PORT)
+    FW_PORT = fwserver.PORT
 
     def __init__(self, drv):
         self.drv = drv
         self.ctl, self.store, self.s = drv.ctl, drv.store, drv.s
         self.server: ctlserver.ECSPServer | None = None
         self._applied: dict[str, str] = {}    # mac -> digest of the configuration the AP runs
+        self._locate: dict[str, threading.Timer] = {}   # mac -> the timer that ends locating
+        self.fw: fwserver.FirmwareServer | None = None
         self._lock = threading.Lock()
 
     # -- which APs ---------------------------------------------------------------
@@ -125,6 +131,8 @@ class Controlled:
                 discovery_port=self.PORTS[0], manage_port=self.PORTS[1])
             self.server.load_negotiation = lambda mac: self.store.get_setting(NEGOTIATION_KEY.format(mac))
             self.server.runs = self._runs
+            self.server.on_upgrade = self._on_upgrade
+            self.fw = fwserver.FirmwareServer(self.s.listen or "0.0.0.0", chain, key, self.FW_PORT)
             self.server.start()
         except (OSError, RuntimeError, ValueError) as e:
             self.server = None
@@ -134,8 +142,82 @@ class Controlled:
         return []
 
     def stop(self) -> None:
+        for t in self._locate.values():
+            t.cancel()
         if self.server:
             self.server.stop()
+        if self.fw:
+            self.fw.stop()
+
+    # -- commands ------------------------------------------------------------------
+    LOCATE_SECONDS = 600   # TP-Link's controller shows an AP as locating for 10 minutes
+    UPGRADE_ERRORS = {-1: "the download failed", -2: "the image did not validate",
+                      50002: "it already runs this firmware", 314: "writing the firmware failed"}
+
+    def command(self, dev: dict, cmd: dict) -> str:
+        """locate, reboot or upgrade over the manage connection; what was done."""
+        sess = self.session(dev["mac"])
+        if not sess or not sess.configured.is_set():
+            raise APIError("the access point is not connected (controller mode)")
+        a = cmd["action"]
+        try:
+            if a == "locate":
+                on = bool(cmd.get("on", True))
+                self._set_locate(sess, on)
+                return f"locate {'on' if on else 'off'}" + (f" (off again in {self.LOCATE_SECONDS // 60} minutes)"
+                                                            if on else "")
+            if a == "reboot":
+                sess.action({"system": {"action": 0}})
+                sess.close()   # as TP-Link's controller does; the AP comes back on its own
+                return "reboot (back in about 2 minutes)"
+            if a == "upgrade":
+                data, name = self.drv._image(cmd)
+                link = self.fw.offer(data, sess.local_ip)
+                r = sess.upgrade(link)
+                est = sum(int(r.get(k) or 0) for k in ("estimateUpgradeTime", "estimateRebootTime"))
+                return (f"firmware {name} ({len(data) >> 20} MB) offered; the access point downloads it, writes "
+                        f"it and reboots" + (f" (about {est // 60 + 1} minutes)" if est else " (3-5 minutes)"))
+        except ecsp.ECSPError as e:
+            raise APIError(str(e)) from None
+        raise APIError(f"controller mode: no {a}")
+
+    def _set_locate(self, sess: ctlserver.Session, on: bool) -> None:
+        t = self._locate.pop(sess.mac, None)
+        if t:
+            t.cancel()
+        sess.set({"led": {"enable": "on", "locate": on}})
+        self._bump(sess)
+        if on:
+            def off():
+                self._locate.pop(sess.mac, None)
+                if sess.closed.is_set():
+                    return
+                try:
+                    sess.set({"led": {"enable": "on", "locate": False}})
+                    self._bump(sess)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("%s: locate off: %s", sess.mac, e)
+            t = threading.Timer(self.LOCATE_SECONDS, off)
+            t.daemon = True
+            self._locate[sess.mac] = t
+            t.start()
+
+    def _bump(self, sess: ctlserver.Session) -> None:
+        """An incremental SET moved the AP's version on."""
+        a = self.store.get_setting(APPLIED_KEY.format(sess.mac)) or {}
+        self.store.set_setting(APPLIED_KEY.format(sess.mac), {**a, "version": sess.config_version})
+
+    def _on_upgrade(self, sess: ctlserver.Session, content: dict) -> None:
+        code, stage = content.get("errcode"), content.get("stage")
+        if code not in (0, 1, None):
+            text = f"firmware upgrade failed: {self.UPGRADE_ERRORS.get(code, f'error {code}')} (stage {stage})"
+        elif str(stage) in ("UPGRADE", "4"):
+            text = "firmware written" + (", rebooting" if content.get("reboot") else "")
+        else:
+            text = f"firmware upgrade: {'downloaded and validated' if str(stage) in ('DOWNVAL', '3') else stage}"
+        log.info("%s: %s", sess.mac, text)
+        with self.ctl.lock:
+            self.store.event(sess.mac, "upgrade", text)
 
     def session(self, mac: str) -> ctlserver.Session | None:
         return self.server.sessions.get(mac) if self.server else None
@@ -152,8 +234,10 @@ class Controlled:
 
     def _initial_config(self, sess: ctlserver.Session) -> dict:
         dev = self.store.get_device(sess.mac)
-        # after a rebuild the account goes with the configuration (no negotiation set it)
-        cur = (sess.verified.username, sess.verified.password) if sess.rebuild is not None else None
+        # a rebuild resets the AP's login to the factory one before it applies the
+        # configuration: the account goes with it, from admin/admin (as TP-Link's
+        # controller always sends it; seen on the EAP670)
+        cur = ("admin", "admin") if sess.rebuild is not None else None
         cfg = self.config(dev, sess.negotiation, current=cur)
         sess.pending = cfg
         return cfg
@@ -278,7 +362,24 @@ class Controlled:
         return {"hostname": d.get("name"), "uptime": uptime_seconds(d.get("upTime")), "cpu": d.get("cpuUti"),
                 "mem": d.get("memUti"), "netmask": d.get("mask"), "mode": "controller",
                 "ssids": sorted({c["ssid"] for c in e.get("clients") or [] if c.get("ssid")}),
+                "radios": Controlled._radios(e),
                 "wifi_clients": len(e.get("clients") or [])}
+
+    @staticmethod
+    def _radios(e: dict) -> list[dict]:
+        """Per radio, from its wSettings_* report: channel ("120 / 5600MHz"),
+        width, power, and the clients on it (by their "rid")."""
+        out = []
+        for rid, (band, key) in enumerate((("2.4 GHz", "wSettings_2G"), ("5 GHz", "wSettings_5G"),
+                                           ("5 GHz (2)", "wSettings_5G2"), ("6 GHz", "wSettings_6G"))):
+            w = e.get(key)
+            if not isinstance(w, dict):
+                continue
+            ch = str(w.get("ch") or "").split("/")[0].strip()
+            out.append({"band": band, "channel": f"{ch} ({w['bw']})" if ch and w.get("bw") else ch or None,
+                        "clients": sum(1 for c in e.get("clients") or [] if c.get("rid") == rid),
+                        "tx_power": w.get("txPower")})
+        return out
 
     @staticmethod
     def clients(raw: dict) -> list[dict]:
@@ -286,6 +387,7 @@ class Controlled:
         for c in raw["ecsp"].get("clients") or []:
             if c.get("mac"):
                 out.append({"mac": c["mac"].replace("-", ":").lower(), "ip": c.get("ip") or None, "port": None,
+                            "band": BANDS.get(c.get("rid")),
                             "vlan": int(c.get("vlan") or 0)})   # 0 = untagged
         return out
 
