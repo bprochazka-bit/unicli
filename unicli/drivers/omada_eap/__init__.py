@@ -55,7 +55,7 @@ class OmadaEAPDriver(PushDriver):
     name = "omada-eap"
     title = "Omada access point"
     site_role = "ap"
-    capabilities = frozenset({"locate"})
+    capabilities = frozenset({"locate", "reboot", "upgrade"})
     default_login = ("admin", "admin")
     poll_interval = 30
 
@@ -394,12 +394,57 @@ class OmadaEAPDriver(PushDriver):
             out[vid] = ("pending", "; ".join(bad)) if bad else ("ok", ", ".join(good))
         return out
 
+    MAX_IMAGE = 128 << 20
+
+    def _image(self, cmd: dict) -> tuple[bytes, str]:
+        """The firmware image of an upgrade command: a file UniCLI serves
+        itself (unicli upgrade --file) or one downloaded from the URL; its
+        SHA-256 is checked when given."""
+        import hashlib as _h
+        import os
+        import urllib.parse
+        import urllib.request
+        url = cmd.get("url") or ""
+        name = os.path.basename(urllib.parse.urlparse(url).path) or "firmware.bin"
+        local = os.path.join(self.ctl.s.firmware_dir, name)
+        if "/firmware/" in url and os.path.isfile(local) and url.endswith("/firmware/" + name):
+            with open(local, "rb") as f:
+                data = f.read(self.MAX_IMAGE + 1)
+        else:
+            if not url.startswith(("https://", "http://")):
+                raise APIError("give a firmware file or an http(s) URL")
+            try:
+                with urllib.request.urlopen(url, timeout=120) as r:
+                    data = r.read(self.MAX_IMAGE + 1)
+            except OSError as e:
+                raise APIError(f"firmware download: {e}") from None
+        if len(data) > self.MAX_IMAGE or len(data) < 1 << 20:
+            raise APIError(f"{name}: {len(data)} bytes does not look like an EAP firmware image")
+        if not name.lower().endswith(".bin"):
+            raise APIError(f"{name}: the access point takes the .bin file from TP-Link's firmware zip")
+        want = cmd.get("sha256sum")
+        if want and _h.sha256(data).hexdigest() != want.lower():
+            raise APIError(f"{name}: SHA-256 mismatch")
+        return data, name
+
     def expand(self, dev: dict, cmd: dict) -> list[dict]:
         # commands are carried out at once; nothing is queued
+        a = cmd["action"]
         try:
-            if cmd["action"] == "locate":
+            if a == "locate":
                 self.client(dev).locate(cmd.get("on", True))
+                what = f"locate {'on' if cmd.get('on', True) else 'off'}"
+            elif a == "reboot":
+                self.client(dev).reboot()
+                what = "reboot"
+            elif a == "upgrade":
+                data, name = self._image(cmd)
+                self.client(dev).firmware_upgrade(data, name)
+                what = (f"firmware {name} ({len(data) >> 20} MB) accepted; the access point writes it and "
+                        f"reboots (3-5 minutes)")
+            else:
+                raise APIError(f"{self.title} devices do not support {a}")
         except EAPError as e:
             raise APIError(str(e)) from None
-        self.store.event(dev["mac"], "command", f"locate {'on' if cmd.get('on', True) else 'off'}")
+        self.store.event(dev["mac"], "command", what)
         return []

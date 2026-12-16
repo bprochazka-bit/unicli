@@ -22,6 +22,7 @@ import http.cookiejar
 import json
 import ssl
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -203,6 +204,51 @@ class EAPClient:
     def ssid_remove(self, radio: int, key, index: int) -> None:
         # captured: operation=remove&key=4&index=3&radioID=0
         self.call("wireless.ssids", operation="remove", key=key, index=index, radioID=radio)
+
+    def reboot(self) -> None:
+        # the web UI: GET ./data/configReboot.json (no parameters)
+        with self.lock:
+            if not self.logged_in:
+                self.login()
+            self._open("/data/configReboot.json", {"_": str(int(time.time() * 1000))}, "GET")
+            self.logged_in = False
+
+    # firmware.set.json errCode of operation=update
+    UPGRADE_ERRORS = {"-1": "the firmware check failed", "50001": "not a valid firmware file for this device",
+                      "50002": "the device already runs this version", "50003": "the file is an older version"}
+
+    def firmware_upgrade(self, image: bytes, filename: str = "firmware.bin") -> None:
+        """Upload a firmware image and start writing it, as the web UI's
+        System > Firmware Upgrade does: a multipart POST of field "image" to
+        ./data/firmware.set.json, then GET operation=update, which checks the
+        file and starts flashing (errCode 0); the device then reboots by
+        itself (about 3-5 minutes in all)."""
+        boundary = "----unicli" + hashlib.md5(image[:4096] + filename.encode()).hexdigest()
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{filename}\"\r\n"
+                f"Content-Type: application/octet-stream\r\n\r\n").encode() + image + f"\r\n--{boundary}--\r\n".encode()
+        with self.lock:
+            if not self.logged_in:
+                self.login()
+            req = urllib.request.Request(self.base + "/data/firmware.set.json", data=body, method="POST", headers={
+                "Referer": self.base + "/", "Content-Type": f"multipart/form-data; boundary={boundary}"})
+            try:
+                with self.opener.open(req, timeout=max(self.timeout, 300)) as r:
+                    r.read()
+            except urllib.error.HTTPError as e:
+                raise EAPError(f"firmware upload: HTTP {e.code}") from None
+            except (urllib.error.URLError, OSError) as e:
+                raise EAPError(f"firmware upload: {getattr(e, 'reason', e)}") from None
+            raw = self._open("/data/firmware.set.json", {"operation": "update", "_": str(int(time.time() * 1000))},
+                             "GET")
+        try:
+            res = json.loads(raw)
+        except ValueError:
+            raise EAPError(f"firmware check: unexpected answer {raw[:80]!r}") from None
+        code = str(res.get("errCode", "0"))
+        if res.get("timeout") in (True, "true"):
+            raise EAPError("firmware upload: session expired")
+        if code != "0":
+            raise EAPError(f"firmware rejected: {self.UPGRADE_ERRORS.get(code, 'error ' + code)}")
 
     def locate(self, on: bool) -> None:
         self.call("led.locate", operation="write", locate="true" if on else "false")

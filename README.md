@@ -504,6 +504,18 @@ pending in `site status`. `--security` and isolation per access point:
 UniCLI turns the EAP's guest flag off again only on SSIDs it created or
 turned it on for. A `wpa2` SSID in WPA/WPA2 mode is left as it is.
 
+Omada EAPs can be rebooted and upgraded like the other devices:
+
+```
+unicli upgrade EAP670-… --file EAP670v1_1.x.y_….bin [--sha256 …]   # the .bin from TP-Link's zip
+unicli reboot EAP670-…
+```
+
+The image goes to the access point as its web page sends it (System >
+Firmware Upgrade); the access point checks it, refuses another model's
+image, the version it runs or an older one, then writes it and reboots
+(3-5 minutes, Wi-Fi down meanwhile).
+
 ### RADIUS (WPA-Enterprise)
 
 An enterprise SSID has no passphrase. The access points send each client

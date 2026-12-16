@@ -752,6 +752,12 @@ class FakeEAP:
     def logout(self):
         pass
 
+    def firmware_upgrade(self, image, filename):
+        self.writes.append(("firmware", filename, len(image)))
+
+    def reboot(self):
+        self.writes.append(("reboot",))
+
 
 class FakeOPNsense:
     """Just enough of the OPNsense API and the assignment helper."""
@@ -988,6 +994,28 @@ class SiteNetworkTest(unittest.TestCase):
         self.assertEqual(self.status(51)["ap"][0], "ok")
         ctl.api_network_remove(51)
         self.assertFalse([x for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "corp"])
+
+    def test_eap_upgrade_and_reboot(self):
+        import tempfile
+        ctl, eap = self.ctl, self.eap
+        mac = next(d["mac"] for d in self.store.devices() if d.get("driver") == "omada-eap")
+        with tempfile.TemporaryDirectory() as tmp:
+            img = os.path.join(tmp, "EAP670v1_test.bin")
+            with open(img, "wb") as f:
+                f.write(b"\x01" * (2 << 20))
+            ctl.api_upgrade(mac, file=img)
+            self.assertEqual(eap.writes[-1], ("firmware", "EAP670v1_test.bin", 2 << 20))
+            from unicli.controller import APIError
+            with self.assertRaises(APIError):  # wrong checksum: nothing uploaded
+                ctl.api_upgrade(mac, file=img, sha256="00" * 32)
+            small = os.path.join(tmp, "tiny.bin")
+            with open(small, "wb") as f:
+                f.write(b"x")
+            with self.assertRaises(APIError):
+                ctl.api_upgrade(mac, file=small)
+            self.assertEqual(len([w for w in eap.writes if w[0] == "firmware"]), 1)
+        ctl.api_reboot(mac)
+        self.assertEqual(eap.writes[-1], ("reboot",))
 
     def test_guest_network(self):
         from unicli.controller import APIError
@@ -1463,6 +1491,30 @@ class EAPWireFormatTest(unittest.TestCase):
         self.assertEqual((upd["key"], json.loads(upd["old"])["key"], json.loads(upd["new"])["ssidbcast"],
                           json.loads(upd["new"])["radioID"]), (4, 4, "0", "1"))
 
+
+    def test_firmware_upload(self):
+        import threading
+        from unicli.drivers.omada_eap.client import EAPClient, EAPError
+        c = object.__new__(EAPClient)
+        c.base, c.lock, c.logged_in, c.timeout = "https://eap", threading.Lock(), True, 10
+        sent = []
+
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"success":true}'
+        c.opener = type("O", (), {"open": lambda self, req, timeout: sent.append(req) or Resp()})()
+        answers = [b'{"errCode":"0","success":true}', b'{"errCode":"50002","success":false}']
+        gets = []
+        c._open = lambda path, data, method: gets.append((path, data["operation"], method)) or answers.pop(0)
+        c.firmware_upgrade(b"\x00" * 100, "EAP670v1_1.1.0.bin")
+        req = sent[0]
+        self.assertEqual(req.full_url, "https://eap/data/firmware.set.json")
+        self.assertIn(b'Content-Disposition: form-data; name="image"; filename="EAP670v1_1.1.0.bin"', req.data)
+        self.assertTrue(req.get_header("Content-type").startswith("multipart/form-data; boundary="))
+        self.assertEqual(gets[0], ("/data/firmware.set.json", "update", "GET"))
+        with self.assertRaisesRegex(EAPError, "already runs this version"):
+            c.firmware_upgrade(b"\x00" * 100, "x.bin")
 
     def test_enterprise(self):
         from unicli.drivers.omada_eap.client import EAPClient
