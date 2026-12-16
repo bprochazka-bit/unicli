@@ -488,7 +488,28 @@ unicli clients ap-hall         # Wi-Fi clients, on their SSID's VLAN
 Management stays untagged on the AP's uplink, and tagged SSIDs ride on
 VLANs over the same cable, so the switch port must carry them (the default
 "all" does). Adoption removes the factory setup SSID and the factory
-logins. Mesh (wireless uplink) is not configured.
+logins.
+
+#### Wireless mesh
+
+```
+unicli mesh on      # site-wide; the backhaul SSID and key are made once
+unicli mesh         # each access point: taking part, wired or wireless (via which AP)
+unicli config set ap-hall mesh=false   # leave one out
+unicli mesh off
+```
+
+With mesh on, every UniFi access point that takes part offers a hidden,
+WPA2-protected backhaul on its 5 GHz radio (it counts as one of that
+radio's 8 SSIDs) and keeps a station ready on the same radio. When its
+Ethernet link goes down, the firmware joins the nearest backhaul and keeps
+working over it, management and untagged SSIDs included, and goes back to
+the cable when the link returns. This is UniFi's own mesh (meshv3), set up
+with the same configuration keys UniFi Network uses. Tested with two
+U6-Pros (6.6.73): the one whose switch port was shut came back over the
+other within about 90 s, 3 ms away. Not yet: tagged-VLAN SSIDs on a meshed
+access point, adopting a factory-default access point over the air, and
+pinning a preferred parent.
 
 ### Site networks
 

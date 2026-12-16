@@ -1784,6 +1784,61 @@ class UniFiAPTest(unittest.TestCase):
             with self.assertRaises(ConfigError, msg=bad):
                 apcfg.validate({"name": "ap", **bad})
 
+    def test_render_mesh(self):
+        """With the site mesh on: a hidden WPA2 backhaul (vwire, downlink) and
+        an uplink station (vport) on the 5 GHz radio, the mesh keys, and the
+        station named as the wireless uplink; with it off, none of that."""
+        from unicli.devcfg import ConfigError
+        from unicli.drivers.unifi import apcfg
+        radios = apcfg.radios_of({"radio_table": self.RADIOS}, self.base)
+        cfg = apcfg.validate({"name": "ap1"})
+        ssids = [apcfg.validate_ssid({"name": "lab", "passphrase": "pass-lab-1"}, "t")]
+        mesh = {"essid": "vwire-0123456789abcdef", "psk": "f" * 32}
+        lines = apcfg.render(cfg, self.base, radios, ssids, "admin", "$6$h", mesh).splitlines()
+        get = dict(l.split("=", 1) for l in lines)
+        wl = {get[k]: k.split(".")[1] for k in get if k.startswith("wireless.") and k.endswith(".devname")}
+        self.assertEqual(set(wl), {"ath0", "ath1", "vwireap2", "vwiresta3"})
+        down, sta = wl["vwireap2"], wl["vwiresta3"]
+        self.assertEqual([get[f"wireless.{down}.{k}"] for k in ("mode", "usage", "vwire", "hide_ssid", "ssid", "parent")],
+                         ["master", "downlink", "enabled", "true", mesh["essid"], "wifi1"])
+        self.assertEqual([get[f"wireless.{sta}.{k}"] for k in ("mode", "usage", "vport", "wds", "ssid")],
+                         ["managed", "uplink", "enabled", "enabled", mesh["essid"]])
+        aaa = [k.split(".")[1] for k in get if k.startswith("aaa.") and k.endswith(".devname") and get[k] == "vwireap2"]
+        self.assertEqual(len(aaa), 1)
+        self.assertEqual((get[f"aaa.{aaa[0]}.wpa.psk"], get[f"aaa.{aaa[0]}.wpa.key.1.mgmt"]), (mesh["psk"], "WPA-PSK"))
+        self.assertFalse(any(v == "vwiresta3" for k, v in get.items() if k.startswith("aaa.")))
+        self.assertEqual((get["connectivity.uplink_wds"], get["mesh.version"], get["mesh.essid"], get["mesh.psk"]),
+                         ("vwiresta3", "3", mesh["essid"], mesh["psk"]))
+        r5 = {get[k] for k in get if k.startswith("radio.2.") and k.endswith("devname")}
+        self.assertEqual(r5, {"ath1", "vwireap2", "vwiresta3"})
+        self.assertIn("managed", {get[k] for k in get if k.startswith("radio.2.virtual.") and k.endswith(".mode")})
+        bridged = {v for k, v in get.items() if k.startswith("bridge.1.port.")}
+        self.assertTrue({"vwireap2", "vwiresta3"} <= bridged)
+        # off (or the AP left out): nothing of it
+        plain = apcfg.render(cfg, self.base, radios, ssids, "admin", "$6$h")
+        self.assertNotIn("vwireap", plain)
+        self.assertNotIn("vwiresta", plain)
+        self.assertNotIn("vwire=enabled", plain)
+        self.assertNotIn("mesh.", plain)
+        self.assertNotIn("uplink_wds", plain)
+        # the backhaul takes one of the 5 GHz radio's SSIDs
+        with self.assertRaises(ConfigError):
+            apcfg.render(cfg, self.base, radios, [dict(ssids[0], name=f"s{i}") for i in range(8)], "a", "h", mesh)
+        with self.assertRaises(ConfigError):
+            apcfg.validate({"name": "ap", "mesh": "yes"})
+
+    def test_mesh_api(self):
+        r = self.ctl.api_mesh("status")
+        self.assertEqual((r["enabled"], r["essid"]), (False, None))
+        self.assertIsNone(self.ctl.mesh())
+        r = self.ctl.api_mesh("on")
+        self.assertRegex(r["essid"], r"^vwire-[0-9a-f]{16}$")
+        self.assertRegex(self.ctl.mesh()["psk"], r"^[0-9a-f]{32}$")
+        essid = r["essid"]
+        self.ctl.api_mesh("off")
+        self.assertIsNone(self.ctl.mesh())
+        self.assertEqual(self.ctl.api_mesh("on")["essid"], essid)   # made once per site
+
     def test_render(self):
         from unicli.drivers.unifi import apcfg
         radios = apcfg.radios_of({"radio_table": self.RADIOS}, self.base)

@@ -293,7 +293,7 @@ class UniFiDriver(Driver):
                 raise APIError("the access point's factory configuration is not known yet")
             cfg = apcfg.validate(cfg)
             sys_cfg = apcfg.render(cfg, base, apcfg.radios_of(self.raw(dev), base), self._ssids(dev, cfg),
-                                   creds["username"], creds["hash"])
+                                   creds["username"], creds["hash"], self.ctl.mesh() if cfg["mesh"] else None)
             return sys_cfg, apcfg.cfg_version(sys_cfg, cfg), cfg
         sys_cfg = syscfg.render_system_cfg(self._dot1x_servers(dev, cfg), dev.get("baseline_cfg"),
                                            creds["username"], creds["hash"])
@@ -304,6 +304,25 @@ class UniFiDriver(Driver):
             return self.render(dev)[1]
         except (APIError, ConfigError):
             return None
+
+    def mesh_state(self, dev: dict) -> dict:
+        """How an access point stands in the wireless mesh: taking part, and
+        its uplink (wired, or wireless through which access point)."""
+        raw = self.raw(dev)
+        try:
+            part = apcfg.validate(self.ctl.cfg(dev)).get("mesh", True)
+        except ConfigError:
+            part = None
+        up = raw.get("uplink")
+        out = {"takes_part": part, "uplink": "wired" if up in (None, "", "eth0") else "wireless", "uplink_dev": up}
+        bssid = (raw.get("uplink_bssid") or "").lower()
+        if out["uplink"] == "wireless" and bssid:
+            # the parent's backhaul BSSID differs from its base MAC in the low bytes; match on the rest
+            for d in self.store.devices():
+                if d["mac"] != dev["mac"] and d["mac"][3:15] == bssid[3:15]:
+                    out["parent"] = d["name"] or d["mac"]
+            out["parent_bssid"] = bssid
+        return out
 
     def serves(self, dev: dict, vid) -> bool:
         if not self.is_ap(dev):

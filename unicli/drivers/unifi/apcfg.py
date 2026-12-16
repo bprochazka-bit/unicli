@@ -52,12 +52,12 @@ RADIO_BAND = {"ng": "2g", "na": "5g", "6e": "6g"}
 MAX_SSIDS_PER_RADIO = 8
 POWER_RANGE = (1, 30)
 
-AP_KEYS = {"name", "led", "network", "ntp", "syslog", "radios", "ssids", "site_networks"}
+AP_KEYS = {"name", "led", "network", "ntp", "syslog", "radios", "ssids", "site_networks", "mesh"}
 
 # Factory keys rebuilt by render_ap_cfg; the rest of the factory config
 # (radio tuning per model, services) is kept.
 _REBUILT = ("mgmt.is_default", "users.", "aaa.", "wireless.", "bridge.", "vlan.", "netconf.",
-            "connectivity.", "ntpclient.", "syslog.remote.", "resolv.", "sshd.", "dhcpc.", "route.")
+            "connectivity.", "mesh.", "ntpclient.", "syslog.remote.", "resolv.", "sshd.", "dhcpc.", "route.")
 _RADIO_OWN = re.compile(r"^radio\.\d+\.(mode|devname|channel|txpower|txpower_mode|status|ieee_mode|virtual\.)")
 
 
@@ -153,6 +153,9 @@ def validate(cfg: dict) -> dict:
     elif not isinstance(sn, bool):
         raise ConfigError("site_networks: true, false or a list of VLAN ids")
     out["site_networks"] = sn
+    if not isinstance(out.get("mesh", True), bool):
+        raise ConfigError("mesh: true (take part in the site's wireless mesh) or false")
+    out["mesh"] = out.get("mesh", True)
     return out
 
 
@@ -261,10 +264,18 @@ def radios_of(raw: dict, baseline: str | None) -> list[dict]:
 
 
 def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
-           ssh_user: str, ssh_hash: str) -> str:
+           ssh_user: str, ssh_hash: str, mesh: dict | None = None) -> str:
     """system.cfg for an access point.  ssids: every SSID to serve (site
     networks and the AP's own), validated, with "vlan"; enterprise ones
-    also with "servers", their RADIUS profile ({auth, acct})."""
+    also with "servers", their RADIUS profile ({auth, acct}).
+
+    mesh: the site's wireless mesh ({essid, psk}), if this AP takes part.
+    On its 5 GHz radio the AP then offers a hidden backhaul ("vwire",
+    usage downlink, WPA2-PSK with the site key) and keeps a station
+    ("vport", usage uplink) that the firmware's uplink-monitor uses when
+    the Ethernet link is down: it joins another AP's backhaul with the
+    mesh.* keys (UniFi's meshv3). As the factory configuration and
+    UniFi Network's own leaf configurations have it."""
     lines = []
     factory_mode = {}
     for line in baseline.splitlines():
@@ -304,12 +315,20 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
             raise ConfigError(f"{len(here)} SSIDs on the {r['band']} radio; at most {MAX_SSIDS_PER_RADIO}")
         for s in here:
             vaps.append((f"ath{len(vaps)}", r, s))
+    mradio = next((r for r in radios if r["band"] == "5g"), None) if mesh else None
+    mesh_down = mesh_sta = None
+    if mradio:
+        if sum(1 for v in vaps if v[1] is mradio) + 1 > MAX_SSIDS_PER_RADIO:
+            raise ConfigError(f"the mesh backhaul needs one of the {MAX_SSIDS_PER_RADIO} SSIDs of the 5g radio")
+        mesh_down, mesh_sta = f"vwireap{len(vaps)}", f"vwiresta{len(vaps) + 1}"
 
     # radios: AP mode; the first VAP is the radio's main device
     for r in radios:
         i = r["index"]
         rc = (cfg.get("radios") or {}).get(r["band"]) or {}
         mine = [v[0] for v in vaps if v[1] is r]
+        if r is mradio:
+            mine.append(mesh_down)
         ch = rc.get("channel", "auto")
         pw = rc.get("power", "auto")
         w = rc.get("width", "auto")
@@ -324,13 +343,17 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
             for m, dev in enumerate(mine[1:], 1):
                 out += [f"radio.{i}.virtual.{m}.status=enabled", f"radio.{i}.virtual.{m}.devname={dev}",
                         f"radio.{i}.virtual.{m}.mode=master"]
+            if r is mradio:   # the uplink station: always a virtual device
+                m = len(mine)
+                out += [f"radio.{i}.virtual.{m}.status=enabled", f"radio.{i}.virtual.{m}.devname={mesh_sta}",
+                        f"radio.{i}.virtual.{m}.mode=managed"]
         if pw == "auto":
             out += [f"radio.{i}.txpower_mode=auto", f"radio.{i}.txpower=auto"]
         else:
             out += [f"radio.{i}.txpower_mode=custom", f"radio.{i}.txpower={int(pw)}"]
 
-    out.append(f"wireless.status={'enabled' if vaps else 'disabled'}")
-    out.append(f"aaa.status={'enabled' if vaps else 'disabled'}")
+    out.append(f"wireless.status={'enabled' if vaps or mradio else 'disabled'}")
+    out.append(f"aaa.status={'enabled' if vaps or mradio else 'disabled'}")
     for n, (dev, r, s) in enumerate(vaps, 1):
         br = "br0" if s["vlan"] == 1 else f"br0.{s['vlan']}"
         out += [
@@ -365,15 +388,35 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
         if s.get("mac_auth") and sec not in radius.ENTERPRISE:
             out += _radius_servers(n, s, cfg.get("name") or "")
 
+    if mradio:
+        n = len(vaps) + 1
+        for k, (dev, mode, usage) in enumerate(((mesh_down, "master", "downlink"), (mesh_sta, "managed", "uplink"))):
+            w = n + k
+            out += [
+                f"wireless.{w}.mode={mode}", f"wireless.{w}.devname={dev}", f"wireless.{w}.status=enabled",
+                f"wireless.{w}.authmode=1", f"wireless.{w}.l2_isolation=disabled", f"wireless.{w}.is_guest=false",
+                f"wireless.{w}.security=none", f"wireless.{w}.addmtikie=disabled", f"wireless.{w}.ssid={mesh['essid']}",
+                f"wireless.{w}.hide_ssid=true", f"wireless.{w}.mac_acl.status=enabled",
+                f"wireless.{w}.mac_acl.policy=deny", f"wireless.{w}.wmm=enabled", f"wireless.{w}.uapsd=disabled",
+                f"wireless.{w}.parent={mradio['phy']}", f"wireless.{w}.usage={usage}", f"wireless.{w}.wds=enabled",
+                f"wireless.{w}.autowds=disabled", f"wireless.{w}.vport={'enabled' if usage == 'uplink' else 'disabled'}",
+                f"wireless.{w}.vwire={'enabled' if usage == 'downlink' else 'disabled'}",
+                f"wireless.{w}.schedule_enabled=disabled", f"wireless.{w}.bga_filter=disabled",
+            ]
+        out += [f"aaa.{n}.br.devname=br0", f"aaa.{n}.devname={mesh_down}", f"aaa.{n}.driver=madwifi",
+                f"aaa.{n}.ssid={mesh['essid']}", f"aaa.{n}.status=enabled", f"aaa.{n}.verbose=2",
+                f"aaa.{n}.wpa=2", f"aaa.{n}.eapol_version=2", f"aaa.{n}.wpa.group_rekey=0",
+                f"aaa.{n}.wpa.1.pairwise=CCMP", f"aaa.{n}.wpa.psk={mesh['psk']}",
+                f"aaa.{n}.wpa.key.1.mgmt=WPA-PSK", f"aaa.{n}.wpa3.support=disabled", f"aaa.{n}.hide_ssid=true"]
+
     # bridges: br0 (management, untagged SSIDs) and br0.VID per tagged VLAN
     vids = sorted({s["vlan"] for _, _, s in vaps if s["vlan"] != 1})
     out += ["bridge.status=enabled", "bridge.1.devname=br0", "bridge.1.fd=1", "bridge.1.stp.status=disabled",
             "bridge.1.port.1.devname=eth0"]
     k = 1
-    for dev, _, s in vaps:
-        if s["vlan"] == 1:
-            k += 1
-            out.append(f"bridge.1.port.{k}.devname={dev}")
+    for dev in [d for d, _, s in vaps if s["vlan"] == 1] + ([mesh_down, mesh_sta] if mradio else []):
+        k += 1
+        out.append(f"bridge.1.port.{k}.devname={dev}")
     out.append(f"vlan.status={'enabled' if vids else 'disabled'}")
     for b, vid in enumerate(vids, 2):
         out += [f"vlan.{b - 1}.status=enabled", f"vlan.{b - 1}.devname=eth0", f"vlan.{b - 1}.id={vid}",
@@ -405,11 +448,15 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
     for n, dev in enumerate(ifs, 2):
         out += [f"netconf.{n}.status=enabled", f"netconf.{n}.devname={dev}", f"netconf.{n}.ip=0.0.0.0",
                 f"netconf.{n}.autoip.status=disabled", f"netconf.{n}.promisc=enabled", f"netconf.{n}.up=enabled"]
-    for n, (dev, _, _) in enumerate(vaps, len(ifs) + 2):
+    devs = [d for d, _, _ in vaps] + ([mesh_down, mesh_sta] if mradio else [])
+    for n, dev in enumerate(devs, len(ifs) + 2):
         out += [f"netconf.{n}.status=enabled", f"netconf.{n}.devname={dev}", f"netconf.{n}.ip=0.0.0.0",
                 f"netconf.{n}.autoip.status=disabled", f"netconf.{n}.promisc=enabled", f"netconf.{n}.up=disabled"]
 
     out += ["connectivity.status=enabled", "connectivity.uplink_eth=eth0", "connectivity.uplink_bridge=br0"]
+    if mradio:
+        out += [f"connectivity.uplink_wds={mesh_sta}",
+                "mesh.status=enabled", "mesh.version=3", f"mesh.essid={mesh['essid']}", f"mesh.psk={mesh['psk']}"]
     return "\n".join(out) + "\n"
 
 

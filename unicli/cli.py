@@ -979,6 +979,16 @@ def _vid(v: str) -> int:
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
+def cmd_mesh(app: App):
+    r = app.be.call("mesh", action=app.a.action)
+    if app.out(r):
+        return
+    print(f"wireless mesh: {'on' if r['enabled'] else 'off'}" + (f" (backhaul {r['essid']}, hidden)" if r["enabled"] else ""))
+    table([[a["name"] or a["mac"], {True: "yes", False: "no", None: "?"}[a["takes_part"]],
+            a["uplink"] + (f" via {a.get('parent') or a.get('parent_bssid')}" if a["uplink"] == "wireless" else "")]
+           for a in r["aps"]], ["ACCESS POINT", "MESH", "UPLINK"])
+
+
 def cmd_login(app: App):
     r = app.be.call("login", device=app.a.device)
     if app.out(r):
@@ -1430,6 +1440,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--off", action="store_true")
     add("reboot", _simple("reboot", "reboot"), "reboot a device")
     add("login", cmd_login, "show a device's own login, as UniCLI keeps it")
+    p = add("mesh", cmd_mesh, "UniFi wireless mesh (status, on, off)", dev=False)
+    p.add_argument("action", nargs="?", default="status", choices=("status", "on", "off"))
     p = add("omada-mode", cmd_omada_mode, "run an Omada AP in controller or standalone mode")
     p.add_argument("eap_mode", metavar="mode", choices=("controller", "standalone"))
     p.add_argument("--yes", action="store_true", help="confirm: the AP's own settings are reset")

@@ -115,6 +115,39 @@ class Controller:
         """The site networks (see unicli/networks.py)."""
         return self.store.get_setting("networks") or {}
 
+    def mesh(self) -> dict | None:
+        """The site's wireless mesh for UniFi access points ({essid, psk}), or
+        None when it is off."""
+        m = self.store.get_setting("mesh") or {}
+        return {"essid": m["essid"], "psk": m["psk"]} if m.get("enabled") else None
+
+    def api_mesh(self, action: str = "status") -> dict:
+        """UniFi wireless mesh: status, on or off. On: every UniFi access
+        point that takes part (its config "mesh", default true) offers a
+        hidden backhaul on 5 GHz and uplinks through another one's when its
+        Ethernet link is down. The SSID and key are made once per site."""
+        if action not in ("status", "on", "off"):
+            raise APIError("mesh: status, on or off")
+        with self.lock:
+            m = self.store.get_setting("mesh") or {}
+            if action != "status":
+                if not m.get("essid"):
+                    import secrets
+                    m = {"essid": "vwire-" + secrets.token_hex(8), "psk": secrets.token_hex(16)}
+                m["enabled"] = action == "on"
+                self.store.set_setting("mesh", m)
+                self.store.event(None, "mesh", f"wireless mesh {action}")
+            aps = []
+            for d in self.store.devices():
+                drv = self.drivers.get(d.get("driver"))
+                if d["state"] != "adopted" or not drv or drv.name != "unifi" or not drv.is_ap(d):
+                    continue
+                aps.append({"mac": d["mac"], "name": d["name"], **drv.mesh_state(d)})
+        if action != "status":
+            for a in aps:
+                self.drivers["unifi"].changed(a["mac"])
+        return {"enabled": bool(m.get("enabled")), "essid": m.get("essid"), "aps": aps}
+
     def radius_profiles(self) -> dict:
         """RADIUS server profiles (see unicli/radius.py), with secrets; with
         the built-in server enabled, also its profile "local" (its address
