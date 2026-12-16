@@ -98,7 +98,7 @@ class OPNsenseDriver(PushDriver):
     def __init__(self, ctl):
         super().__init__(ctl)
         self._api: dict[str, OPNsense] = {}
-        self._fdb_fail: dict[str, float] = {}  # host -> when SSH last failed
+        self._fdb_fail: dict[str, float] = {}  # host -> when reading the bridge tables last failed
 
     def api(self, host: str) -> OPNsense:
         a = self._api.get(host)
@@ -167,7 +167,7 @@ class OPNsenseDriver(PushDriver):
             by_dev[dev_] = {"bytes received": v.get("received-bytes"), "bytes transmitted": v.get("sent-bytes"),
                             "packets received": v.get("received-packets"),
                             "packets transmitted": v.get("sent-packets")}
-        fdb = None  # bridge MAC tables need SSH; retried every 10 minutes after a failure
+        fdb = None  # bridge MAC tables: the add-on API route or SSH; retried every 10 minutes after a failure
         if time.time() - self._fdb_fail.get(dev["ip"], 0) > 600:
             try:
                 fdb = api.bridge_fdb()

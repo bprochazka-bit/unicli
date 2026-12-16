@@ -1266,6 +1266,40 @@ class OPNsenseAssignmentAPITest(unittest.TestCase):
         self.assertNotIn("opt9", [r["identifier"] for r in o.rows_])
 
 
+class OPNsenseBridgeFdbTest(unittest.TestCase):
+    """Bridge tables: the add-on API route first, SSH when it is not there."""
+
+    def client(self, answer, ssh_key=""):
+        from unicli.drivers.opnsense.client import OPNsense, OPNsenseError
+        o = object.__new__(OPNsense)
+        o.ssh_key, o.shelled = ssh_key, []
+
+        def call(path, data=None):
+            assert path == "unicli/bridge/fdb"
+            if isinstance(answer, int):
+                raise OPNsenseError(f"{path}: HTTP {answer}", answer)
+            return answer
+        o.call = call
+        o.shell = lambda cmd, timeout=30: o.shelled.append(cmd) or "== bridge0\n  aa:bb:cc:00:00:01 Vlan1 igc1 1200 flags=0<>\n"
+        return o
+
+    def test_api_route(self):
+        o = self.client({"status": "ok", "rows": [{"bridge": "bridge0", "mac": "AA:BB:CC:00:00:02", "member": "igc1"}]},
+                        ssh_key="/k")
+        self.assertEqual(o.bridge_fdb(), [{"bridge": "bridge0", "mac": "aa:bb:cc:00:00:02", "member": "igc1"}])
+        self.assertEqual(o.shelled, [])
+
+    def test_fallbacks(self):
+        from unicli.drivers.opnsense.client import OPNsenseError
+        for code in (403, 404):
+            o = self.client(code, ssh_key="/k")
+            self.assertEqual(o.bridge_fdb(), [{"bridge": "bridge0", "mac": "aa:bb:cc:00:00:01", "member": "igc1"}])
+        with self.assertRaises(OPNsenseError):  # neither the add-on nor SSH
+            self.client(404).bridge_fdb()
+        with self.assertRaises(OPNsenseError):  # the router is in trouble: no SSH attempt
+            self.client(500, ssh_key="/k").bridge_fdb()
+
+
 class EAPWireFormatTest(unittest.TestCase):
     """SSID list edits go out as the AP's own web page sends them (captured)."""
 

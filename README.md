@@ -358,6 +358,14 @@ bridge in between (an access point, an unmanaged switch) never shows
 there; UniCLI takes it as evidence for what it lists, never against a
 traffic match on the same port.
 
+For OPNsense's bridge tables (which bridge member each MAC sits behind)
+there is a small read-only add-on in `contrib/opnsense-addon`: one fixed
+configd action and the API route `GET /api/unicli/bridge/fdb`, behind its
+own privilege. Copy it to the router and run `sh opnsense-addon/install.sh`
+there, then give the API key's user the privilege "UniCLI: bridge
+forwarding tables (read-only)". Without it UniCLI falls back to SSH
+(`opnsense_ssh_key`), then to ARP only. `uninstall.sh` removes it.
+
 A UniFi access point that is not on the router's network (a lab segment)
 or should only serve some networks says so in its configuration:
 `"site_networks": false` (its own SSIDs only) or `"site_networks": [20, 98]`.

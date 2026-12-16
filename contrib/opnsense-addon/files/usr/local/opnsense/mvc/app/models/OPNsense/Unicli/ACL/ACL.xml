@@ -1,0 +1,8 @@
+<acl>
+    <page-unicli-bridge-fdb>
+        <name>UniCLI: bridge forwarding tables (read-only)</name>
+        <patterns>
+            <pattern>api/unicli/bridge/fdb</pattern>
+        </patterns>
+    </page-unicli-bridge-fdb>
+</acl>

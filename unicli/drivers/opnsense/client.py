@@ -15,7 +15,9 @@ from ...sshutil import DeviceSSH, SSHError
 
 
 class OPNsenseError(Exception):
-    pass
+    def __init__(self, msg: str, code: int | None = None):
+        super().__init__(msg)
+        self.code = code  # the HTTP status, for API errors
 
 
 def read_key_file(path: str) -> tuple[str, str]:
@@ -130,7 +132,7 @@ class OPNsense:
                 msg = json.loads(e.read()).get("errorMessage") or msg
             except (ValueError, AttributeError, OSError):
                 pass
-            raise OPNsenseError(f"{path}: HTTP {e.code} {msg}".strip()) from None
+            raise OPNsenseError(f"{path}: HTTP {e.code} {msg}".strip(), e.code) from None
         except (urllib.error.URLError, OSError) as e:
             raise OPNsenseError(f"{self.host}: {getattr(e, 'reason', e)}") from None
         try:
@@ -218,7 +220,19 @@ class OPNsense:
         return out
 
     def bridge_fdb(self) -> list[dict]:
-        """Learned MACs of every bridge: [{"bridge", "mac", "member"}]."""
+        """Learned MACs of every bridge: [{"bridge", "mac", "member"}].
+        Through the UniCLI add-on's API route (contrib/opnsense-addon) when
+        it is installed and the key may use it, otherwise over SSH."""
+        try:
+            r = self.call("unicli/bridge/fdb")
+        except OPNsenseError as e:
+            if e.code not in (403, 404) or not self.ssh_key:
+                raise
+        else:
+            if not isinstance(r, dict) or r.get("status") != "ok":
+                raise OPNsenseError(f"unicli/bridge/fdb: unexpected answer {str(r)[:80]}")
+            return [{"bridge": x["bridge"], "mac": x["mac"].lower(), "member": x["member"]}
+                    for x in r.get("rows", []) if x.get("mac") and x.get("member")]
         out = self.shell("for b in $(/sbin/ifconfig -g bridge); do echo \"== $b\"; /sbin/ifconfig $b addr; done")
         rows, br = [], None
         for line in out.splitlines():
