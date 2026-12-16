@@ -305,6 +305,17 @@ class UniFiDriver(Driver):
         except (APIError, ConfigError):
             return None
 
+    def mesh_vlans(self, dev: dict) -> set[int]:
+        """The tagged VLANs this access point's SSIDs use, if it takes part in
+        the mesh: the mesh carries them all."""
+        try:
+            cfg = apcfg.validate(self.ctl.cfg(dev))
+        except ConfigError:
+            return set()
+        if not cfg["mesh"]:
+            return set()
+        return {s["vlan"] for s in self._ssids(dev, cfg) if s.get("vlan") not in (None, 0, 1)}
+
     def mesh_state(self, dev: dict) -> dict:
         """How an access point stands in the wireless mesh: taking part, and
         its uplink (wired, or wireless through which access point)."""
@@ -315,14 +326,46 @@ class UniFiDriver(Driver):
             part = None
         up = raw.get("uplink")
         out = {"takes_part": part, "uplink": "wired" if up in (None, "", "eth0") else "wireless", "uplink_dev": up}
-        bssid = (raw.get("uplink_bssid") or "").lower()
-        if out["uplink"] == "wireless" and bssid:
-            # the parent's backhaul BSSID differs from its base MAC in the low bytes; match on the rest
-            for d in self.store.devices():
-                if d["mac"] != dev["mac"] and d["mac"][3:15] == bssid[3:15]:
-                    out["parent"] = d["name"] or d["mac"]
-            out["parent_bssid"] = bssid
+        try:
+            pin = apcfg.validate(self.ctl.cfg(dev)).get("mesh_parent")
+        except ConfigError:
+            pin = None
+        if pin:
+            pd = self.store.get_device(pin)
+            out["pinned"] = (pd and pd["name"]) or pin
+        if out["uplink"] == "wireless":
+            out["parent_bssid"] = (raw.get("uplink_bssid") or "").lower() or None
+            pm = self.wireless_uplink(dev)
+            if pm:
+                pd = self.store.get_device(pm)
+                out["parent"] = pd["name"] or pm
         return out
+
+    def wireless_uplink(self, dev: dict) -> str | None:
+        if not self.is_ap(dev):
+            return None
+        raw = self.raw(dev)
+        if raw.get("uplink") in (None, "", "eth0"):
+            return None
+        bssid = (raw.get("uplink_bssid") or "").lower()
+        if not bssid:
+            return None
+        # a backhaul BSSID is the parent's base MAC with the first and last
+        # bytes changed (locally administered bit, VAP index): match the rest,
+        # or one of the parent's reported BSSIDs
+        near = []
+        for d in self.store.devices():
+            if d["mac"] == dev["mac"] or d["state"] != "adopted":
+                continue
+            try:
+                vaps = json.loads(d.get("last_inform") or "{}").get("vap_table") or []
+            except ValueError:
+                vaps = []
+            if any((v.get("bssid") or "").lower() == bssid for v in vaps):
+                return d["mac"]
+            if d["mac"][3:15] == bssid[3:15]:
+                near.append(d["mac"])
+        return near[0] if len(near) == 1 else None
 
     def site_networks(self, dev: dict) -> bool | list[int]:
         if not self.is_ap(dev):

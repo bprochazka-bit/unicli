@@ -173,7 +173,30 @@ class Controller:
         """The site's wireless mesh for UniFi access points ({essid, psk}), or
         None when it is off."""
         m = self.store.get_setting("mesh") or {}
-        return {"essid": m["essid"], "psk": m["psk"]} if m.get("enabled") else None
+        if not m.get("enabled"):
+            return None
+        drv = self.drivers.get("unifi")
+        vlans = set()
+        for d in self.store.devices() if drv else ():
+            if d["state"] == "adopted" and d.get("driver", "unifi") in (None, "", "unifi") and drv.is_ap(d):
+                vlans |= drv.mesh_vlans(d)
+        return {"essid": m["essid"], "psk": m["psk"], "vlans": sorted(vlans)}
+
+    def api_mesh_pin(self, device: str, parent: str = "auto") -> dict:
+        """Preferred mesh parent of a UniFi access point ("auto": none). The
+        AP tries it first and falls back to any other parent."""
+        d = self.resolve(device)
+        drv = self.driver_for(d)
+        if drv.name != "unifi" or not drv.is_ap(d):
+            raise APIError(f"{d['name'] or d['mac']} is not a UniFi access point")
+        mac = None
+        if parent != "auto":
+            p = self.resolve(parent)
+            if p["mac"] == d["mac"] or self.driver_for(p).name != "unifi" or not self.driver_for(p).is_ap(p):
+                raise APIError(f"{parent}: the parent must be another UniFi access point")
+            mac = p["mac"]
+        self.api_set_config(d["mac"], {**self.cfg(d), "mesh_parent": mac})
+        return self.api_mesh("status")
 
     def api_mesh(self, action: str = "status") -> dict:
         """UniFi wireless mesh: status, on or off. On: every UniFi access
@@ -422,7 +445,8 @@ class Controller:
                             macs.setdefault(str(c["mac"]).lower(), None)
                 nodes.append(topology.Node(d["mac"], d["name"] or d["mac"], role or "device",
                                            drv.ports(d), macs, drv.fdb(d), drv.lldp(d),
-                                           bridge=role in ("switch", "router"), partial=drv.fdb_partial(d)))
+                                           bridge=role in ("switch", "router"), partial=drv.fdb_partial(d),
+                                           uplink=drv.wireless_uplink(d)))
             except Exception:  # noqa: BLE001 - a bad status document must not hide the rest
                 log.exception("topology: %s", d["mac"])
         hp = topology.host_ports()
@@ -589,7 +613,9 @@ class Controller:
                                 if mem is None:
                                     add.append((n.id, port))
                     elif h["node"] == ap.id:
-                        desc.append(ap.name)
+                        desc.append(f"(mesh) {ap.name}" if h["via"] == "mesh" else ap.name)
+                    elif n.role == "ap":
+                        desc.append(f"(mesh) {n.name}" if h["via"] == "mesh" else n.name)
                     if h["via"] == "segment":
                         notes.append("through an unmanaged switch")
                 if guess:

@@ -992,13 +992,21 @@ def cmd_serve(app: App):
 
 
 def cmd_mesh(app: App):
-    r = app.be.call("mesh", action=app.a.action)
+    if app.a.action == "pin":
+        if len(app.a.args) != 2:
+            sys.exit("usage: unicli mesh pin ACCESS-POINT PARENT|auto")
+        r = app.be.call("mesh_pin", device=app.a.args[0], parent=app.a.args[1])
+    else:
+        if app.a.args:
+            sys.exit(f"unicli mesh {app.a.action}: no further arguments")
+        r = app.be.call("mesh", action=app.a.action)
     if app.out(r):
         return
     print(f"wireless mesh: {'on' if r['enabled'] else 'off'}" + (f" (backhaul {r['essid']}, hidden)" if r["enabled"] else ""))
     table([[a["name"] or a["mac"], {True: "yes", False: "no", None: "?"}[a["takes_part"]],
-            a["uplink"] + (f" via {a.get('parent') or a.get('parent_bssid')}" if a["uplink"] == "wireless" else "")]
-           for a in r["aps"]], ["ACCESS POINT", "MESH", "UPLINK"])
+            a["uplink"] + (f" via {a.get('parent') or a.get('parent_bssid')}" if a["uplink"] == "wireless" else ""),
+            a.get("pinned") or "auto"]
+           for a in r["aps"]], ["ACCESS POINT", "MESH", "UPLINK", "PREFERRED PARENT"])
 
 
 def cmd_login(app: App):
@@ -1454,8 +1462,9 @@ def build_parser() -> argparse.ArgumentParser:
     add("login", cmd_login, "show a device's own login, as UniCLI keeps it")
     p = add("serve", cmd_serve, "which site networks an access point broadcasts (new ones: none)")
     p.add_argument("networks", nargs="?", help="'all', 'none' or VLAN ids, e.g. 0,20 (0 or 'untagged': untagged)")
-    p = add("mesh", cmd_mesh, "UniFi wireless mesh (status, on, off)", dev=False)
-    p.add_argument("action", nargs="?", default="status", choices=("status", "on", "off"))
+    p = add("mesh", cmd_mesh, "UniFi wireless mesh (status, on, off, pin AP PARENT|auto)", dev=False)
+    p.add_argument("action", nargs="?", default="status", choices=("status", "on", "off", "pin"))
+    p.add_argument("args", nargs="*", help="pin: the access point and its preferred parent (or 'auto')")
     p = add("omada-mode", cmd_omada_mode, "run an Omada AP in controller or standalone mode")
     p.add_argument("eap_mode", metavar="mode", choices=("controller", "standalone"))
     p.add_argument("--yes", action="store_true", help="confirm: the AP's own settings are reset")

@@ -505,6 +505,7 @@ logins.
 unicli mesh on      # site-wide; the backhaul SSID and key are made once
 unicli mesh         # each access point: taking part, wired or wireless (via which AP)
 unicli config set ap-hall mesh=false   # leave one out
+unicli mesh pin ap-attic ap-hall       # preferred parent ('auto' to clear)
 unicli mesh off
 ```
 
@@ -512,13 +513,24 @@ With mesh on, every UniFi access point that takes part offers a hidden,
 WPA2-protected backhaul on its 5 GHz radio (it counts as one of that
 radio's 8 SSIDs) and keeps a station ready on the same radio. When its
 Ethernet link goes down, the firmware joins the nearest backhaul and keeps
-working over it, management and untagged SSIDs included, and goes back to
-the cable when the link returns. This is UniFi's own mesh (meshv3), set up
-with the same configuration keys UniFi Network uses. Tested with two
-U6-Pros (6.6.73): the one whose switch port was shut came back over the
-other within about 90 s, 3 ms away. Not yet: tagged-VLAN SSIDs on a meshed
-access point, adopting a factory-default access point over the air, and
-pinning a preferred parent.
+working over it, and goes back to the cable when the link returns. This is
+UniFi's own mesh (meshv3), set up with the same configuration keys UniFi
+Network uses.
+
+- Tagged VLANs cross the mesh: every access point that takes part carries
+  the tagged VLANs of all of them over its mesh link, so a parent passes on
+  what its children serve.
+- A preferred parent is tried first; any other parent still serves when it
+  is gone.
+- `unicli topology` shows mesh links, and the VLAN path check of `unicli
+  site` runs through the parent.
+
+Tested with two U6-Pros (6.6.73), the child's switch port shut: it came
+back over the other within about 90 s (3 ms away), its VLAN 20 SSID reached
+the VLAN 20 network behind the parent's cable, and with a pin it joined
+the preferred parent's network block. Not supported: adopting a
+factory-default access point over the air. It must be adopted on a cable
+first (UniFi's over-the-air handshake did not complete in tests).
 
 ### Site networks
 

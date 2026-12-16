@@ -278,6 +278,11 @@ class Driver:
         device has none; ports absent from the dict are unknown."""
         return None
 
+    def wireless_uplink(self, dev: dict) -> str | None:
+        """The MAC of the device this one reaches the network through over
+        the air (a mesh parent), or None (wired, or not known)."""
+        return None
+
     def fdb_partial(self, dev: dict) -> set:
         """Ports whose fdb() entries are layer-3 neighbours only (ARP), not
         a full forwarding table."""

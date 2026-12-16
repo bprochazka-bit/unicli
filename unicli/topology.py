@@ -6,6 +6,7 @@ per port), and per-port link speed and traffic counters.  The controller
 host is a node too.  Links are inferred from, in order of trust:
 
   manual    links entered with `unicli link add` (always win)
+  mesh      an access point on a wireless uplink names its parent
   lldp      a neighbour announced itself on the port
   fdb       a device's MAC was learned on the port, and no other device that
             was learned there sits in between
@@ -28,12 +29,12 @@ import os
 import statistics
 import time
 
-TRUSTED = ("manual", "lldp", "fdb", "counters")  # good enough to configure from
+TRUSTED = ("manual", "mesh", "lldp", "fdb", "counters")  # good enough to configure from
 
 
 class Node:
     def __init__(self, id: str, name: str, role: str, ports: list[dict], macs: dict, fdb, lldp,
-                 bridge: bool, managed: bool = True, partial=None):
+                 bridge: bool, managed: bool = True, partial=None, uplink: str | None = None):
         self.id, self.name, self.role = id, name, role
         self.ports = {p["port"]: p for p in ports}
         self.macs = macs            # mac -> port or None
@@ -45,6 +46,7 @@ class Node:
         self.lldp = lldp
         self.bridge = bridge        # forwards between its wired ports (a switch)
         self.managed = managed
+        self.uplink = uplink        # parent node id over a wireless (mesh) uplink
 
     def up_ports(self) -> list:
         return [i for i, p in self.ports.items() if p.get("up")]
@@ -194,6 +196,11 @@ def infer(nodes: list[Node], manual: list[dict] | None = None, samples: dict | N
         a, b = tuple(m["a"]), tuple(m["b"])
         if a[0] in by_id and b[0] in by_id:
             add(a, b, "manual")
+
+    # 1b. wireless uplinks: no port at either end
+    for n in nodes:
+        if n.uplink in by_id:
+            add((n.uplink, None), (n.id, None), "mesh")
 
     # 2. LLDP
     for n in nodes:

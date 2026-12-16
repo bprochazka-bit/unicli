@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import unittest
 import time
 
@@ -1816,6 +1817,25 @@ class UniFiAPTest(unittest.TestCase):
         self.assertIn("managed", {get[k] for k in get if k.startswith("radio.2.virtual.") and k.endswith(".mode")})
         bridged = {v for k, v in get.items() if k.startswith("bridge.1.port.")}
         self.assertTrue({"vwireap2", "vwiresta3"} <= bridged)
+        self.assertEqual(get["vlan.status"], "disabled")
+        self.assertNotIn("mesh.serial1", get)
+        pinned = apcfg.validate({"name": "ap1", "mesh_parent": "AC:8B:A9:00:00:01"})
+        self.assertIn("mesh.serial1=ac:8b:a9:00:00:01",
+                      apcfg.render(pinned, self.base, radios, ssids, "admin", "$6$h", mesh).splitlines())
+        with self.assertRaises(ConfigError):
+            apcfg.validate({"name": "ap", "mesh_parent": "lab-ap"})
+        # tagged VLANs of the mesh ride VLAN devices on both mesh devices, even
+        # those this AP does not serve itself (a child's)
+        tagged = ssids + [apcfg.validate_ssid({"name": "iot", "passphrase": "pass-iot-1", "vlan": 20}, "t")]
+        get = dict(l.split("=", 1) for l in apcfg.render(
+            cfg, self.base, radios, tagged, "admin", "$6$h", {**mesh, "vlans": [0, 20, 30]}).splitlines())
+        vl = {(get[f"vlan.{i}.devname"], get[f"vlan.{i}.id"]) for i in range(1, 10) if f"vlan.{i}.devname" in get}
+        self.assertEqual(vl, {(d, v) for d in ("eth0", "vwireap4", "vwiresta5") for v in ("20", "30")})
+        br = {get[k]: {v for kk, v in get.items() if kk.startswith(k[:-len("devname")] + "port.")}
+              for k in get if re.match(r"^bridge\.\d+\.devname$", k)}
+        self.assertEqual(br["br0.30"], {"eth0.30", "vwireap4.30", "vwiresta5.30"})
+        self.assertEqual(br["br0.20"], {"eth0.20", "vwireap4.20", "vwiresta5.20", "ath1", "ath3"})
+        self.assertIn("vwiresta5.20", {v for k, v in get.items() if k.startswith("netconf.")})
         # off (or the AP left out): nothing of it
         plain = apcfg.render(cfg, self.base, radios, ssids, "admin", "$6$h")
         self.assertNotIn("vwireap", plain)
@@ -1852,6 +1872,17 @@ class UniFiAPTest(unittest.TestCase):
         Controller(self.ctl.s, self.store)   # done once only
         self.assertIs(ctl.drivers["unifi"].site_networks(self.store.get_device("ac:8b:a9:00:00:79")), False)
 
+    def test_topology_mesh_link(self):
+        from unicli import topology
+        sw = topology.Node("sw", "sw", "switch", [{"port": 2, "up": True}], {"sw": None}, {2: {"p"}}, [], bridge=True)
+        p = topology.Node("p", "parent", "ap", [], {"p": None}, None, [], bridge=False)
+        c = topology.Node("c", "child", "ap", [], {"c": None}, None, [], bridge=False, uplink="p")
+        t = topology.infer([sw, p, c])
+        mesh = [lk for lk in t["links"] if lk["via"] == "mesh"]
+        self.assertEqual([(lk["a"], lk["b"]) for lk in mesh], [(["p", None], ["c", None])])
+        hops = topology.paths([sw, p, c], t, "sw")["c"]
+        self.assertEqual([(h["node"], h["via"]) for h in hops], [("sw", None), ("p", "fdb"), ("c", "mesh")])
+
     def test_mesh_api(self):
         r = self.ctl.api_mesh("status")
         self.assertEqual((r["enabled"], r["essid"]), (False, None))
@@ -1863,6 +1894,38 @@ class UniFiAPTest(unittest.TestCase):
         self.ctl.api_mesh("off")
         self.assertIsNone(self.ctl.mesh())
         self.assertEqual(self.ctl.api_mesh("on")["essid"], essid)   # made once per site
+        # the mesh carries the tagged VLANs of every access point taking part
+        for mac in (self.MAC, "ac:8b:a9:00:00:78"):
+            self.store.upsert_device(mac, state="adopted", model="UAP6MP", last_inform=json.dumps(self.payload()))
+        self.ctl.api_network_set(20, "iot", ssids=[{"name": "iot", "passphrase": "pass-iot-1"}])
+        self.ctl.api_network_set(30, "cams", ssids=[{"name": "cams", "passphrase": "pass-cam-1"}])
+        self.assertEqual(self.ctl.mesh()["vlans"], [])
+        self.ctl.api_serve(self.MAC, "20")
+        self.assertEqual(self.ctl.mesh()["vlans"], [20])
+        self.ctl.api_set_config("ac:8b:a9:00:00:78", {**self.ctl.cfg(self.store.get_device("ac:8b:a9:00:00:78")),
+                                                      "site_networks": [30], "mesh": False})
+        self.assertEqual(self.ctl.mesh()["vlans"], [20])   # not meshing: its own VLANs stay off the mesh
+        # pinning, and the parent found from the uplink BSSID
+        from unicli.controller import APIError
+        parent = "ac:8b:a9:00:00:78"
+        with self.assertRaises(APIError):
+            self.ctl.api_mesh_pin(self.MAC, self.MAC)
+        r = self.ctl.api_mesh_pin(self.MAC, parent)
+        self.assertEqual(self.ctl.cfg(self.store.get_device(self.MAC))["mesh_parent"], parent)
+        pname = self.store.get_device(parent)["name"] or parent
+        self.assertEqual({a["mac"]: a.get("pinned") for a in r["aps"]}[self.MAC], pname)
+        r = self.ctl.api_mesh_pin(self.MAC, "auto")
+        self.assertIsNone({a["mac"]: a.get("pinned") for a in r["aps"]}[self.MAC])
+        self.assertIsNone(self.ctl.cfg(self.store.get_device(self.MAC))["mesh_parent"])
+        pi = self.payload()
+        pi["vap_table"] = [{"name": "vwireap4", "usage": "downlink", "bssid": "b6:8b:a9:00:00:7a"}]
+        self.store.upsert_device(parent, last_inform=json.dumps(pi))
+        ci = dict(self.payload(), uplink="vwiresta5", uplink_bssid="B6:8B:A9:00:00:7A")
+        self.store.upsert_device(self.MAC, last_inform=json.dumps(ci))
+        self.assertEqual(self.drv.wireless_uplink(self.store.get_device(self.MAC)), parent)
+        st = {a["mac"]: a for a in self.ctl.api_mesh()["aps"]}[self.MAC]
+        self.assertEqual((st["uplink"], st["parent"]), ("wireless", pname))
+        self.assertIsNone(self.drv.wireless_uplink(self.store.get_device(parent)))   # wired
 
     def test_render(self):
         from unicli.drivers.unifi import apcfg

@@ -52,7 +52,7 @@ RADIO_BAND = {"ng": "2g", "na": "5g", "6e": "6g"}
 MAX_SSIDS_PER_RADIO = 8
 POWER_RANGE = (1, 30)
 
-AP_KEYS = {"name", "led", "network", "ntp", "syslog", "radios", "ssids", "site_networks", "mesh"}
+AP_KEYS = {"name", "led", "network", "ntp", "syslog", "radios", "ssids", "site_networks", "mesh", "mesh_parent"}
 
 # Factory keys rebuilt by render_ap_cfg; the rest of the factory config
 # (radio tuning per model, services) is kept.
@@ -156,6 +156,11 @@ def validate(cfg: dict) -> dict:
     if not isinstance(out.get("mesh", True), bool):
         raise ConfigError("mesh: true (take part in the site's wireless mesh) or false")
     out["mesh"] = out.get("mesh", True)
+    mp = out.get("mesh_parent")
+    if mp is not None:
+        if not isinstance(mp, str) or not re.match(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$", mp):
+            raise ConfigError("mesh_parent: the preferred parent access point's MAC, or null")
+        out["mesh_parent"] = mp.lower()
     return out
 
 
@@ -409,8 +414,12 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
                 f"aaa.{n}.wpa.1.pairwise=CCMP", f"aaa.{n}.wpa.psk={mesh['psk']}",
                 f"aaa.{n}.wpa.key.1.mgmt=WPA-PSK", f"aaa.{n}.wpa3.support=disabled", f"aaa.{n}.hide_ssid=true"]
 
-    # bridges: br0 (management, untagged SSIDs) and br0.VID per tagged VLAN
-    vids = sorted({s["vlan"] for _, _, s in vaps if s["vlan"] != 1})
+    # bridges: br0 (management, untagged SSIDs) and br0.VID per tagged VLAN.
+    # Meshing, the mesh devices carry every tagged VLAN of the mesh (a
+    # parent passes on what its children serve): a VLAN device on each, in
+    # br0.VID like eth0.VID, since tagged frames go to those, not to br0
+    mesh_vids = sorted({int(v) for v in (mesh or {}).get("vlans") or ()} - {0, 1}) if mradio else []
+    vids = sorted({s["vlan"] for _, _, s in vaps if s["vlan"] != 1} | set(mesh_vids))
     out += ["bridge.status=enabled", "bridge.1.devname=br0", "bridge.1.fd=1", "bridge.1.stp.status=disabled",
             "bridge.1.port.1.devname=eth0"]
     k = 1
@@ -418,15 +427,16 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
         k += 1
         out.append(f"bridge.1.port.{k}.devname={dev}")
     out.append(f"vlan.status={'enabled' if vids else 'disabled'}")
+    vl = 0
     for b, vid in enumerate(vids, 2):
-        out += [f"vlan.{b - 1}.status=enabled", f"vlan.{b - 1}.devname=eth0", f"vlan.{b - 1}.id={vid}",
-                f"bridge.{b}.devname=br0.{vid}", f"bridge.{b}.fd=1", f"bridge.{b}.stp.status=disabled",
-                f"bridge.{b}.port.1.devname=eth0.{vid}"]
-        k = 1
-        for dev, _, s in vaps:
-            if s["vlan"] == vid:
-                k += 1
-                out.append(f"bridge.{b}.port.{k}.devname={dev}")
+        trunks = ["eth0"] + ([mesh_down, mesh_sta] if vid in mesh_vids else [])
+        for t in trunks:
+            vl += 1
+            out += [f"vlan.{vl}.status=enabled", f"vlan.{vl}.devname={t}", f"vlan.{vl}.id={vid}"]
+        out += [f"bridge.{b}.devname=br0.{vid}", f"bridge.{b}.fd=1", f"bridge.{b}.stp.status=disabled"]
+        ports = [f"{t}.{vid}" for t in trunks] + [dev for dev, _, s in vaps if s["vlan"] == vid]
+        for k, dev in enumerate(ports, 1):
+            out.append(f"bridge.{b}.port.{k}.devname={dev}")
 
     # interfaces: management address on br0
     net = cfg.get("network") or {"mode": "dhcp"}
@@ -444,7 +454,8 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
         out += ["netconf.1.ip=0.0.0.0", "dhcpc.status=enabled", "dhcpc.1.status=enabled",
                 "dhcpc.1.devname=br0", "route.status=enabled", "route.1.status=enabled",
                 "route.1.devname=br0", "route.1.ip=224.0.0.0", "route.1.netmask=3"]
-    ifs = ["eth0"] + [f"eth0.{v}" for v in vids] + [f"br0.{v}" for v in vids]
+    ifs = (["eth0"] + [f"eth0.{v}" for v in vids] + [f"{d}.{v}" for v in mesh_vids for d in (mesh_down, mesh_sta)]
+           + [f"br0.{v}" for v in vids])
     for n, dev in enumerate(ifs, 2):
         out += [f"netconf.{n}.status=enabled", f"netconf.{n}.devname={dev}", f"netconf.{n}.ip=0.0.0.0",
                 f"netconf.{n}.autoip.status=disabled", f"netconf.{n}.promisc=enabled", f"netconf.{n}.up=enabled"]
@@ -457,6 +468,9 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
     if mradio:
         out += [f"connectivity.uplink_wds={mesh_sta}",
                 "mesh.status=enabled", "mesh.version=3", f"mesh.essid={mesh['essid']}", f"mesh.psk={mesh['psk']}"]
+        if cfg.get("mesh_parent"):
+            # preferred parent: tried first; any other parent still serves when it is gone
+            out.append(f"mesh.serial1={cfg['mesh_parent']}")
     return "\n".join(out) + "\n"
 
 
