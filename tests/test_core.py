@@ -1496,7 +1496,9 @@ class EAPWireFormatTest(unittest.TestCase):
         import threading
         from unicli.drivers.omada_eap.client import EAPClient, EAPError
         c = object.__new__(EAPClient)
+        import http.cookiejar
         c.base, c.lock, c.logged_in, c.timeout = "https://eap", threading.Lock(), True, 10
+        c.jar, c.login = http.cookiejar.CookieJar(), lambda: None
         sent = []
 
         class Resp:

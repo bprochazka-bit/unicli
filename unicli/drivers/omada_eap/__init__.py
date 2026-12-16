@@ -1,5 +1,5 @@
 """TP-Link Omada access points in standalone mode (tested: EAP670 on
-firmware 1.0.9): the access point part of the site networks.
+firmware 1.0.9 to 1.3.13): the access point part of the site networks.
 
 For every SSID listed in a site network the driver makes sure the SSID
 exists on the bands asked for and is on the network's VLAN.  SSIDs it

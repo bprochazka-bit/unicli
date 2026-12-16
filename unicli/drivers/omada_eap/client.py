@@ -227,8 +227,11 @@ class EAPClient:
         body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{filename}\"\r\n"
                 f"Content-Type: application/octet-stream\r\n\r\n").encode() + image + f"\r\n--{boundary}--\r\n".encode()
         with self.lock:
-            if not self.logged_in:
-                self.login()
+            # a fresh session: the AP resets an upload on a session it has
+            # dropped, and refuses a login that still carries the old cookie
+            self.jar.clear()
+            self.logged_in = False
+            self.login()
             req = urllib.request.Request(self.base + "/data/firmware.set.json", data=body, method="POST", headers={
                 "Referer": self.base + "/", "Content-Type": f"multipart/form-data; boundary={boundary}"})
             try:

@@ -515,6 +515,9 @@ The image goes to the access point as its web page sends it (System >
 Firmware Upgrade); the access point checks it, refuses another model's
 image, the version it runs or an older one, then writes it and reboots
 (3-5 minutes, Wi-Fi down meanwhile).
+Tested on an EAP670 from 1.0.9 through 1.1.1 and 1.3.6 to 1.3.13, the
+path TP-Link's release notes require (1.3.6 cannot be skipped and cannot
+be downgraded from); the SSID settings came through each step unchanged.
 
 ### RADIUS (WPA-Enterprise)
 
