@@ -975,6 +975,17 @@ class SiteNetworkTest(unittest.TestCase):
         # an existing PSK SSID turned enterprise
         ctl.api_network_set(51, ssids=[{"name": "corp", "security": "wpa2-enterprise", "radius": "corp"}])
         self.assertEqual({x["securityMode"] for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "corp"}, {2})
+        # MAC authentication on WPA-Personal: the EAP keeps PSK and says it cannot
+        ctl.api_network_set(51, ssids=[{"name": "corp", "security": "wpa2", "passphrase": "corp-pass-1",
+                                        "mac_auth": True}])
+        self.assertEqual(ctl.networks()["51"]["ssids"][0]["radius"], "corp")  # kept for MAC authentication
+        self.assertEqual({x["securityMode"] for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "corp"}, {3})
+        st = self.status(51)["ap"]
+        self.assertEqual(st[0], "pending")
+        self.assertIn("no RADIUS MAC authentication", st[1])
+        ctl.api_network_set(51, ssids=[{"name": "corp", "mac_auth": False}])
+        self.assertNotIn("radius", ctl.networks()["51"]["ssids"][0])  # off: the profile goes too
+        self.assertEqual(self.status(51)["ap"][0], "ok")
         ctl.api_network_remove(51)
         self.assertFalse([x for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "corp"])
 
@@ -1805,6 +1816,59 @@ class UniFiAPTest(unittest.TestCase):
         ctl.api_radius_mac_remove("AA:BB:CC:00:00:0A")
         self.assertEqual(list(ctl.api_radius_mac_list()), ["aa:bb:cc:00:00:09"])
         self.assertEqual(ctl.radius_server_status()["macs"], 1)
+        # EAP-TLS client certificates
+        import base64
+        from cryptography import x509
+        from cryptography.hazmat.primitives.serialization import pkcs12
+        r = ctl.api_radius_cert_issue("laptop", vlan="20")
+        key, cert, cas = pkcs12.load_key_and_certificates(base64.b64decode(r["data"]), r["password"].encode())
+        self.assertEqual(cert.subject.rfc4514_string(), "CN=laptop")
+        self.assertIn(x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH,
+                      cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value)
+        srv = store.get_setting("radius_server")
+        self.assertEqual(cert.issuer, x509.load_pem_x509_certificate(srv["client_ca"].encode()).subject)
+        self.assertEqual(cas[0], x509.load_pem_x509_certificate(srv["ca"].encode()))  # to check the server
+        self.assertNotIn(r["data"], json.dumps(store.get_setting("radius_certs")))  # the key is not kept
+        files = sup.wanted()[1]
+        self.assertIn("tls {\n            tls = tls-common", files["radiusd.conf"])
+        self.assertIn("check_crl = yes", files["radiusd.conf"])
+        self.assertIn("certs/clients.pem", files["radiusd.conf"])
+        self.assertTrue(files["certs/clients.pem"].startswith(srv["client_ca"]))  # only the client CA
+        self.assertIn("BEGIN X509 CRL", files["certs/clients.pem"])
+        self.assertIn('"laptop"\n\tTunnel-Type = VLAN,', files["certs.users"])
+        first = r["serial"]
+        r2 = ctl.api_radius_cert_issue("laptop", format="pem")  # re-issuing revokes the old one
+        self.assertIn(b"BEGIN PRIVATE KEY", base64.b64decode(r2["data"]))
+        crl = x509.load_pem_x509_crl(store.get_setting("radius_server")["crl"].encode())
+        self.assertIsNotNone(crl.get_revoked_certificate_by_serial_number(int(first, 16)))
+        ctl.api_radius_cert_set("laptop", vlan=None)
+        self.assertEqual(ctl.api_radius_cert_list()["certs"]["laptop"]["vlan"], None)
+        ctl.api_radius_cert_revoke("laptop")
+        self.assertEqual(ctl.api_radius_cert_list()["revoked"], 2)
+        sup._read(type("P", (), {"stdout": io.StringIO(
+            "Auth: tls: Certificate CN (laptop) does not match specified value (admin)!\n"
+            "Auth: (5) Login incorrect (eap_tls: (TLS) TLS - Alert write:fatal:internal error): [admin] (from client "
+            "sw port 1 cli AA-BB-CC-00-00-05)\n"
+            "Auth: (6) Login incorrect (eap_tls: (TLS) OpenSSL says error 23 : certificate revoked): [laptop] (from "
+            "client sw port 1 cli AA-BB-CC-00-00-06)\n"
+            "Auth: (7) Login OK: [AABBCC000009] (from client sw port 0 cli AA-BB-CC-00-00-09)\n")})())
+        ev = [e["message"] for e in store.events(5) if e["kind"] == "radius"][-3:]
+        self.assertEqual(ev, ["rejected admin (aa:bb:cc:00:00:05) via sw: the certificate is laptop's",
+                              "rejected laptop (aa:bb:cc:00:00:06) via sw: certificate revoked",
+                              "accepted MAC aa:bb:cc:00:00:09 (printer) via sw"])
+        # Wi-Fi MAC authentication on a WPA-Personal SSID
+        ctl.api_set_config(self.MAC, {**ctl.cfg(store.get_device(self.MAC)), "ssids": [
+            {"name": "iot", "passphrase": "longenough", "radius": "local", "mac_auth": True,
+             "radius_vlan": "optional"}]})
+        sc = drv.render(store.get_device(self.MAC))[0].splitlines()
+        for line in ("aaa.1.wpa.key.1.mgmt=WPA-PSK", "aaa.1.wpa.psk=longenough", "aaa.1.radius.macacl.status=enabled",
+                     "aaa.1.radius.auth.1.ip=10.0.0.1", "aaa.1.dynamic_vlan=1"):
+            self.assertIn(line, sc)
+        from unicli.devcfg import ConfigError
+        for bad in ({"name": "x", "passphrase": "longenough", "mac_auth": True},       # no profile
+                    {"name": "x", "passphrase": "longenough", "radius": "local"}):     # profile without mac_auth
+            with self.assertRaises((ConfigError, APIError), msg=bad):
+                ctl.api_set_config(self.MAC, {**ctl.cfg(store.get_device(self.MAC)), "ssids": [bad]})
         # a switch's 802.1X on the built-in server: this host's address, the server's secret
         dev = store.get_device(self.MAC)
         cfg = {"dot1x": {"enabled": True, "profile": "local", "radius": [], "dynamic_vlan": True}}

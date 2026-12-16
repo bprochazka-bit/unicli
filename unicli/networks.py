@@ -49,7 +49,7 @@ from .errors import APIError
 BANDS = ("2g", "5g")
 PSK = ("wpa2", "wpa2/wpa3", "wpa3")  # wpa2/wpa3: transition mode
 SECURITY = PSK + radius.ENTERPRISE
-SSID_KEYS = {"name", "passphrase", "bands", "hidden", "security", "isolation", "radius", "radius_vlan"}
+SSID_KEYS = {"name", "passphrase", "bands", "hidden", "security", "isolation", "radius", "radius_vlan", "mac_auth"}
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,31}$")
 
 
@@ -135,6 +135,8 @@ def validate(nets: dict, profiles: dict | None = None) -> dict:
                  "hidden": bool(s.get("hidden")), "security": sec, "isolation": bool(s.get("isolation"))}
             if prof:
                 e.update(radius=prof, radius_vlan=rv)
+            if s.get("mac_auth"):
+                e["mac_auth"] = True
             n["ssids"].append(e)
         out[str(vid)] = n
     return dict(sorted(out.items(), key=lambda kv: int(kv[0])))

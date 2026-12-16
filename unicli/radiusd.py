@@ -10,6 +10,12 @@ The controller keeps three settings:
     -- MAC authentication (switch ports in mac_based mode): the switch
     sends the client's MAC as user name and password; a known MAC is
     accepted (with its VLAN), any other rejected.
+  * "radius_certs":  {name: {"serial": hex, "expires": epoch, "vlan": int | None}}
+    -- EAP-TLS client certificates, signed by the client CA kept in
+    radius_server ("client_ca", "client_ca_key"; separate from the server
+    certificate, so only certificates UniCLI issued log in); revoked ones
+    are in radius_server["revoked"] and the CRL freeradius checks.  The
+    client's private key is handed out once and never stored.
 
 `uniclid radius` (the unicli-radius unit) reads them, with the adopted
 access points, every few seconds; when the result changes it writes a
@@ -154,6 +160,91 @@ def make_certs(name: str = "UniCLI RADIUS") -> dict:
                                      serialization.NoEncryption()).decode()}
 
 
+def _name(cn: str):
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+
+
+def make_client_ca(name: str = "UniCLI RADIUS client CA") -> dict:
+    """The CA that signs EAP-TLS client certificates (20 years)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    now = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)
+    key = ec.generate_private_key(ec.SECP256R1())
+    ca = (x509.CertificateBuilder().subject_name(_name(name)).issuer_name(_name(name))
+          .public_key(key.public_key()).serial_number(x509.random_serial_number())
+          .not_valid_before(now).not_valid_after(now + datetime.timedelta(days=7300))
+          .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+          .add_extension(x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=True,
+                                       content_commitment=False, key_encipherment=False, data_encipherment=False,
+                                       key_agreement=False, encipher_only=False, decipher_only=False), critical=True)
+          .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+          .sign(key, hashes.SHA256()))
+    return {"client_ca": ca.public_bytes(serialization.Encoding.PEM).decode(),
+            "client_ca_key": key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                               serialization.NoEncryption()).decode()}
+
+
+def issue_client_cert(ca_pem: str, ca_key_pem: str, name: str, days: int) -> tuple:
+    """(certificate PEM, private key object, serial hex, expiry epoch)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+    ca = x509.load_pem_x509_certificate(ca_pem.encode())
+    ca_key = serialization.load_pem_private_key(ca_key_pem.encode(), None)
+    key = ec.generate_private_key(ec.SECP256R1())
+    now = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)
+    serial = x509.random_serial_number()
+    cert = (x509.CertificateBuilder().subject_name(_name(name)).issuer_name(ca.subject)
+            .public_key(key.public_key()).serial_number(serial)
+            .not_valid_before(now).not_valid_after(now + datetime.timedelta(days=days))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+            .sign(ca_key, hashes.SHA256()))
+    return (cert.public_bytes(serialization.Encoding.PEM).decode(), key, format(serial, "x"),
+            int(cert.not_valid_after_utc.timestamp()))
+
+
+def make_crl(ca_pem: str, ca_key_pem: str, revoked: list[dict]) -> str:
+    """The client CA's revocation list ([{"serial": hex, "at": epoch}]);
+    valid for ten years, rewritten whenever the list changes."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    ca = x509.load_pem_x509_certificate(ca_pem.encode())
+    ca_key = serialization.load_pem_private_key(ca_key_pem.encode(), None)
+    now = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)
+    b = (x509.CertificateRevocationListBuilder().issuer_name(ca.subject)
+         .last_update(now).next_update(now + datetime.timedelta(days=3650)))
+    for r in revoked:
+        b = b.add_revoked_certificate(
+            x509.RevokedCertificateBuilder().serial_number(int(r["serial"], 16))
+            .revocation_date(datetime.datetime.fromtimestamp(r["at"], datetime.timezone.utc)).build())
+    return b.sign(ca_key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM).decode()
+
+
+def client_bundle(name: str, cert_pem: str, key, server_ca_pem: str, fmt: str = "p12",
+                  password: str | None = None) -> tuple[bytes, str | None]:
+    """What the device installs: a PKCS#12 file (certificate, key, the server
+    CA) protected by a password, or PEM (certificate + unencrypted key, then
+    the server CA)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.serialization import pkcs12
+    cert = x509.load_pem_x509_certificate(cert_pem.encode())
+    server_ca = x509.load_pem_x509_certificate(server_ca_pem.encode())
+    if fmt == "pem":
+        return (cert_pem + key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                             serialization.NoEncryption()).decode() + server_ca_pem).encode(), None
+    password = password or secrets.token_urlsafe(12)
+    data = pkcs12.serialize_key_and_certificates(name.encode(), key, cert, [server_ca],
+                                                 serialization.BestAvailableEncryption(password.encode()))
+    return data, password
+
+
 def check_certs(cert: str, key: str, ca: str) -> dict:
     """A certificate, its key and the CA that signed it, given as PEM."""
     from cryptography import x509
@@ -212,8 +303,17 @@ def _vlan_attrs(vlan) -> str:
             f"\tTunnel-Private-Group-Id = \"{vlan}\"\n" if vlan else "")
 
 
-def render(server: dict, users: dict, aps: list[dict], conf_dir: str, macs: dict | None = None) -> dict[str, str]:
+def render(server: dict, users: dict, aps: list[dict], conf_dir: str, macs: dict | None = None,
+           certs: dict | None = None) -> dict[str, str]:
     """Every file of the configuration, relative to conf_dir."""
+    tls = bool(server.get("client_ca"))  # EAP-TLS: client certificates from UniCLI's client CA
+    tls_mod = """
+        tls {
+            tls = tls-common
+        }""" if tls else ""
+    tls_check = """
+            check_crl = yes
+            check_cert_cn = %{User-Name}""" if tls else ""
     listen = "".join(f"""
     listen {{
         type = {t}
@@ -275,7 +375,7 @@ modules {{
         tls-config tls-common {{
             private_key_file = {conf_dir}/certs/server.key
             certificate_file = {conf_dir}/certs/server.pem
-            ca_file = {conf_dir}/certs/ca.pem
+            ca_file = {conf_dir}/certs/{"clients.pem" if tls else "ca.pem"}{tls_check}
             cipher_list = "DEFAULT"
             tls_min_version = "1.2"
             tls_max_version = "1.2"
@@ -299,7 +399,7 @@ modules {{
             virtual_server = "unicli-inner"
         }}
         mschapv2 {{
-        }}
+        }}{tls_mod}
     }}
     mschap {{
     }}
@@ -313,6 +413,12 @@ modules {{
     }}
     files {{
         filename = {conf_dir}/users
+        acctusersfile = {conf_dir}/acct_users
+    }}
+    files certs {{
+        key = "%{{TLS-Client-Cert-Common-Name}}"
+        postauth_usersfile = {conf_dir}/certs.users
+        filename = {conf_dir}/acct_users
         acctusersfile = {conf_dir}/acct_users
     }}
     files macs {{
@@ -357,6 +463,9 @@ server unicli {{{listen}
         ok
     }}
     post-auth {{
+        if (&TLS-Client-Cert-Common-Name) {{
+            certs
+        }}
         Post-Auth-Type REJECT {{
             eap
         }}
@@ -392,9 +501,13 @@ server unicli-inner {{
         "macs": "# generated by UniCLI -- do not edit\n" + "".join(
             f"{_q(mac)}\n" + _vlan_attrs(m.get("vlan")) for mac, m in sorted((macs or {}).items())),
         "certs/ca.pem": server["ca"],
-        "certs/server.pem": server["cert"],
+        "certs/server.pem": server["cert"].rstrip("\n") + "\n" + server["ca"],  # with its chain
+        "certs.users": "# generated by UniCLI -- do not edit\n" + "".join(
+            f"{_q(name)}\n" + _vlan_attrs(c.get("vlan")) for name, c in sorted((certs or {}).items())),
         "certs/server.key": server["key"],
     }
+    if tls:
+        files["certs/clients.pem"] = server["client_ca"] + server.get("crl", "")
     return files
 
 
@@ -403,6 +516,9 @@ server unicli-inner {{
 # ----------------------------------------------------------------------
 _LOGIN = re.compile(r"Auth: \(\d+\) +(Login OK|Login incorrect)(?: \((.*?)\))?: \[([^\]/]*)[^\]]*\] "
                     r"\(from client (\S+) port (\S+)(?: cli ([^\s)]+))?")
+
+
+_CN_MISMATCH = re.compile(r"Certificate CN \((.*?)\) does not match specified value \((.*?)\)")
 
 
 class Supervisor:
@@ -421,7 +537,8 @@ class Supervisor:
         if not server.get("enabled"):
             return None, {}
         files = render(server, self.store.get_setting("radius_users") or {}, clients(self.store.devices()),
-                       conf_dir or self.dir, self.store.get_setting("radius_macs") or {})
+                       conf_dir or self.dir, self.store.get_setting("radius_macs") or {},
+                       self.store.get_setting("radius_certs") or {})
         return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(), files
 
     def write(self, files: dict, dest: str | None = None) -> None:
@@ -492,6 +609,10 @@ class Supervisor:
             line = line.rstrip()
             if line:
                 log.info("freeradius: %s", line)
+            cn = _CN_MISMATCH.search(line)
+            if cn:  # EAP-TLS: the identity is not the certificate's name
+                inner[cn.group(2)] = f"the certificate is {cn.group(1)}'s"
+                continue
             m = _LOGIN.search(line)
             if not m:
                 continue
@@ -503,7 +624,8 @@ class Supervisor:
             if ok != "Login OK":
                 why = inner.pop(user, why) or ""
                 why = ("unknown user" if "No NT-Password" in why else
-                       "wrong password" if "Response is incorrect" in why else why)
+                       "wrong password" if "Response is incorrect" in why else
+                       "certificate revoked" if "revoked" in why.lower() else why)
             short = client
             ap = next((c for c in names.values() if c["name"] == client or f"ap_{c['mac'].replace(':', '')}" == client),
                       None)
@@ -512,7 +634,8 @@ class Supervisor:
                 known = (self.store.get_setting("radius_macs") or {}).get(mac) or {}
                 msg = (f"{'accepted' if ok == 'Login OK' else 'rejected'} MAC {mac}"
                        + (f" ({known['name']})" if known.get("name") else "")
-                       + f" on {ap['name'] if ap else short} port {port}")
+                       + (f" on {ap['name'] if ap else short} port {port}" if port not in ("0", "") else
+                          f" via {ap['name'] if ap else short}"))
             else:
                 msg = f"{'accepted' if ok == 'Login OK' else 'rejected'} {user}" + (
                     f" ({station.lower().replace('-', ':')})" if station else "") + f" via {ap['name'] if ap else short}"

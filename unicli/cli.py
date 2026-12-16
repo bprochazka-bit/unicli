@@ -457,6 +457,7 @@ def _radius_server(app: App):
         print("profile:       local (--radius local on an SSID or a switch's dot1x)")
         print(f"users:         {r['users']} (unicli radius user list)")
         print(f"MAC addresses: {r.get('macs', 0)} (unicli radius mac list)")
+        print(f"certificates:  {r.get('certs', 0)} (unicli radius cert list)")
         if r["used_by"]:
             print(f"used by:       {', '.join(r['used_by'])}")
     if r.get("certificate"):
@@ -535,7 +536,58 @@ def _radius_mac(app: App):
         m = next(k for k in r if k.replace(":", "") == a.arg.lower().replace(":", "").replace("-", "").replace(".", ""))
         x = r[m]
         print(f"MAC {m}" + (f" ({x['name']})" if x["name"] else "") + ": "
-              + (f"VLAN {x['vlan']}" if x["vlan"] else "the port's VLAN"))
+              + (f"VLAN {x['vlan']}" if x["vlan"] else "the port's or SSID's own VLAN"))
+
+
+def _radius_cert(app: App):
+    a = app.a
+    sub = a.name or "list"
+    if sub == "list":
+        r = app.be.call("radius_cert_list")
+        if app.out(r):
+            return
+        if not r["certs"]:
+            print("no certificates; issue one with: unicli radius cert issue NAME [--vlan N]", file=sys.stderr)
+        else:
+            table([[n, time.strftime("%Y-%m-%d", time.localtime(c["expires"])), c["vlan"] or "-", c["serial"][:16]]
+                   for n, c in r["certs"].items()], ["NAME", "EXPIRES", "VLAN", "SERIAL"])
+        if r["revoked"]:
+            print(f"{r['revoked']} revoked", file=sys.stderr)
+        return
+    if sub not in ("issue", "set", "revoke") or not a.arg:
+        raise APIError("unicli radius cert list | issue NAME [--vlan N] [--days N] [--format p12|pem] [-o FILE] "
+                       "| set NAME --vlan N|none | revoke NAME")
+    if sub == "revoke":
+        r = app.be.call("radius_cert_revoke", name=a.arg)
+        if not app.out(r):
+            print(f"certificate for {a.arg} revoked")
+        return
+    if sub == "set":
+        if a.vlan is None:
+            raise APIError("give --vlan N or --vlan none")
+        r = app.be.call("radius_cert_set", name=a.arg, vlan=None if a.vlan == "none" else a.vlan)
+        if not app.out(r):
+            print(f"certificate for {a.arg}: " + (f"VLAN {a.vlan}" if a.vlan != "none" else "the SSID's VLAN"))
+        return
+    import base64
+    fmt = a.format or "p12"
+    out = a.output or f"{a.arg}.{fmt}"
+    if os.path.exists(out):
+        raise APIError(f"{out} exists; give another file with -o")
+    kw = {"name": a.arg, "format": fmt, "days": a.days or 730}
+    if a.vlan is not None and a.vlan != "none":
+        kw["vlan"] = a.vlan
+    r = app.be.call("radius_cert_issue", **kw)
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(base64.b64decode(r["data"]))
+    if app.out({k: v for k, v in r.items() if k != "data"} | {"file": out}):
+        return
+    print(f"certificate for {a.arg} written to {out} (expires "
+          f"{time.strftime('%Y-%m-%d', time.localtime(r['expires']))})")
+    if r.get("password"):
+        print(f"its password: {r['password']}")
+    print(f"the device logs in with EAP-TLS, identity {a.arg}; it holds the only copy of the private key")
 
 
 def cmd_radius(app: App):
@@ -546,6 +598,8 @@ def cmd_radius(app: App):
         return _radius_user(app)
     if a.action == "mac":
         return _radius_mac(app)
+    if a.action == "cert":
+        return _radius_cert(app)
     if a.action == "ca":
         r = app.be.call("radius_ca")
         if not app.out(r):
@@ -610,6 +664,7 @@ def cmd_site(app: App):
                            f"{', ' + s['security'] if s.get('security', 'wpa2') != 'wpa2' else ''}"
                            f"{', radius ' + s['radius'] if s.get('radius') else ''}"
                            f"{', vlan from radius ' + s['radius_vlan'] if s.get('radius_vlan', 'off') != 'off' else ''}"
+                           f"{', MAC auth' if s.get('mac_auth') else ''}"
                            f"{', hidden' if s['hidden'] else ''})"
                            for s in n["ssids"])
             rows.append([vid, n["name"] + (" (guest)" if n.get("guest") else ""), n["subnet"] or "-", f"{d['start']}-{d['end']}" if d else "-", ss or "-"])
@@ -645,6 +700,7 @@ def cmd_site(app: App):
                 pw = getpass.getpass(f"passphrase for {a.ssid}: ")
             ssids = [{"name": a.ssid, "passphrase": pw, "bands": a.bands, "hidden": a.hidden or None,
                       "security": a.security, "radius": a.radius, "radius_vlan": a.radius_vlan,
+                      "mac_auth": None if a.mac_auth is None else a.mac_auth == "on",
                       "isolation": None if a.isolation is None else a.isolation == "on"}]
         r = app.be.call("network_set", vlan=a.vid, name=a.name, subnet=a.subnet, dhcp=dhcp, ssids=ssids,
                         guest=None if a.guest is None else a.guest == "on")
@@ -1423,20 +1479,27 @@ def build_parser() -> argparse.ArgumentParser:
                                           "wpa2/wpa3-enterprise", "wpa3-enterprise"),
                    help="SSID security (default wpa2; wpa2/wpa3 is transition mode; "
                         "the enterprise ones need --radius)")
-    p.add_argument("--radius", help="--ssid: the RADIUS profile of an enterprise SSID (see unicli radius)")
+    p.add_argument("--radius", help="--ssid: the RADIUS profile of an enterprise SSID, or for --mac-auth "
+                                    "(see unicli radius; 'local' is the built-in server)")
+    p.add_argument("--mac-auth", choices=("on", "off"),
+                   help="--ssid: check each client's MAC address with the RADIUS server first (unicli radius mac)")
     p.add_argument("--radius-vlan", choices=("off", "optional", "required"),
                    help="--ssid: let the RADIUS server assign the client's VLAN (default off)")
 
     p = add("radius", cmd_radius, "RADIUS for WPA-Enterprise and 802.1X: server profiles, the built-in server, "
                                   "its users and MAC addresses",
             dev=False)
-    p.add_argument("action", choices=["list", "add", "set", "remove", "server", "user", "mac", "ca"],
+    p.add_argument("action", choices=["list", "add", "set", "remove", "server", "user", "mac", "cert", "ca"],
                    help="list/add/set/remove: profiles; server: the built-in server (status|enable|disable|"
                         "new-cert); user: its users (list|add|set|remove NAME); mac: MAC addresses it "
-                        "accepts for MAC authentication (list|add|set|remove MAC); ca: print its CA certificate")
+                        "accepts for MAC authentication (list|add|set|remove MAC); cert: EAP-TLS client certificates "
+                        "(list|issue|set|revoke NAME); ca: print its CA certificate")
     p.add_argument("name", nargs="?", help="profile name; or for server/user what to do")
     p.add_argument("arg", nargs="?", help="user: the user name; mac: the MAC address")
     p.add_argument("--name", dest="mac_name", help="mac: a name for the device ('' removes it)")
+    p.add_argument("--days", type=int, help="cert issue: validity in days (default 730)")
+    p.add_argument("--format", choices=["p12", "pem"], help="cert issue: PKCS#12 with a password (default) or PEM")
+    p.add_argument("-o", "--output", help="cert issue: file to write (default NAME.p12 / NAME.pem)")
     p.add_argument("--listen", metavar="IP,...", help="server: addresses to listen on (default: this host's "
                                                        "addresses towards the adopted devices)")
     p.add_argument("--cert", help="server: install this certificate (PEM) instead of UniCLI's own")

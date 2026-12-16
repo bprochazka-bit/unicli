@@ -499,6 +499,7 @@ pending in `site status`. `--security` and isolation per access point:
 | `wpa3-enterprise` only | yes | no such mode: set up as transition mode and reported as pending |
 | RADIUS servers | up to four of each | the first auth and the first accounting server of the profile |
 | `--radius-vlan` | yes | not in standalone mode: reported as pending |
+| `--mac-auth` | yes | not in standalone mode: the SSID stays WPA-Personal, reported as pending |
 
 UniCLI turns the EAP's guest flag off again only on SSIDs it created or
 turned it on for. A `wpa2` SSID in WPA/WPA2 mode is left as it is.
@@ -529,7 +530,14 @@ unicli radius set office --auth 10.0.0.7 --secret -      # new servers/secret re
   `Tunnel-Private-Group-Id = 20`); `required` rejects clients the server
   gives no VLAN. Those VLANs must reach the AP (make them site networks).
   `unicli clients` shows the VLAN the client actually got.
-* An AP's own SSIDs take `"security"`, `"radius"` and `"radius_vlan"` too.
+* `--mac-auth on` (with `--radius PROFILE`) makes the AP check each
+  client's MAC address with the RADIUS server before it may join (on
+  WPA-Personal SSIDs as well as enterprise ones). The server can put the
+  client on a VLAN, as above. With the built-in server the accepted MACs
+  are `unicli radius mac add`. `--mac-auth off` drops the profile of a
+  WPA-Personal SSID again.
+* An AP's own SSIDs take `"security"`, `"radius"`, `"radius_vlan"` and
+  `"mac_auth"` too.
 * A profile in use cannot be removed. Secrets are stored like SSID
   passphrases and never listed.
 
@@ -553,6 +561,9 @@ unicli radius user add bob --vlan 20          # the server puts bob on VLAN 20
 unicli site add 40 corp --subnet 10.40.0.1/24 --ssid corp --security wpa2/wpa3-enterprise \
     --radius local --radius-vlan optional
 unicli radius mac add 00:11:22:33:44:55 --name printer [--vlan 30]   # MAC authentication
+unicli site set 30 --ssid iot --radius local --mac-auth on               # ... on Wi-Fi
+unicli radius cert issue laptop [--vlan 20]   # EAP-TLS: writes laptop.p12 and prints its password
+unicli radius cert revoke laptop
 unicli dot1x usw --enable --radius local --dynamic-vlan on
 unicli port usw 5 --dot1x mac_based
 unicli radius server                          # status, clients, recent logins
@@ -576,6 +587,20 @@ unicli radius ca > unicli-radius-ca.pem       # for devices that check the serve
   years; the CA 10). `server new-cert` replaces both; `server --cert F
   --key F --ca F` installs your own. Devices either trust the CA
   (`unicli radius ca`) or must be told not to validate the server.
+* EAP-TLS: `cert issue NAME` makes a client certificate (EC P-256, 730
+  days or `--days`) for the device to log in with, identity NAME. It is
+  written as `NAME.p12`, a PKCS#12 file protected by the printed password
+  that also holds the server's CA (`--format pem` writes PEM instead).
+  UniCLI does not keep the private key. The certificates come from a
+  separate client CA, created on first use, whose key stays in UniCLI's
+  database; the server accepts no other client certificate, even with a
+  server certificate of your own. The identity must be the certificate's
+  name. `cert revoke` puts the certificate on the revocation list the
+  server checks; issuing again for the same name revokes the old one.
+  `--vlan` and `cert set NAME --vlan` work as for users. Tested with
+  wpa_supplicant (checking the server against `unicli radius ca`):
+  accepted with its VLAN, rejected after revocation, and rejected with
+  another identity.
 * Switch ports: users log in with 802.1X (PEAP/TTLS as above) on ports in
   `auto` or `multi_host` mode (not yet tested with a wired 802.1X
   client). On `mac_based` ports the switch
@@ -585,16 +610,19 @@ unicli radius ca > unicli-radius-ca.pem       # for devices that check the serve
   switch has `--dynamic-vlan on`); any other is rejected and the port
   stays closed to it. Tested on a USW-Lite-8-PoE (7.6.11) with an access
   point on the port: accepted, moved to VLAN 20, and rejected once removed.
+* Wi-Fi MAC authentication (`--mac-auth`, see above) uses the same list.
+  Tested on a U6-Pro with a WPA2-Personal SSID: rejected when unknown,
+  accepted onto VLAN 20, and onto the SSID's VLAN without one.
 * Logins are controller events (`unicli events`): "accepted bob
   (aa:bb:…) via lab-ap", "rejected eve …: wrong password", "accepted MAC
-  00:11:22:33:44:55 (printer) on usw port 5", "rejected MAC … on usw port
-  6: unknown MAC address".
+  00:11:22:33:44:55 (printer) on usw port 5", "rejected MAC … via lab-ap:
+  unknown MAC address", "rejected laptop …: certificate revoked".
 * A configuration freeradius refuses is checked before it replaces the
   running one, so a bad change leaves the server running as before (an
   event says why).
 * `server disable` stops it; not while an SSID uses `local`.
-* Not yet: EAP-TLS (client certificates), MAC authentication for Wi-Fi
-  clients, and 802.1X on Omada or Easy Smart switches.
+* Not yet: 802.1X on Omada or Easy Smart switches; MAC authentication on
+  the Omada EAP (not in its standalone mode).
 
 `site add/set/remove` wait until every device has applied the change and
 then print the status; the exit status is 3 if something did not converge.
@@ -766,9 +794,9 @@ disassembling `mcad`/`ubntconf` (MIPS16):
   UniFi APs get WPA2/WPA3 personal and enterprise SSIDs (RADIUS, with
   RADIUS-assigned VLANs; tested with FreeRADIUS and PEAP/MSCHAPv2), VLANs,
   channel, width and power, client isolation. There is no captive portal,
-  band steering, MAC authentication or mesh. The built-in RADIUS server
-  (FreeRADIUS 3.2) does PEAP/TTLS with MSCHAPv2, not EAP-TLS, and MAC
-  authentication for switch ports.
+  band steering or mesh. The built-in RADIUS server (FreeRADIUS 3.2) does
+  PEAP/TTLS with MSCHAPv2, EAP-TLS with its own client certificates, and
+  MAC authentication for switch ports and SSIDs.
   UniFi gateways are not supported.
 * Link aggregation always uses LACP active mode (the firmware's only
   option). There is one mirror session with one source port.

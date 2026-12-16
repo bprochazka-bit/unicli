@@ -26,6 +26,7 @@ import re
 import time
 
 from ...errors import APIError
+from ...radius import ENTERPRISE
 from ..base import PushDriver, port_status
 from .client import EAPClient, EAPError
 
@@ -176,7 +177,7 @@ class OmadaEAPDriver(PushDriver):
         for vid, n in self.ctl.networks().items():
             for s in n["ssids"]:
                 radius = None
-                if s.get("radius"):
+                if s.get("radius") and s.get("security", "wpa2") in ENTERPRISE:
                     p = self.ctl.radius_profile(s["radius"], dev)
                     if not p:
                         continue  # profile gone: network_state says so
@@ -355,6 +356,10 @@ class OmadaEAPDriver(PushDriver):
                 if s.get("radius") and not prof:
                     bad.append(f"{s['name']}: no RADIUS profile {s['radius']!r}")
                     continue
+                if s.get("mac_auth"):
+                    bad.append(f"{s['name']}: the EAP firmware in standalone mode has no RADIUS MAC authentication")
+                if sec not in ENTERPRISE:
+                    prof = None  # a profile for MAC authentication only
                 if sec == "wpa3-enterprise":
                     bad.append(f"{s['name']}: the EAP firmware has no WPA3-Enterprise-only mode "
                                "(its WPA3-Enterprise leaves PMF optional: use wpa2/wpa3-enterprise)")

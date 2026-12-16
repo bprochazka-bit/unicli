@@ -82,11 +82,20 @@ def check_ssid(s: dict, name: str, profiles: dict | None, err=APIError) -> tuple
     security (already checked); profiles None skips the existence check."""
     sec = s.get("security") or "wpa2"
     prof, rv = s.get("radius"), s.get("radius_vlan") or "off"
+    if s.get("mac_auth") and not prof:
+        raise err(f"SSID {name}: mac_auth needs a RADIUS profile (radius: NAME; 'local' is the built-in server)")
     if sec not in ENTERPRISE:
-        if prof or rv != "off":
-            raise err(f"SSID {name}: radius and radius_vlan go with an enterprise security "
-                      f"({', '.join(ENTERPRISE)})")
-        return None, "off"
+        if not s.get("mac_auth"):
+            if prof or rv != "off":
+                raise err(f"SSID {name}: radius and radius_vlan go with an enterprise security "
+                          f"({', '.join(ENTERPRISE)}) or with mac_auth")
+            return None, "off"
+        # WPA-Personal with RADIUS MAC authentication: the profile checks the MAC
+        if profiles is not None and prof not in profiles:
+            raise err(f"SSID {name}: no RADIUS profile {prof!r}")
+        if rv not in RADIUS_VLAN:
+            raise err(f"SSID {name}: radius_vlan is one of {', '.join(RADIUS_VLAN)}")
+        return str(prof), rv
     if s.get("passphrase"):
         raise err(f"SSID {name}: an enterprise SSID has no passphrase (the RADIUS server authenticates)")
     if not prof:

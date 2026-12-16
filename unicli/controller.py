@@ -612,11 +612,18 @@ class Controller:
             for s in ssids:
                 prev = have.get(s.get("name"), {})
                 e = {**prev, **{k: v for k, v in s.items() if v is not None}}
+                personal = e.get("security", "wpa2") not in radius.ENTERPRISE
                 if s.get("security"):  # a change of kind drops the other kind's settings
-                    drop = ("radius", "radius_vlan") if e["security"] not in radius.ENTERPRISE else ("passphrase",)
+                    drop = (("radius", "radius_vlan") if not e.get("mac_auth") else ()) if personal else ("passphrase",)
                     for k in drop:
                         if k not in s or s[k] is None:
                             e.pop(k, None)
+                if s.get("mac_auth") is False:  # off: a WPA-Personal SSID needs no profile any more
+                    e.pop("mac_auth", None)
+                    if personal:
+                        for k in ("radius", "radius_vlan"):
+                            if s.get(k) is None:
+                                e.pop(k, None)
                 have[s.get("name")] = e
             new["ssids"] = list(have.values())
         return self._set_networks({**cur, key: new}, f"VLAN {key} " + ("changed" if old else "added"))
@@ -803,6 +810,7 @@ class Controller:
                "running": self._systemctl("is-active", self.RADIUS_UNIT) == "active",
                "users": len(self.store.get_setting("radius_users") or {}),
                "macs": len(self.store.get_setting("radius_macs") or {}),
+               "certs": len(self.store.get_setting("radius_certs") or {}),
                "used_by": self._radius_users(radiusd.LOCAL) if cur.get("enabled") else []}
         if cur.get("cert"):
             out["certificate"] = radiusd.cert_info(cur["cert"])
@@ -901,6 +909,87 @@ class Controller:
             self.store.set_setting("radius_macs", macs)
             self.store.event(None, "radius", f"MAC {m} removed")
         return self.api_radius_mac_list()
+
+    # -- EAP-TLS client certificates ------------------------------------------
+    def api_radius_cert_list(self) -> dict:
+        certs = self.store.get_setting("radius_certs") or {}
+        srv = self.store.get_setting("radius_server") or {}
+        return {"certs": {n: {"serial": c["serial"], "expires": c["expires"], "vlan": c.get("vlan")}
+                          for n, c in sorted(certs.items())},
+                "revoked": len(srv.get("revoked") or []),
+                "client_ca": radiusd.cert_info(srv["client_ca"]) if srv.get("client_ca") else None}
+
+    def api_radius_cert_issue(self, name: str, vlan=None, days: int = 730, format: str = "p12") -> dict:
+        """Issue an EAP-TLS client certificate for name (its CN and the
+        identity the device must use).  A certificate issued before for the
+        same name is revoked.  Returns the certificate and its private key
+        (base64; a PKCS#12 file with its password, or PEM) -- the key is not
+        kept."""
+        import base64
+        if vlan is not None:
+            try:
+                vlan = int(vlan)
+            except (TypeError, ValueError):
+                raise APIError("VLAN must be a number") from None
+        radiusd.check_user(name, None, vlan)
+        if not 1 <= int(days) <= 3650:
+            raise APIError("days: 1-3650")
+        if format not in ("p12", "pem"):
+            raise APIError("format: p12 or pem")
+        with self.lock:
+            srv = dict(self.store.get_setting("radius_server") or {})
+            if not srv.get("enabled"):
+                raise APIError("the built-in RADIUS server is off: unicli radius server enable")
+            certs = dict(self.store.get_setting("radius_certs") or {})
+            if not srv.get("client_ca"):
+                srv.update(radiusd.make_client_ca())
+            pem, key, serial, expires = radiusd.issue_client_cert(srv["client_ca"], srv["client_ca_key"],
+                                                                  name, int(days))
+            old = certs.get(name)
+            if old:
+                srv["revoked"] = (srv.get("revoked") or []) + [{"serial": old["serial"], "name": name,
+                                                                 "at": int(time.time())}]
+            srv["crl"] = radiusd.make_crl(srv["client_ca"], srv["client_ca_key"], srv.get("revoked") or [])
+            certs[name] = {"serial": serial, "expires": expires, "vlan": vlan, "issued": int(time.time())}
+            self.store.set_setting("radius_server", srv)
+            self.store.set_setting("radius_certs", certs)
+            self.store.event(None, "radius", f"certificate for {name} issued" + (" (the previous one revoked)"
+                                                                                 if old else ""))
+        data, password = radiusd.client_bundle(name, pem, key, srv["ca"], format)
+        return {"name": name, "serial": serial, "expires": expires, "format": format,
+                "data": base64.b64encode(data).decode(), "password": password, "server_ca": srv["ca"]}
+
+    def api_radius_cert_set(self, name: str, vlan=_KEEP) -> dict:
+        with self.lock:
+            certs = dict(self.store.get_setting("radius_certs") or {})
+            if name not in certs:
+                raise APIError(f"no certificate for {name!r}")
+            if vlan is not self._KEEP and vlan is not None:
+                try:
+                    vlan = int(vlan)
+                except (TypeError, ValueError):
+                    raise APIError("VLAN must be a number") from None
+                radiusd.check_user(name, None, vlan)
+            if vlan is not self._KEEP:
+                certs[name] = {**certs[name], "vlan": vlan}
+            self.store.set_setting("radius_certs", certs)
+            self.store.event(None, "radius", f"certificate for {name} changed")
+        return self.api_radius_cert_list()
+
+    def api_radius_cert_revoke(self, name: str) -> dict:
+        with self.lock:
+            certs = dict(self.store.get_setting("radius_certs") or {})
+            srv = dict(self.store.get_setting("radius_server") or {})
+            if name not in certs:
+                raise APIError(f"no certificate for {name!r}")
+            c = certs.pop(name)
+            srv["revoked"] = (srv.get("revoked") or []) + [{"serial": c["serial"], "name": name,
+                                                             "at": int(time.time())}]
+            srv["crl"] = radiusd.make_crl(srv["client_ca"], srv["client_ca_key"], srv["revoked"])
+            self.store.set_setting("radius_server", srv)
+            self.store.set_setting("radius_certs", certs)
+            self.store.event(None, "radius", f"certificate for {name} revoked")
+        return self.api_radius_cert_list()
 
     def _resync_radius(self) -> None:
         for d in self.store.devices():

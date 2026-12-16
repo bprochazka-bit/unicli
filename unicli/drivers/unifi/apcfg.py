@@ -19,7 +19,9 @@ Extra SSIDs are {"name", "passphrase", "vlan", "bands", "hidden",
 wpa2 (default), wpa2/wpa3 (transition: WPA3 clients use SAE, others WPA2)
 or wpa3; or, with "radius": PROFILE and no passphrase, wpa2-enterprise,
 wpa2/wpa3-enterprise or wpa3-enterprise (see unicli/radius.py; radius_vlan
-off/optional/required lets the server assign the client's VLAN).
+off/optional/required lets the server assign the client's VLAN).  "mac_auth":
+true, with "radius", has the AP check each client's MAC with the server
+first (hostapd macaddr_acl=2), on WPA-Personal SSIDs too.
 isolation keeps the SSID's clients from reaching each other through the AP.
 Channel width "auto" keeps the model's factory setting (U6-Pro: 20 MHz
 on 2.4 GHz, 40 MHz on 5 GHz); the firmware runs HE (Wi-Fi 6) modes at
@@ -160,7 +162,8 @@ def serves(cfg: dict, vid) -> bool:
 
 
 def validate_ssid(s: dict, where: str) -> dict:
-    keys = {"name", "passphrase", "vlan", "bands", "hidden", "security", "isolation", "radius", "radius_vlan"}
+    keys = {"name", "passphrase", "vlan", "bands", "hidden", "security", "isolation", "radius", "radius_vlan",
+            "mac_auth"}
     if not isinstance(s, dict) or set(s) - keys:
         raise ConfigError(f"{where}: an SSID is {{{', '.join(sorted(keys))}}}")
     sec = s.get("security") or "wpa2"
@@ -171,7 +174,7 @@ def validate_ssid(s: dict, where: str) -> dict:
         raise ConfigError(f"{where}: SSID name must be 1-32 bytes, without quotes, '=' or '\\'")
     prof, rv = radius.check_ssid(s, name, None, ConfigError)
     pw = s.get("passphrase")
-    if prof:
+    if sec in radius.ENTERPRISE:
         pw = None
     elif not isinstance(pw, str) or not 8 <= len(pw) <= 63 or not pw.isprintable() or not pw.isascii():
         raise ConfigError(f"SSID {name}: passphrase must be 8-63 printable ASCII characters")
@@ -190,6 +193,8 @@ def validate_ssid(s: dict, where: str) -> dict:
            "hidden": bool(s.get("hidden")), "security": sec, "isolation": bool(s.get("isolation"))}
     if prof:
         out.update(radius=prof, radius_vlan=rv)
+    if s.get("mac_auth"):
+        out["mac_auth"] = True
     return out
 
 
@@ -215,11 +220,26 @@ def _enterprise(n: int, s: dict, nas_id: str) -> list[str]:
         out += [f"aaa.{n}.wpa.key.1.mgmt=WPA-EAP", f"aaa.{n}.wpa.key.2.mgmt=WPA-EAP-SHA256",
                 f"aaa.{n}.wpa3.support=enabled", f"aaa.{n}.wpa3.transition=disabled",
                 f"aaa.{n}.pmf.status=enabled", f"aaa.{n}.pmf.mode=2"]
+    return out + _radius_servers(n, s, nas_id)
+
+
+def _radius_servers(n: int, s: dict, nas_id: str) -> list[str]:
+    """aaa.N lines for the SSID's RADIUS servers (802.1X and/or MAC
+    authentication), the RADIUS-assigned VLAN mode and MAC authentication."""
+    srv = s.get("servers")
+    if not srv or not srv.get("auth"):
+        raise ConfigError(f"SSID {s['name']}: RADIUS profile {s.get('radius')!r} not found")
+    out = []
     for kind in ("auth", "acct"):
         for m, x in enumerate(srv.get(kind) or [], 1):
             out += [f"aaa.{n}.radius.{kind}.{m}.status=enabled", f"aaa.{n}.radius.{kind}.{m}.ip={x['ip']}",
                     f"aaa.{n}.radius.{kind}.{m}.port={x['port']}", f"aaa.{n}.radius.{kind}.{m}.secret={x['secret']}"]
     out.append(f"aaa.{n}.dynamic_vlan={RADIUS_VLAN_MODE[s.get('radius_vlan') or 'off']}")
+    if s.get("mac_auth"):
+        # hostapd macaddr_acl=2: every client's MAC is checked with the RADIUS
+        # server (user name and password: the MAC, aabbccddeeff) before it
+        # may associate; the answer can carry a VLAN
+        out.append(f"aaa.{n}.radius.macacl.status=enabled")
     if nas_id:
         out.append(f"aaa.{n}.nas_identifier={nas_id}")
     return out
@@ -342,6 +362,8 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
             out += [f"aaa.{n}.wpa.psk={s['passphrase']}", f"aaa.{n}.wpa.key.1.mgmt={'SAE' if only else 'WPA-PSK'}", f"aaa.{n}.wpa3.support=enabled",
                     f"aaa.{n}.wpa3.transition={'disabled' if only else 'enabled'}",
                     f"aaa.{n}.pmf.status=enabled", f"aaa.{n}.pmf.mode={2 if only else 1}"]
+        if s.get("mac_auth") and sec not in radius.ENTERPRISE:
+            out += _radius_servers(n, s, cfg.get("name") or "")
 
     # bridges: br0 (management, untagged SSIDs) and br0.VID per tagged VLAN
     vids = sorted({s["vlan"] for _, _, s in vaps if s["vlan"] != 1})

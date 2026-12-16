@@ -251,7 +251,8 @@ class UniFiDriver(Driver):
         out = [{"name": s["name"], "passphrase": s.get("passphrase"), "vlan": int(vid), "bands": s["bands"],
                 "hidden": s.get("hidden", False), "security": s.get("security", "wpa2"),
                 "isolation": s.get("isolation", False) or n.get("guest", False),
-                **({"radius": s["radius"], "radius_vlan": s.get("radius_vlan", "off")} if s.get("radius") else {})}
+                **({"radius": s["radius"], "radius_vlan": s.get("radius_vlan", "off")} if s.get("radius") else {}),
+                **({"mac_auth": True} if s.get("mac_auth") else {})}
                for vid, n in self.ctl.networks().items() if apcfg.serves(cfg, vid)
                for s in n["ssids"] if s.get("passphrase") or s.get("radius")]
         out += [dict(s) for s in cfg.get("ssids") or []]
