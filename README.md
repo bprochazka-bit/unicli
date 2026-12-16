@@ -584,7 +584,7 @@ PMF required), `--radius-vlan optional`, `--mac-auth`, per-SSID
 `--isolation`, and every server of the RADIUS profile.
 
 ```
-# /etc/unicli/unicli.toml
+# /etc/unicli/config.toml (above any [section])
 omada_controller = true
 omada_cert_dir = "/etc/unicli/omada"   # controller-chain.pem, controller-key.pem
 

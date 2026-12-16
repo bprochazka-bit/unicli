@@ -29,6 +29,7 @@ log = logging.getLogger("unicli")
 
 MODE_KEY = "eap_mode:{}"        # "controller" or absent
 ACCOUNT_KEY = "eap_ctl_account:{}"  # the login UniCLI gives an adopted AP
+NEGOTIATION_KEY = "eap_negotiation:{}"  # the AP's last DEVICE_NEGOTIATION (radios, LAN), for rebuilds
 SECRET_WORDS = ("key", "pwd", "password", "psk", "secret")
 
 
@@ -95,10 +96,13 @@ class Controlled:
         try:
             self.server = ctlserver.ECSPServer(
                 self.s.listen or "0.0.0.0", chain, key, self.accounts,
-                build_negotiation=lambda sess: ctlconfig.negotiation(self.controller_id(), self.account(sess.mac)),
+                build_negotiation=lambda sess: ctlconfig.negotiation(
+                    self.controller_id(), self.account(sess.mac),
+                    current=(sess.verified.username, sess.verified.password)),
                 build_config=self._initial_config, on_session=self._on_session,
                 on_configured=self._on_configured, on_close=self._on_close,
                 discovery_port=self.PORTS[0], manage_port=self.PORTS[1])
+            self.server.load_negotiation = lambda mac: self.store.get_setting(NEGOTIATION_KEY.format(mac))
             self.server.start()
         except (OSError, RuntimeError, ValueError) as e:
             self.server = None
@@ -115,22 +119,26 @@ class Controlled:
         return self.server.sessions.get(mac) if self.server else None
 
     # -- configuration -------------------------------------------------------------
-    def config(self, dev: dict, negotiation: dict) -> dict:
+    def config(self, dev: dict, negotiation: dict, current: tuple[str, str] | None = None) -> dict:
         def profile(name):
             p = self.ctl.radius_profile(name, dev)
             if not p:
                 raise APIError(f"no RADIUS profile {name!r}")
             return p
         return ctlconfig.full_config(self.ctl.networks(), profile, self.controller_id(),
-                                     self.account(dev["mac"]), negotiation)
+                                     self.account(dev["mac"]), negotiation, current=current)
 
     def _initial_config(self, sess: ctlserver.Session) -> dict:
         dev = self.store.get_device(sess.mac)
-        cfg = self.config(dev, sess.negotiation)
+        # after a rebuild the account goes with the configuration (no negotiation set it)
+        cur = (sess.verified.username, sess.verified.password) if sess.rebuild is not None else None
+        cfg = self.config(dev, sess.negotiation, current=cur)
         sess.pending = cfg
         return cfg
 
     def _on_session(self, sess: ctlserver.Session) -> None:
+        if sess.rebuild is None and sess.negotiation:
+            self.store.set_setting(NEGOTIATION_KEY.format(sess.mac), sess.negotiation)
         with self.ctl.lock:
             self.store.event(sess.mac, "connected", f"adopted over ECSP from {sess.ch.peer[0] if sess.ch.peer else '?'}")
             self.ctl.cond.notify_all()

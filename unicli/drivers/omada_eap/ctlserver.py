@@ -48,6 +48,7 @@ class Session:
         self.config_error: str | None = None
         self._frags: dict = {}
         self.pending: dict | None = None      # the full configuration being sent
+        self.rebuild: dict | None = None      # the AP's REBUILD_REQUEST, if it came back that way
         self._seq = 0
         self._waiting: dict[int, list] = {}  # sequenceId -> [event, response]
         self._lock = threading.Lock()
@@ -58,9 +59,19 @@ class Session:
 
     # -- adoption --------------------------------------------------------------
     def negotiate(self, timeout: float = 60) -> None:
-        """DEVICE_NEGOTIATION -> SYSTEM_NEGOTIATION -> INIT_SYNC_RESULT -> ACK."""
+        """DEVICE_NEGOTIATION -> SYSTEM_NEGOTIATION -> INIT_SYNC_RESULT -> ACK;
+        or REBUILD_REQUEST from an AP that already belongs to this
+        controller, answered with its whole configuration from run()."""
         self.ch.sock.settimeout(timeout)
         m = self.ch.recv()
+        if m["header"].get("type") == T.REBUILD_REQUEST:
+            self.rebuild = m
+            self.negotiation = self.server.load_negotiation(self.mac) or {}
+            body = ecsp.body_of(m)
+            log.info("%s: rebuild request (configVersion %s; %s)", self.mac, body.get("configVersion"),
+                     ", ".join(sorted(body)) or "no body")
+            self.config_version = ecsp.next_config_version(int(body.get("configVersion") or 0))
+            return
         if m["header"].get("type") != T.DEVICE_NEGOTIATION:
             raise ecsp.ECSPError(f"expected DEVICE_NEGOTIATION, got {T.name(m['header'].get('type'))}")
         self.negotiation = ecsp.body_of(m)
@@ -108,11 +119,47 @@ class Session:
             if not self.config_error:
                 self.configured.set()  # after on_configured has recorded what the AP runs
 
+    def _send_rebuild(self) -> None:
+        """Answer the REBUILD_REQUEST with the whole configuration, as
+        TP-Link's controller does when the AP's version is not its own
+        (errorCode 0, reset 0, needResult 1), and wait for the AP's result."""
+        req = self.rebuild["header"]
+        seq = req.get("seq")
+        try:
+            cfg = self.server.build_config(self)
+            body = {**cfg, "sequenceId": seq, "configVersion": self.config_version,
+                    "errorCode": 0, "reset": 0, "needResult": 1}
+            ev = threading.Event()
+            with self._lock:
+                self._waiting[seq] = [ev, None]
+            try:
+                self.ch.send(ecsp.message(self._hdr(T.REBUILD_RESPONSE, seq=seq), body))
+                if not ev.wait(SET_TIMEOUT):
+                    raise ecsp.ECSPError(f"{self.mac}: no result for the rebuild within {SET_TIMEOUT:.0f}s")
+                resp = self._waiting[seq][1]
+            finally:
+                self._waiting.pop(seq, None)
+            rb = ecsp.body_of(resp)
+            code = rb.get("errcode", rb.get("errorCode", resp["header"].get("error", 0)))
+            if code not in (0, None):
+                raise ecsp.ECSPError(f"{self.mac}: the AP refused the configuration (errcode {code}): {rb}")
+            log.info("%s: configuration %s in place (rebuild)", self.mac, rb.get("configVersion"))
+        except Exception as e:  # noqa: BLE001 - reported, the session stays up
+            self.config_error = str(e)
+            log.warning("%s: rebuild configuration refused: %s", self.mac, e)
+        try:
+            self.server.on_configured(self)
+        finally:
+            if not self.config_error:
+                self.configured.set()
+
     # -- steady state ------------------------------------------------------------
     def run(self, idle_timeout: float = 600) -> None:
         """Receive until the AP goes away; answers informs, matches SET_RESPONSEs."""
         self.ch.sock.settimeout(idle_timeout)
-        first = True
+        first = self.rebuild is None   # after a rebuild the configuration went with its answer
+        if self.rebuild is not None:
+            threading.Thread(target=self._send_rebuild, daemon=True, name=f"ecsp-rebuild-{self.mac}").start()
         try:
             while True:
                 m = self.ch.recv()
@@ -132,14 +179,17 @@ class Session:
                         threading.Thread(target=self._send_full_config, daemon=True,
                                          name=f"ecsp-cfg-{self.mac}").start()
                     self.server.on_inform(self, b)
-                elif t == T.SET_RESPONSE:
-                    b = ecsp.body_of(m)
-                    w = self._waiting.get(b.get("sequenceId"))
-                    if w:
+                else:
+                    # a result: SET_RESPONSE, or the AP's answer to a rebuild, matched by sequence
+                    b = ecsp.body_of(m) if isinstance(m.get("body"), dict) else {}
+                    key = b.get("sequenceId", h.get("seq"))
+                    w = self._waiting.get(key)
+                    if w and t != T.INFORM_RESPONSE:
                         w[1] = m
                         w[0].set()
-                else:
-                    log.debug("%s: %s", self.mac, T.name(t))
+                    else:
+                        log.info("%s: unexpected %s (seq %s; %s)", self.mac, T.name(t), h.get("seq"),
+                                 ", ".join(sorted(b)) or "no body")
         except (OSError, ConnectionError, ecsp.ECSPError) as e:
             log.info("%s: manage channel closed: %s", self.mac, e)
         finally:
@@ -208,6 +258,7 @@ class ECSPServer:
         self.build_negotiation = build_negotiation  # Session -> SYSTEM_NEGOTIATION keys
         self.build_config = build_config            # Session -> keys of the full configuration SET
         self.on_configured = on_configured or (lambda s: None)
+        self.load_negotiation = lambda mac: None  # mac -> the AP's last DEVICE_NEGOTIATION body
         self.on_session = on_session or (lambda s: None)
         self.on_inform = on_inform or (lambda s, b: None)
         self.on_close = on_close or (lambda s: None)
@@ -302,7 +353,8 @@ class ECSPServer:
             self.sessions[v.mac] = sess
             self.on_session(sess)
         except (OSError, ssl.SSLError, ConnectionError, ecsp.ECSPError) as e:
-            log.info("manage connection from %s: %s", peer[0], e)
+            ch_ = locals().get("ch")
+            log.info("manage connection from %s: %s%s", peer[0], e, f" ({ch_.where()})" if ch_ else "")
             try:
                 raw.close()
             except OSError:

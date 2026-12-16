@@ -47,6 +47,8 @@ class MessageType:
     INFORM_RESPONSE = 512
     SET_REQUEST = 4096
     INIT_SYNC = 4352
+    REBUILD_REQUEST = 36864      # an AP that is already ours, back after a lost connection
+    REBUILD_RESPONSE = 40960
     SET_RESPONSE = 8192
     FORGET_REQUEST = 16384
     GET_REQUEST = 24576
@@ -193,6 +195,7 @@ class Channel:
         self.peer = peer
         self.magic = False          # set once PRE_CONNECT_INFO_ACK negotiated it
         self.lock = threading.Lock()
+        self.last_in = self.last_out = None  # message types, for diagnostics
 
     def _read(self, n: int) -> bytes:
         buf = b""
@@ -216,11 +219,18 @@ class Channel:
                         self.sock.sendall(frame(None, True, FRAME_PONG))
                     continue
                 data = data[2:]
-            return loads(data)
+            m = loads(data)
+            self.last_in = (m.get("header") or {}).get("type")
+            return m
 
     def send(self, msg: dict, magic: bool | None = None) -> None:
         with self.lock:
             self.sock.sendall(frame(msg, self.magic if magic is None else magic))
+            self.last_out = (msg.get("header") or {}).get("type")
+
+    def where(self) -> str:
+        """The last message each way, for logs."""
+        return f"last received {MessageType.name(self.last_in)}, last sent {MessageType.name(self.last_out)}"
 
     def close(self) -> None:
         try:

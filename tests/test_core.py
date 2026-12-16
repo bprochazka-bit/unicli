@@ -2850,8 +2850,7 @@ class ECSPConfigTest(unittest.TestCase):
         self.assertEqual([s["index"] for s in cfg["ssid_5G"]["ssid"]], [0, 1, 2])
         # the radios and the rest
         self.assertEqual((cfg["wirelessBasic_2G"]["txPower"], cfg["wirelessBasic_5G"]["chanWidth"]), (25, 6))
-        import hashlib
-        self.assertEqual(cfg["userAccount"]["newPassword"], hashlib.md5(b"pw").hexdigest().upper())
+        self.assertNotIn("userAccount", cfg)   # set in the negotiation, not again
         self.assertEqual(cfg["lanSetting"]["fallBackIp"], "192.168.0.254")
         self.assertEqual(cfg["controllerInfo"], {"ip": "", "discoverPort": 29810, "destOmadacId": "ab" * 16})
 
@@ -2868,6 +2867,30 @@ class ECSPConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(APIError, "at most 8"):
             self.build({"0": {"ssids": nine}})
 
+    def test_dst(self):
+        import os
+        import time
+        from unicli.drivers.omada_eap import ctlconfig
+        old = os.environ.get("TZ")
+        self.addCleanup(lambda: (os.environ.__setitem__("TZ", old) if old else os.environ.pop("TZ", None),
+                                 time.tzset()))
+        os.environ["TZ"] = "America/New_York"
+        time.tzset()
+        dec = 1797436800        # 2026-12-15 UTC: outside DST, next period 2027-03-14 .. 2027-11-07
+        d = ctlconfig.dst_setting(dec)
+        self.assertEqual((d["enable"], d["offset"]), (1, 3600))
+        self.assertEqual((time.strftime("%Y-%m-%d %H:%M", time.gmtime(d["start"])),
+                          time.strftime("%Y-%m-%d %H:%M", time.gmtime(d["end"]))),
+                         ("2027-03-14 07:00", "2027-11-07 06:00"))
+        jul = ctlconfig.dst_setting(1783000000)   # 2026-07: inside the current period
+        self.assertLess(jul["start"], 1783000000)
+        self.assertGreater(jul["end"], 1783000000)
+        self.assertEqual(ctlconfig.time_setting(dec)["timeZone"], 420)       # UTC-5 standard, all year
+        self.assertEqual(ctlconfig.time_setting(1783000000)["timeZone"], 420)
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+        self.assertEqual(ctlconfig.dst_setting(dec), {"enable": 0, "start": 0, "end": 0, "offset": 0})
+
     def test_negotiation(self):
         from unicli.drivers.omada_eap import ctlconfig
         n = ctlconfig.negotiation("ab" * 16, ("admin", "pw"), now=0)
@@ -2877,6 +2900,8 @@ class ECSPConfigTest(unittest.TestCase):
                          (3, {"enable": False}))
         self.assertEqual(list(n["informSubscribe"]), sorted(n["informSubscribe"]))
         self.assertRegex(n["timeSetting"]["date"], r"^\d{4}/\d\d/\d\d$")
+        self.assertEqual(set(n["dst"]), {"enable", "start", "end", "offset"})
+        self.assertNotIn("userAccount", ctlconfig.negotiation("ab" * 16, ("admin", "pw"), current=("admin", "pw")))
 
 
 class OmadaControllerModeTest(unittest.TestCase):
@@ -2979,6 +3004,48 @@ class OmadaControllerModeTest(unittest.TestCase):
         self.assertEqual(ap.recv()["header"]["type"], 512)
         return ap
 
+    def test_rebuild(self):
+        """An AP that already belongs to UniCLI comes back with REBUILD_REQUEST:
+        the answer carries its whole configuration (and its login)."""
+        import hashlib
+        import socket
+        import uuid
+        from unicli.drivers.omada_eap import ecsp
+        self.store.set_setting(f"eap_negotiation:{self.mac}", {"radioCap": [
+            {"radioId": 0, "maxPow": 25, "supportSsidNum": 8}, {"radioId": 1, "maxPow": 28, "supportSsidNum": 8}]})
+        self.ctl.api_omada_mode(self.mac, "controller")
+        self.assertEqual(self.announce()["header"]["type"], 2)
+        ap = ecsp.Channel(socket.create_connection(("127.0.0.1", self.srv.manage_port), timeout=5), None)
+        self.addCleanup(ap.close)
+        ap.send({"header": self.H(3, seq=0), "body": {}})
+        r = ap.recv()
+        pwh = ecsp.password_hash("admin", None, None)   # it fell back to its factory login
+        ap.send({"header": self.H(1048577), "body": {
+            "auth": ecsp.legacy_auth("admin", pwh, r["body"]["randomKeyForDeviceVerify"]),
+            "randomKeyForSystemVerify": str(uuid.uuid4())}})
+        self.assertEqual(ap.recv()["header"]["error"], 0)
+        ap.send({"header": self.H(1048579)})
+        ap.recv()
+        ap.send({"header": self.H(36864, seq=7), "body": {"configVersion": 0}})
+        rb = ap.recv()
+        self.assertEqual((rb["header"]["type"], rb["header"]["seq"]), (40960, 7))
+        b = rb["body"]
+        self.assertEqual((b["errorCode"], b["reset"], b["needResult"], b["configVersion"]), (0, 0, 1, 1))
+        self.assertEqual(b["ssid_5G"]["ssid"][0]["ssidName"], "home")
+        self.assertEqual(b["wirelessBasic_5G"]["txPower"], 28)       # from the stored negotiation
+        _, pw = self.drv.controlled.account(self.mac)
+        self.assertEqual((b["userAccount"]["curPassword"], b["userAccount"]["newPassword"]),
+                         (hashlib.md5(b"admin").hexdigest().upper(), hashlib.md5(pw.encode()).hexdigest().upper()))
+        self.assertEqual(set(b["dst"]), {"enable", "start", "end", "offset"})
+        ap.send({"header": self.H(8192, seq=7), "body": {"sequenceId": 7, "errcode": 0, "configVersion": 1}})
+        def in_sync():
+            dev = self.store.get_device(self.mac)
+            return dev["cfgversion"] == self.drv.desired_version(dev) and not dev["provision_error"]
+        self.assertTrue(self.wait(in_sync))
+        # and it reports as usual
+        ap.send({"header": self.H(256, seq=8), "body": {"deviceInfo": {"name": "ap", "firmwareVersion": "1.3.13"}}})
+        self.assertEqual(ap.recv()["header"]["type"], 512)
+
     def answer(self, ap, req, errcode=0):
         ap.send({"header": self.H(8192), "body": {"sequenceId": req["body"]["sequenceId"], "errcode": errcode,
                                                   "configVersion": req["body"]["configVersion"]}})
@@ -3015,6 +3082,9 @@ class OmadaControllerModeTest(unittest.TestCase):
         user, pw = self.drv.controlled.account(self.mac)
         self.assertEqual(self.neg["userAccount"]["newPassword"], __import__("hashlib").md5(pw.encode()).hexdigest().upper())
         self.assertNotEqual(pw, "pw")
+        import hashlib
+        self.assertEqual((self.neg["userAccount"]["curUsername"], self.neg["userAccount"]["curPassword"]),
+                         ("admin", hashlib.md5(b"pw").hexdigest().upper()))  # the login it proved, not admin/admin
         full = ap.recv()
         home, corp = full["body"]["ssid_5G"]["ssid"]
         self.assertEqual((home["ssidName"], home["vlanId"], home["pskVer"]), ("home", 0, 4))

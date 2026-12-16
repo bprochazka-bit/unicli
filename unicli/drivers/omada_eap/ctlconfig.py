@@ -118,18 +118,56 @@ def md5_upper(s: str) -> str:
     return hashlib.md5(s.encode()).hexdigest().upper()
 
 
-def user_account(user: str, password: str) -> dict:
-    """userAcnt 1.0: MD5, the current account given as the factory one (an
-    adopted AP has been reset to it)."""
-    return {"curUsername": "admin", "curPassword": md5_upper("admin"),
+def user_account(user: str, password: str, current: tuple[str, str] | None = None) -> dict:
+    """userAcnt 1.0, MD5. current: the login the AP has now (the one it
+    proved in verification); TP-Link's controller sends the factory
+    admin/admin for a new AP, and the AP refuses a current login it does not have."""
+    cu, cp = current or ("admin", "admin")
+    return {"curUsername": cu, "curPassword": md5_upper(cp),
             "newUsername": user, "newPassword": md5_upper(password)}
 
 
 def time_setting(now: float | None = None) -> dict:
-    """The AP's clock: local time and its offset (timeZone = 720 + minutes from UTC)."""
+    """The AP's clock: local wall time, and the standard offset from UTC
+    (timeZone = 720 + minutes east); daylight saving comes in dst."""
     t = time.localtime(now)
-    return {"timeZone": 720 + (t.tm_gmtoff or 0) // 60, "date": time.strftime("%Y/%m/%d", t),
+    return {"timeZone": 720 - time.timezone // 60, "date": time.strftime("%Y/%m/%d", t),
             "time": time.strftime("%H:%M:%S", t)}
+
+
+def _dst_transitions(t0: float, t1: float) -> list[tuple[int, bool]]:
+    """(epoch, DST from then on) for every change of local DST in [t0, t1]."""
+    def isdst(t):
+        return time.localtime(t).tm_isdst > 0
+    out, day = [], 86400
+    t, cur = int(t0), isdst(t0)
+    while t < t1:
+        n = t + day
+        if isdst(n) != cur:
+            lo, hi = t, n                       # bisect to the second
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                lo, hi = (mid, hi) if isdst(mid) == cur else (lo, mid)
+            cur = not cur
+            out.append((hi, cur))
+        t = n
+    return out
+
+
+def dst_setting(now: float | None = None) -> dict:
+    """Daylight saving as the AP takes it (all four fields, or it refuses
+    the message): the current DST period, else the next one, in epoch
+    seconds, and its offset in seconds. As TP-Link's controller sends it."""
+    now = time.time() if now is None else now
+    if not time.daylight:
+        return {"enable": 0, "start": 0, "end": 0, "offset": 0}
+    tr = _dst_transitions(now - 370 * 86400, now + 740 * 86400)
+    offset = time.timezone - time.altzone
+    periods = [(s, e) for (s, on), (e, _) in zip(tr, tr[1:]) if on]
+    for s, e in periods:
+        if e > now:
+            return {"enable": 1, "start": s, "end": e, "offset": offset}
+    return {"enable": 0, "start": 0, "end": 0, "offset": 0}
 
 
 def inform_subscribe() -> dict:
@@ -139,11 +177,15 @@ def inform_subscribe() -> dict:
     return {k: m[k] for k in sorted(m)}
 
 
-def negotiation(omadac_id: str, account: tuple[str, str], now: float | None = None) -> dict:
-    """The SYSTEM_NEGOTIATION keys (sequenceId and configVersion are the session's)."""
+def negotiation(omadac_id: str, account: tuple[str, str], now: float | None = None,
+                current: tuple[str, str] | None = None) -> dict:
+    """The SYSTEM_NEGOTIATION keys (sequenceId and configVersion are the
+    session's). current: the AP's login now (see user_account); when it
+    already is the account, userAccount is left out (the AP refuses a
+    change to the password it has)."""
     return prune({
-        "timeSetting": time_setting(now), "dst": {"enable": 0},
-        "userAccount": user_account(*account),
+        "timeSetting": time_setting(now), "dst": dst_setting(now),
+        "userAccount": None if current == tuple(account) else user_account(*account, current=current),
         "controllerSetting": {"controllerId": omadac_id, "acceptCompress": [ecsp.LZO],
                               "managePort": ecsp.MANAGE_PORT, "portalHttpPort": PORTAL_HTTP_PORT,
                               "portalHttpsPort": PORTAL_HTTPS_PORT, "logoutDomain": LOGOUT_DOMAIN,
@@ -218,10 +260,12 @@ def radio_caps(negotiation_body: dict) -> dict[int, dict]:
 
 
 def full_config(networks: dict, profile, omadac_id: str, account: tuple[str, str],
-                negotiation_body: dict, lan: dict | None = None, now: float | None = None) -> dict:
+                negotiation_body: dict, lan: dict | None = None, now: float | None = None,
+                current: tuple[str, str] | None = None) -> dict:
     """The keys of the first SET_REQUEST: everything the AP runs.
     networks: the site networks ({vid: {"ssids": [...]}}); profile(name) ->
-    RADIUS profile or None."""
+    RADIUS profile or None. current: the AP's login now, when the account
+    goes with the configuration (a rebuild: there was no negotiation)."""
     caps = radio_caps(negotiation_body)
     bands: dict[str, list] = {"2g": [], "5g": []}
     ssid_id = 0
@@ -241,9 +285,10 @@ def full_config(networks: dict, profile, omadac_id: str, account: tuple[str, str
         return {"radioId": radio_id, "radioEnable": True, "chanWidth": 4 if radio_id == 0 else 6,  # 20/40 MHz auto; 80 MHz
                 "channel": 0, "txPower": cap.get("maxPow", 20), "freq": 0}
 
-    nego = negotiation(omadac_id, account, now)
+    nego = negotiation(omadac_id, account, now, current=current or account)
     cfg = prune({
-        "userAccount": nego["userAccount"], "timeSetting": nego["timeSetting"], "dst": nego["dst"],
+        "userAccount": nego.get("userAccount"),   # only when it is to change
+        "timeSetting": nego["timeSetting"], "dst": nego["dst"],
         "lanSetting": lan or negotiation_body.get("lanSetting"),
         "managementVlan": {"managementVlanEnable": "off"},
         "wirelessBasic_2G": basic(0), "wirelessBasic_5G": basic(1),
