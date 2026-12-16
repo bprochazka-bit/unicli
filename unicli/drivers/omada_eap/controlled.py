@@ -31,7 +31,7 @@ log = logging.getLogger("unicli")
 MODE_KEY = "eap_mode:{}"        # "controller" or absent
 ACCOUNT_KEY = "eap_ctl_account:{}"  # the login UniCLI gives an adopted AP
 NEGOTIATION_KEY = "eap_negotiation:{}"  # the AP's last DEVICE_NEGOTIATION (radios, LAN), for rebuilds
-APPLIED_KEY = "eap_applied:{}"          # {version, digest} of the configuration the AP accepted
+APPLIED_KEY = "eap_applied:{}"          # {version, digest, dst} of the configuration the AP runs
 
 
 def uptime_seconds(v) -> int | None:
@@ -71,7 +71,7 @@ class Controlled:
         self.drv = drv
         self.ctl, self.store, self.s = drv.ctl, drv.store, drv.s
         self.server: ctlserver.ECSPServer | None = None
-        self._applied: dict[str, dict] = {}   # mac -> configuration the AP accepted
+        self._applied: dict[str, str] = {}    # mac -> digest of the configuration the AP runs
         self._lock = threading.Lock()
 
     # -- which APs ---------------------------------------------------------------
@@ -178,9 +178,11 @@ class Controlled:
                 self.store.upsert_device(sess.mac, provision_error=sess.config_error)
                 self.store.event(sess.mac, "provision_failed", sess.config_error)
             else:
-                self._applied[sess.mac] = sess.pending
-                self.store.set_setting(APPLIED_KEY.format(sess.mac),
-                                       {"version": sess.config_version, "digest": digest(sess.pending)})
+                if sess.unchanged:   # the AP runs what it was last given, daylight saving included
+                    sess.dst = (self.store.get_setting(APPLIED_KEY.format(sess.mac)) or {}).get("dst")
+                    self._applied[sess.mac] = digest(sess.pending)
+                else:
+                    self._record(sess, sess.pending)
                 self.store.upsert_device(sess.mac, cfgversion=self.drv.desired_version(dev),
                                          provisioned_at=time.time(), provision_error=None)
                 self.store.event(sess.mac, "provisioned", f"configuration {sess.config_version} in place")
@@ -191,6 +193,28 @@ class Controlled:
             # back with the configuration it has, but another login: a SET of its own
             threading.Thread(target=self._set_login, args=(sess, proved), daemon=True,
                              name=f"ecsp-login-{sess.mac}").start()
+
+    def _record(self, sess: ctlserver.Session, cfg: dict) -> None:
+        """What the AP now runs: its version, the fingerprint and DST block of cfg."""
+        sess.dst = cfg.get("dst")
+        self._applied[sess.mac] = digest(cfg)
+        self.store.set_setting(APPLIED_KEY.format(sess.mac),
+                               {"version": sess.config_version, "digest": digest(cfg), "dst": sess.dst})
+
+    def check_clock(self, sess: ctlserver.Session, now: float | None = None) -> bool:
+        """Daylight saving moves on (a period ends, the next one is due): the
+        AP gets the new block and its clock, as an incremental SET. True if sent."""
+        if not sess.configured.is_set() or sess.closed.is_set():
+            return False
+        dst = ctlconfig.dst_setting(now)
+        if dst == sess.dst:
+            return False
+        sess.set({"timeSetting": ctlconfig.time_setting(now), "dst": dst})
+        a = self.store.get_setting(APPLIED_KEY.format(sess.mac)) or {}
+        self.store.set_setting(APPLIED_KEY.format(sess.mac), {**a, "version": sess.config_version, "dst": dst})
+        sess.dst = dst
+        log.info("%s: daylight saving updated (%s)", sess.mac, dst)
+        return True
 
     def _runs(self, sess: ctlserver.Session, version: int, cfg: dict) -> bool:
         a = self.store.get_setting(APPLIED_KEY.format(sess.mac)) or {}
@@ -225,17 +249,20 @@ class Controlled:
         if not sess.configured.wait(60):
             raise APIError(sess.config_error or "the access point has not taken its first configuration")
         cfg = self.config(dev, sess.negotiation)
-        if self._applied.get(dev["mac"]) == cfg:
+        if self._applied.get(dev["mac"]) == digest(cfg):   # the clock alone is no change
             return
         sess.push_full(cfg)
-        self._applied[dev["mac"]] = cfg
-        self.store.set_setting(APPLIED_KEY.format(dev["mac"]), {"version": sess.config_version, "digest": digest(cfg)})
+        self._record(sess, cfg)
 
     # -- status -------------------------------------------------------------------
     def poll(self, dev: dict) -> tuple[dict, dict]:
         sess = self.session(dev["mac"])
         if not sess or not sess.informs:
             raise APIError("not connected (controller mode)")
+        try:
+            self.check_clock(sess)
+        except Exception as e:  # noqa: BLE001 - reported; the next poll tries again
+            log.warning("%s: updating daylight saving failed: %s", sess.mac, e)
         d = sess.informs.get("deviceInfo") or {}
         raw = {"ecsp": _scrub(sess.informs), "last_inform": sess.last_inform}
         fields = {"version": d.get("firmwareVersion"), "model": d.get("model"), "model_display": d.get("model"),

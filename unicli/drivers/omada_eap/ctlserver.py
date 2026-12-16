@@ -52,6 +52,8 @@ class Session:
         self.rebuild: dict | None = None      # the AP's REBUILD_REQUEST, if it came back that way
         self.rebuild_reported = 0             # the configVersion it reported then
         self.sent_account = False             # the configuration it took carried its login
+        self.unchanged = False                # it came back running what it had: nothing resent
+        self.dst: dict | None = None          # the daylight-saving block the AP runs
         self._seq = 0
         self._waiting: dict[int, list] = {}  # sequenceId -> [event, response]
         self._lock = threading.Lock()
@@ -138,6 +140,7 @@ class Session:
                 self.ch.send(ecsp.message(self._hdr(T.REBUILD_RESPONSE, seq=seq), {"errorCode": 0, "reset": 1}))
                 log.info("%s: back, configuration %s unchanged", self.mac, self.config_version)
                 self.pending = cfg
+                self.unchanged = True
                 self.server.on_configured(self)
                 self.configured.set()
                 return
@@ -249,7 +252,7 @@ class Session:
             raise ecsp.ECSPError(f"{self.mac}: the AP refused the change (errcode {rb.get('errcode')})")
         return rb
 
-    def push_full(self, keys: dict, timeout: float = SET_TIMEOUT) -> dict:
+    def push_full(self, keys: dict, timeout: float = REBUILD_TIMEOUT) -> dict:
         """The whole configuration again, under the next version."""
         with self._lock:
             self.config_version = ecsp.next_config_version(self.config_version)

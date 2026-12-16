@@ -3164,6 +3164,22 @@ class OmadaControllerModeTest(unittest.TestCase):
         self.answer(ap, again)
         t.join(10)
         self.assertTrue(self.wait(in_sync))
+        # applying again with only the clock moved on: nothing sent
+        self.drv.controlled.apply(self.store.get_device(self.mac))
+        # daylight saving moves on: the new block as an incremental SET; unchanged: nothing
+        sess = self.srv.sessions[self.mac]
+        sess.dst = {"enable": 1, "start": 1, "end": 2, "offset": 3600}   # an old period
+        t = threading.Thread(target=self.drv.controlled.check_clock, args=(sess,))
+        t.start()
+        upd = ap.recv()
+        self.assertEqual((upd["header"]["type"], upd["body"]["configVersionInc"], sorted(upd["body"])),
+                         (4096, 1, ["configVersion", "configVersionInc", "dst", "sequenceId", "timeSetting"]))
+        self.assertEqual(set(upd["body"]["dst"]), {"enable", "start", "end", "offset"})
+        self.answer(ap, upd)
+        t.join(10)
+        self.assertEqual(sess.dst, upd["body"]["dst"])
+        self.assertFalse(self.drv.controlled.check_clock(sess))
+        self.assertEqual(self.store.get_setting(f"eap_applied:{self.mac}")["version"], 3)
         # back to standalone: the AP is told to reset
         self.ctl.api_omada_mode(self.mac, "standalone")
         self.assertEqual(ap.recv()["header"]["type"], 16384)
