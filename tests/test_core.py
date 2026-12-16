@@ -2747,3 +2747,74 @@ class ECSPControllerTest(unittest.TestCase):
         with self.assertRaises(ecsp.ECSPError):
             ecsp.lzo_unpack(b"\0\0\0\5")
         self.assertEqual(ecsp.next_config_version(65533), 1)
+
+
+class ECSPConfigTest(unittest.TestCase):
+    """Site networks -> what an adopted Omada AP is sent (shapes as TP-Link's controller sends them)."""
+    PROFILES = {"office": {"auth": [{"ip": "10.0.0.1", "port": 1812, "secret": "rs"}],
+                           "acct": [{"ip": "10.0.0.1", "port": 1813, "secret": "as"}]},
+                "local": {"auth": [{"ip": "10.0.0.1", "port": 1812, "secret": "ls"}]}}
+    NEGO = {"radioCap": [{"radioId": 0, "maxPow": 25, "supportSsidNum": 8},
+                         {"radioId": 1, "maxPow": 28, "supportSsidNum": 8}],
+            "lanSetting": {"connType": 1, "useFallBack": True, "fallBackIp": "192.168.0.254"}}
+
+    def build(self, networks):
+        from unicli.drivers.omada_eap import ctlconfig
+        return ctlconfig.full_config(networks, self.PROFILES.get, "ab" * 16, ("admin", "pw"), self.NEGO, now=0)
+
+    def test_securities(self):
+        cfg = self.build({
+            "1": {"ssids": [{"name": "home", "security": "wpa2/wpa3", "passphrase": "p" * 8, "bands": ["2g", "5g"]}]},
+            "20": {"ssids": [
+                {"name": "corp", "security": "wpa3-enterprise", "radius": "office", "radius_vlan": "optional",
+                 "bands": ["5g"]},
+                {"name": "mixed", "security": "wpa2/wpa3-enterprise", "radius": "office", "bands": ["5g"]},
+                {"name": "iot", "security": "wpa2", "passphrase": "q" * 8, "radius": "local", "mac_auth": True,
+                 "hidden": True, "isolation": True, "bands": ["2g"]}]}})
+        s2 = {s["ssidName"]: s for s in cfg["ssid_2G"]["ssid"]}
+        s5 = {s["ssidName"]: s for s in cfg["ssid_5G"]["ssid"]}
+        self.assertEqual(sorted(s2), ["home", "iot"])
+        self.assertEqual(sorted(s5), ["corp", "home", "mixed"])
+        home = s5["home"]
+        self.assertEqual((home["securityMode"], home["pskVer"], home["pskCipher"], home["pmfMode"], home["vlanId"],
+                          home["macAuth"]), (3, 4, 3, 2, 0, {"enable": False}))
+        corp = s5["corp"]
+        self.assertEqual((corp["securityMode"], corp["wpaVer"], corp["wpaCipher"], corp["pmfMode"], corp["dyVlanMode"],
+                          corp["vlanId"], corp["wpaServer"], corp["wpaKey"]), (2, 4, 6, 1, 1, 20, "10.0.0.1", "rs"))
+        self.assertEqual(corp["radiusAuth"], {"servers": [{"ip": "10.0.0.1", "port": 1812, "pwd": "rs"}]})
+        self.assertEqual((corp["radiusAccounting"]["enable"], corp["radiusAccounting"]["port"]), (True, 1813))
+        self.assertEqual((s5["mixed"]["wpaCipher"], s5["mixed"]["pmfMode"], s5["mixed"]["dyVlanMode"]), (3, 2, 0))
+        iot = s2["iot"]
+        self.assertEqual((iot["pskVer"], iot["pmfMode"], iot["ssidBcast"], iot["ssidIsolation"]), (2, 3, False, True))
+        self.assertEqual((iot["macAuth"]["enable"], iot["macAuth"]["pwd"], iot["macAuth"]["radiusServer"][0]["ip"]),
+                         (True, "ls", "10.0.0.1"))
+        self.assertEqual([s["index"] for s in cfg["ssid_5G"]["ssid"]], [0, 1, 2])
+        # the radios and the rest
+        self.assertEqual((cfg["wirelessBasic_2G"]["txPower"], cfg["wirelessBasic_5G"]["chanWidth"]), (25, 6))
+        import hashlib
+        self.assertEqual(cfg["userAccount"]["newPassword"], hashlib.md5(b"pw").hexdigest().upper())
+        self.assertEqual(cfg["lanSetting"]["fallBackIp"], "192.168.0.254")
+        self.assertEqual(cfg["controllerInfo"]["destOmadacId"], "ab" * 16)
+
+    def test_refused(self):
+        from unicli.errors import APIError
+        for s, msg in (({"name": "x", "security": "wpa3", "passphrase": "p" * 8}, "no setting"),
+                       ({"name": "x", "security": "wpa2-enterprise", "radius": "office", "radius_vlan": "required"},
+                        "optional"),
+                       ({"name": "x", "security": "wpa2"}, "passphrase"),
+                       ({"name": "x", "security": "wpa2-enterprise", "radius": "gone"}, "no RADIUS")):
+            with self.assertRaisesRegex(APIError, msg):
+                self.build({"1": {"ssids": [s]}})
+        nine = [{"name": f"s{i}", "security": "wpa2", "passphrase": "p" * 8, "bands": ["2g"]} for i in range(9)]
+        with self.assertRaisesRegex(APIError, "at most 8"):
+            self.build({"1": {"ssids": nine}})
+
+    def test_negotiation(self):
+        from unicli.drivers.omada_eap import ctlconfig
+        n = ctlconfig.negotiation("ab" * 16, ("admin", "pw"), now=0)
+        self.assertEqual(n["userAccount"]["curPassword"], "21232F297A57A5A743894A0E4A801FC3")  # md5("admin")
+        self.assertEqual(n["controllerSetting"]["managePort"], 29814)
+        self.assertEqual((n["informSubscribe"]["base"], n["informSubscribe"]["roaming.probeClients"]),
+                         (3, {"enable": False}))
+        self.assertEqual(list(n["informSubscribe"]), sorted(n["informSubscribe"]))
+        self.assertRegex(n["timeSetting"]["date"], r"^\d{4}/\d\d/\d\d$")
