@@ -610,6 +610,8 @@ unicli radius ca > unicli-radius-ca.pem       # for devices that check the serve
   switch has `--dynamic-vlan on`); any other is rejected and the port
   stays closed to it. Tested on a USW-Lite-8-PoE (7.6.11) with an access
   point on the port: accepted, moved to VLAN 20, and rejected once removed.
+* Also tested through an Omada EAP670 (firmware 1.0.9, WPA2/WPA3-Enterprise
+  pointed at the built-in server): PEAP and EAP-TLS clients accepted.
 * Wi-Fi MAC authentication (`--mac-auth`, see above) uses the same list.
   Tested on a U6-Pro with a WPA2-Personal SSID: rejected when unknown,
   accepted onto VLAN 20, and onto the SSID's VLAN without one.
