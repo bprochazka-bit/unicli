@@ -866,6 +866,10 @@ def cmd_template(app: App):
             print(f"template {a.name} saved ({len(r['config'].get('ports') or {})} port rules); "
                   f"see it with: unicli template show {a.name}")
     elif a.action == "load":
+        if a.file is None and a.device:  # template load NAME FILE
+            a.file = a.device
+        if a.file is None and sys.stdin.isatty():
+            raise APIError("template load NAME FILE (or -f FILE, or the JSON on stdin)")
         try:
             if a.file in (None, "-"):
                 data = json.load(sys.stdin)
@@ -1456,7 +1460,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("template", cmd_template, "switch templates: one configuration for many switches", dev=False)
     p.add_argument("action", choices=["list", "show", "save", "load", "apply", "remove"], help="what to do")
     p.add_argument("name", nargs="?", help="template name")
-    p.add_argument("device", nargs="?", help="save: the switch to copy; apply: the switch to change")
+    p.add_argument("device", nargs="?", help="save: the switch to copy; apply: the switch to change; "
+                                             "load: the JSON file")
     p.add_argument("more", nargs="*", help="apply: more switches")
     p.add_argument("-d", "--description", help="save/load: a description")
     p.add_argument("--names", help="save/load: name pattern for adopted switches, e.g. wg-sw-{n} "

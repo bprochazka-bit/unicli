@@ -3,6 +3,7 @@ import io
 import json
 import os
 import unittest
+import time
 
 from unicli import devcfg
 from unicli.drivers.unifi import discovery, inform, syscfg
@@ -310,6 +311,84 @@ class TuiEditorTest(unittest.TestCase):
             f.key(ch)
         self.assertTrue(f.closed)
         self.assertEqual(got, {"n": "ax", "b": False})
+
+    def test_template_helpers(self):
+        from unicli.tui.templates import config_changes, template_summary
+        t = {"description": "office", "model": "USW-Lite-8-PoE", "name": "sw-{n}", "pending": [],
+             "config": {"vlans": {"1": {"name": "default"}, "20": {"name": "iot"}}, "stp": {"priority": 4096},
+                        "ports": {"8": {"name": "uplink"}, "*": {"native_vlan": 1, "tagged": [20]},
+                                  "1-4": {"poe": "auto"}}}}
+        rows = template_summary(t)
+        self.assertEqual([r[0] for r in rows], ["description", "saved from", "names", "VLANs", "stp",
+                                                "every port", "ports 1-4", "port 8"])
+        self.assertEqual(dict(rows)["VLANs"], "1 default, 20 iot")
+        before = {"vlans": {"1": {"name": "default"}}, "stp": {"priority": 32768},
+                  "ports": {str(p): {"native_vlan": 1, "tagged": "all", "poe": "auto"} for p in range(1, 5)}}
+        after = {"vlans": {"1": {"name": "default"}, "20": {"name": "iot"}}, "stp": {"priority": 4096},
+                 "ports": {str(p): {"native_vlan": 1, "tagged": [20] if p < 4 else "all", "poe": "auto"}
+                           for p in range(1, 5)}}
+        self.assertEqual(config_changes(before, after), [
+            "add VLAN 20 iot", "stp.priority: 32768 → 4096", 'ports 1-3: tagged all → [20]'])
+        self.assertEqual(config_changes(before, before), [])
+
+    def test_templates_view(self):
+        from unicli.tui.forms import Confirm, Form
+        from unicli.tui.templates import TemplatesView
+        calls = []
+        tpl = {"description": "d", "config": {"vlans": {"1": {"name": "default"}, "20": {"name": "iot"}},
+                                              "ports": {"*": {"tagged": [20]}}}, "pending": []}
+        cur = {"vlans": {"1": {"name": "default"}}, "ports": {"1": {"tagged": "all"}}}
+
+        class App:
+            roles = {"unifi": "switch", "omada-eap": "ap"}
+            overlay = None
+            said = ""
+
+            def call(self, method, **p):
+                calls.append((method, p))
+                if method == "templates":
+                    return {"office": tpl}
+                if method == "get_config":
+                    return cur
+                if method == "template_apply":
+                    return {"mac": "m1", "config": {"vlans": tpl["config"]["vlans"], "ports": {"1": {"tagged": [20]}}},
+                            "warnings": []}
+                return {}
+
+            def change(self, label, method, **p):
+                calls.append((method, p))
+
+            def say(self, text, attr=0, sticky=False):
+                self.said = text
+
+        class Scr:
+            size = (30, 100)
+            lines = []
+
+            def put(self, y, x, s, attr=0, maxw=None):
+                self.lines.append(s)
+                return x + len(s)
+        app = App()
+        app.s = Scr()
+        app.m = type("M", (), {"device": {"mac": "m1", "name": "sw1", "driver": "unifi"}, "adopted": True})()
+        v = TemplatesView(app)
+        v.templates = app.call("templates")
+        v.loaded_at = time.time()
+        v.draw(2, 25, 100)
+        self.assertTrue(any("office" in ln for ln in app.s.lines))
+        self.assertTrue(any("tagged [20]" in ln for ln in app.s.lines))
+        v.key(10)  # Enter: preview, then confirm
+        self.assertIsInstance(app.overlay, Confirm)
+        self.assertIn("  add VLAN 20 iot", app.overlay.lines)
+        app.overlay.key("y")
+        self.assertEqual(calls[-1], ("template_apply", {"name": "office", "device": "m1"}))
+        v.key("s")
+        self.assertIsInstance(app.overlay, Form)
+        app.m.device = {"mac": "m2", "name": "ap", "driver": "omada-eap"}
+        app.overlay = None
+        v.key("a")  # not a switch
+        self.assertIsNone(app.overlay)
+        self.assertIn("templates are for switches", app.said)
 
 
 class ShellTest(unittest.TestCase):

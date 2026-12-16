@@ -225,18 +225,19 @@ mirror and 802.1X roles), details and connected clients for the selected
 port, and recent events.
 
 Everything the CLI can change can also be done from the TUI. It is
-organised in tabs (Tab / Shift-Tab, or F1-F8):
+organised in tabs (Tab / Shift-Tab, or F1-F9):
 
 | Tab | Shows | Does |
 |---|---|---|
 | Ports | front panel, port table, details, events | Enter edits the port: name, enabled, PoE, speed, isolation, 802.1X mode, and VLANs (per VLAN untagged / tagged / not a member, or "tag all"). `L` locate, `p` PoE power-cycle, `c` clear counters, `i` details on small screens |
 | VLANs | VLAN list and a VLAN × port membership grid | `a` add, Enter rename, `x` delete, `m` move management to the VLAN |
 | Switch | each setting with its current value | edit name/LEDs, management address (DHCP/static), STP, LLDP/jumbo, SNMP, syslog/NTP, LAGs, mirroring; actions: locate, re-send configuration, reboot, firmware upgrade (file or URL), show the SSH login, forget |
-| Security | 802.1X and the ACL rules | edit 802.1X and its RADIUS servers; `a` add an IP or MAC rule, Enter edit, `x` delete, `+`/`-` reorder |
-| Devices | every device the controller knows, adopted or not | Enter manages an adopted device or adopts a new one; `s` scans the network |
+| Security | 802.1X and the ACL rules | edit 802.1X and its RADIUS profile or servers; `a` add an IP or MAC rule, Enter edit, `x` delete, `+`/`-` reorder |
+| Devices | every device the controller knows, adopted or not | Enter manages an adopted device or adopts a new one (optionally with a template); `s` scans the network |
 | Stats | stored history for 1h/6h/24h/7d (←→) | CPU, memory, PoE, and per-port uptime, average/peak rates, errors |
 | Events | the full event log | `a` toggles this device / all devices |
 | Site | every site VLAN and each router, switch and access point's part of it | read-only; change site VLANs with `unicli site` |
+| Templates | the switch templates and what each one sets | Enter applies the template to the selected switch after showing what would change; `s` saves the selected switch as a template; `e` edits the description and name pattern; `x` deletes |
 
 VLANs, Switch and Security are switch settings: with a router or an access
 point selected they point to the Site tab instead.

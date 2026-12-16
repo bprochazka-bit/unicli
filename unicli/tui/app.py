@@ -12,10 +12,11 @@ from .common import C, Screen, init_colors
 from .forms import TAB, BTAB, Message
 from .model import Model, Poller
 from .ports import PortsView
+from .templates import TemplatesView
 from .views import DevicesView, EventsView, SecurityView, SiteView, StatsView, SwitchView, VlansView
 
 MIN_W, MIN_H = 80, 24
-GLOBAL_HELP = [("Tab / Shift-Tab", "next / previous tab"), ("F1-F8", "jump to a tab"),
+GLOBAL_HELP = [("Tab / Shift-Tab", "next / previous tab"), ("F1-F9", "jump to a tab"),
                ("[ ]", "previous / next device"), ("r", "refresh now"), ("?", "this help"),
                ("q", "quit"), ("Esc", "close a dialog")]
 
@@ -28,7 +29,7 @@ class TUI:
         self.status = ("", 0, 0.0, False)  # text, attr, time, sticky
         self.overlay = None
         self.views = [PortsView(self), VlansView(self), SwitchView(self), SecurityView(self),
-                      DevicesView(self), StatsView(self), EventsView(self), SiteView(self)]
+                      DevicesView(self), StatsView(self), EventsView(self), SiteView(self), TemplatesView(self)]
         try:
             self.roles = {d["name"]: d["role"] for d in be.call("drivers")}
         except Exception:  # noqa: BLE001 - older service

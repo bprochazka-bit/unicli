@@ -745,13 +745,18 @@ class DevicesView(ListView):
         threading.Thread(target=work, daemon=True).start()
 
     def form_adopt(self, d: dict) -> None:
+        try:
+            tpls = sorted(self.app.call("templates"))
+        except Exception:  # noqa: BLE001
+            tpls = []
         def submit(v):
             mac = d["mac"]
 
             def work():
                 self.app.say(f"adopting {mac}...", C.warn, sticky=True)
                 try:
-                    r = self.app.call("adopt", device=mac, username=v["user"], password=v["password"])
+                    r = self.app.call("adopt", device=mac, username=v["user"], password=v["password"],
+                                      **({"template": v["template"]} if v.get("template") else {}))
                     self.app.say(f"adopting {mac}: waiting for the device...", C.warn, sticky=True)
                     w = self.app.call("wait", device=mac, timeout=300, kick=True)
                     if w.get("ok"):
@@ -769,6 +774,8 @@ class DevicesView(ListView):
             info(f"at {d.get('ip') or '?'}, firmware {d.get('version') or '?'}"),
             Field("user", "SSH username", "ubnt", help="factory default ubnt/ubnt"),
             Field("password", "SSH password", "ubnt", "secret"),
+        ] + ([Field("template", "template", "", "choice", [("", "none")] + [(n, n) for n in tpls],
+                    help="switch template applied once the switch has reported its ports")] if tpls else []) + [
             info("A device already informing this controller is adopted without SSH."),
         ], submit, width=64, submit_label="adopt")
 
