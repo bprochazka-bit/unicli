@@ -2750,7 +2750,7 @@ class ECSPControllerTest(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(self.negotiations[0]["deviceInfo"]["model"], "EAP670")
         # the first inform, compressed and in two fragments
-        part1 = ecsp.lzo_pack(js.dumps({"deviceInfo": {"upTime": 10}, "clients": [{"mac": "a"}]}).encode())
+        part1 = ecsp.lzo_pack(js.dumps({"deviceInfo": {"upTime": 10}, "clients": [{"mac": "a"}]}).encode() + b"\0")
         ap.send({"header": self.H(256, seq=7, compress="lzo-2.07", seqNum="3.1", last=False),
                  "body": {"compressData": base64.b64encode(part1).decode()}})
         ap.send({"header": self.H(256, seq=8, seqNum="3.2", last=True), "body": {"clients": [{"mac": "b"}]}})
@@ -3004,6 +3004,13 @@ class OmadaControllerModeTest(unittest.TestCase):
         self.assertEqual(ap.recv()["header"]["type"], 512)
         return ap
 
+    def test_uptime_text(self):
+        from unicli.drivers.omada_eap.controlled import uptime_seconds
+        self.assertEqual(uptime_seconds("0 days 08:09:47"), 29387)
+        self.assertEqual(uptime_seconds("2 days 00:00:01"), 172801)
+        self.assertEqual(uptime_seconds(12), 12)
+        self.assertIsNone(uptime_seconds("soon"))
+
     def test_rebuild(self):
         """An AP that already belongs to UniCLI comes back with REBUILD_REQUEST:
         the answer carries its whole configuration (and its login)."""
@@ -3037,15 +3044,14 @@ class OmadaControllerModeTest(unittest.TestCase):
         self.assertEqual((b["userAccount"]["curPassword"], b["userAccount"]["newPassword"]),
                          (hashlib.md5(b"admin").hexdigest().upper(), hashlib.md5(pw.encode()).hexdigest().upper()))
         self.assertEqual(set(b["dst"]), {"enable", "start", "end", "offset"})
-        ap.send({"header": self.H(8192, seq=7), "body": {"sequenceId": 7, "errcode": 0, "configVersion": 1}})
-        # the login, which the AP does not take from a rebuild answer, follows as a SET
-        login = ap.recv()
-        self.assertEqual(login["header"]["type"], 4096)
-        self.assertEqual((login["body"]["userAccount"]["newPassword"], login["body"]["configVersionInc"]),
-                         (hashlib.md5(pw.encode()).hexdigest().upper(), 1))
-        ap.send({"header": self.H(8192), "body": {"sequenceId": login["body"]["sequenceId"], "errcode": 0,
-                                                  "configVersion": 2}})
-        self.assertTrue(self.wait(lambda: self.store.get_device(self.mac)["adopt_pass"] == pw))
+        self.assertEqual(b["ssh"], {"sshenable": "off", "sshserverPort": 22})
+        ap.send({"header": self.H(86016, seq=7), "body": {"errcode": 0, "ssid_5G": {"errcode": 0}}})
+        # the login went with the configuration: no SET follows
+        import socket as _s
+        ap.sock.settimeout(1.5)
+        with self.assertRaises((_s.timeout, TimeoutError)):
+            ap.recv()
+        ap.sock.settimeout(5)
         def in_sync():
             dev = self.store.get_device(self.mac)
             return dev["cfgversion"] == self.drv.desired_version(dev) and not dev["provision_error"]
@@ -3058,12 +3064,18 @@ class OmadaControllerModeTest(unittest.TestCase):
         self.assertEqual(ap.recv()["header"]["type"], 512)
         ap.close()
         self.assertTrue(self.wait(lambda: self.mac not in self.srv.sessions))
-        # back again with the version it took: the short answer, nothing resent
-        ap2 = self.verified_channel(pw)
-        ap2.send({"header": self.H(36864, seq=9), "body": {"configVersion": 2}})
+        # back again with the version it took, but its factory login: the short
+        # answer, nothing resent, then the login as a SET of its own
+        ap2 = self.verified_channel("admin")
+        ap2.send({"header": self.H(36864, seq=9), "body": {"configVersion": 1}})
         r = ap2.recv()
         self.assertEqual((r["header"]["type"], r["header"]["seq"], r["body"]), (40960, 9, {"errorCode": 0, "reset": 1}))
-        self.assertTrue(self.wait(lambda: self.mac in self.srv.sessions and self.srv.sessions[self.mac].configured.is_set()))
+        login = ap2.recv()
+        self.assertEqual(login["header"]["type"], 4096)
+        self.assertEqual((login["body"]["userAccount"]["curPassword"], login["body"]["userAccount"]["newPassword"]),
+                         (hashlib.md5(b"admin").hexdigest().upper(), hashlib.md5(pw.encode()).hexdigest().upper()))
+        ap2.send({"header": self.H(8192), "body": {"sequenceId": login["body"]["sequenceId"], "errcode": 0}})
+        self.assertTrue(self.wait(lambda: self.store.get_device(self.mac)["adopt_pass"] == pw))
 
     def verified_channel(self, pw):
         """A connection from the AP through verification (it knows pw)."""

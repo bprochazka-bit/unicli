@@ -49,6 +49,7 @@ class MessageType:
     INIT_SYNC = 4352
     REBUILD_REQUEST = 36864      # an AP that is already ours, back after a lost connection
     REBUILD_RESPONSE = 40960
+    REBUILD_RESULT = 86016       # the AP's per-key result for a rebuild answer, seq echoed
     SET_RESPONSE = 8192
     FORGET_REQUEST = 16384
     GET_REQUEST = 24576
@@ -400,7 +401,15 @@ def body_of(msg: dict) -> dict:
             raw = base64.b64decode(body["compressData"])
         except ValueError:
             raise ECSPError("bad base64 in a compressed message") from None
-        return loads(b'{"header":{},"body":' + lzo_unpack(raw) + b"}")["body"]
+        text = lzo_unpack(raw).rstrip(b"\0 \r\n").decode("utf-8", errors="replace")  # NUL-terminated, like frames
+        try:
+            body, _ = json.JSONDecoder(strict=False).raw_decode(text)
+        except ValueError as e:
+            pos = getattr(e, "pos", 0) or 0
+            raise BadMessage(f"compressed body is not JSON: {e}", text[max(0, pos - 120):pos + 60]) from None
+        if not isinstance(body, dict):
+            raise BadMessage("compressed body is not an object")
+        return body
     return body if isinstance(body, dict) else {}
 
 

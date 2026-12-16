@@ -32,6 +32,7 @@ log = logging.getLogger("unicli.omada.ctl")
 
 INVITE_EVERY = 30.0          # seconds between PRE_ADOPT_REQUESTs to one AP
 SET_TIMEOUT = 30.0
+REBUILD_TIMEOUT = 120.0   # the EAP670 takes ~30 s to apply a whole configuration (radios restart)
 
 
 class Session:
@@ -50,6 +51,7 @@ class Session:
         self.pending: dict | None = None      # the full configuration being sent
         self.rebuild: dict | None = None      # the AP's REBUILD_REQUEST, if it came back that way
         self.rebuild_reported = 0             # the configVersion it reported then
+        self.sent_account = False             # the configuration it took carried its login
         self._seq = 0
         self._waiting: dict[int, list] = {}  # sequenceId -> [event, response]
         self._lock = threading.Lock()
@@ -139,6 +141,7 @@ class Session:
                 self.server.on_configured(self)
                 self.configured.set()
                 return
+            self.sent_account = "userAccount" in cfg
             body = {**cfg, "sequenceId": seq, "configVersion": self.config_version,
                     "errorCode": 0, "reset": 0, "needResult": 1}
             ev = threading.Event()
@@ -146,8 +149,8 @@ class Session:
                 self._waiting[seq] = [ev, None]
             try:
                 self.ch.send(ecsp.message(self._hdr(T.REBUILD_RESPONSE, seq=seq), body))
-                if not ev.wait(SET_TIMEOUT):
-                    raise ecsp.ECSPError(f"{self.mac}: no result for the rebuild within {SET_TIMEOUT:.0f}s")
+                if not ev.wait(REBUILD_TIMEOUT):
+                    raise ecsp.ECSPError(f"{self.mac}: no result for the rebuild within {REBUILD_TIMEOUT:.0f}s")
                 resp = self._waiting[seq][1]
             finally:
                 self._waiting.pop(seq, None)
@@ -182,7 +185,14 @@ class Session:
                 h = m["header"]
                 t = h.get("type")
                 if t == T.INFORM_REQUEST:
-                    b = self._inform(m)
+                    try:
+                        b = self._inform(m)
+                    except ecsp.BadMessage as e:
+                        # acknowledged all the same, or the AP gives up on the connection
+                        log.warning("%s: unreadable report: %s; around it: %r", self.mac, e, e.excerpt)
+                        self.ch.send(ecsp.message(ecsp.header(T.INFORM_RESPONSE, self.mac, h.get("version"),
+                                                              seq=h.get("seq"))))
+                        continue
                     if b is None:
                         continue
                     if b.get("needReply", 1) != 0:

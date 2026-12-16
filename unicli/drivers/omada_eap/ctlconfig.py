@@ -291,6 +291,7 @@ def full_config(networks: dict, profile, omadac_id: str, account: tuple[str, str
         "timeSetting": nego["timeSetting"], "dst": nego["dst"],
         "lanSetting": lan or negotiation_body.get("lanSetting"),
         "managementVlan": {"managementVlanEnable": "off"},
+        "ssh": {"sshenable": "off", "sshserverPort": 22},   # a managed AP keeps SSH closed
         "wirelessBasic_2G": basic(0), "wirelessBasic_5G": basic(1),
         "wirelessAdv_2G": wireless_adv(0), "wirelessAdv_5G": wireless_adv(1),
         "ssid_2G": {"radioId": 0, "ssid": bands["2g"]},

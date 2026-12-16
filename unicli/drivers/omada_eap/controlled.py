@@ -16,6 +16,7 @@ the access points accept only a chain signed by TP-Link's CA.
 
 from __future__ import annotations
 
+import re
 import logging
 import os
 import secrets
@@ -31,6 +32,17 @@ MODE_KEY = "eap_mode:{}"        # "controller" or absent
 ACCOUNT_KEY = "eap_ctl_account:{}"  # the login UniCLI gives an adopted AP
 NEGOTIATION_KEY = "eap_negotiation:{}"  # the AP's last DEVICE_NEGOTIATION (radios, LAN), for rebuilds
 APPLIED_KEY = "eap_applied:{}"          # {version, digest} of the configuration the AP accepted
+
+
+def uptime_seconds(v) -> int | None:
+    """The AP reports its uptime as text, "3 days 08:09:47"."""
+    if isinstance(v, (int, float)):
+        return int(v)
+    m = re.fullmatch(r"\s*(?:(\d+)\s*days?\s*)?(\d+):(\d+):(\d+)\s*", str(v or ""))
+    if not m:
+        return None
+    d, h, mi, s = (int(x or 0) for x in m.groups())
+    return ((d * 24 + h) * 60 + mi) * 60 + s
 
 
 def digest(cfg: dict) -> str:
@@ -147,6 +159,12 @@ class Controlled:
         return cfg
 
     def _on_session(self, sess: ctlserver.Session) -> None:
+        proved = (sess.verified.username, sess.verified.password)
+        dev = self.store.get_device(sess.mac) or {}
+        which = ("UniCLI's" if proved == self.account(sess.mac) else
+                 "its standalone" if proved == (dev.get("adopt_user"), dev.get("adopt_pass")) else
+                 "the factory" if proved == ("admin", "admin") else "another")
+        log.info("%s: verified with %s login", sess.mac, which)
         if sess.rebuild is None and sess.negotiation:
             self.store.set_setting(NEGOTIATION_KEY.format(sess.mac), sess.negotiation)
         with self.ctl.lock:
@@ -168,8 +186,9 @@ class Controlled:
                 self.store.event(sess.mac, "provisioned", f"configuration {sess.config_version} in place")
             self.ctl.cond.notify_all()
         proved = (sess.verified.username, sess.verified.password)
-        if not sess.config_error and sess.rebuild is not None and proved != self.account(sess.mac):
-            # the AP does not take the account from a rebuild answer: a SET of its own
+        if (not sess.config_error and sess.rebuild is not None and not sess.sent_account
+                and proved != self.account(sess.mac)):
+            # back with the configuration it has, but another login: a SET of its own
             threading.Thread(target=self._set_login, args=(sess, proved), daemon=True,
                              name=f"ecsp-login-{sess.mac}").start()
 
@@ -229,7 +248,7 @@ class Controlled:
     def info(raw: dict) -> dict:
         e = raw["ecsp"]
         d = e.get("deviceInfo") or {}
-        return {"hostname": d.get("name"), "uptime": d.get("upTime"), "cpu": d.get("cpuUti"),
+        return {"hostname": d.get("name"), "uptime": uptime_seconds(d.get("upTime")), "cpu": d.get("cpuUti"),
                 "mem": d.get("memUti"), "netmask": d.get("mask"), "mode": "controller",
                 "ssids": sorted({c["ssid"] for c in e.get("clients") or [] if c.get("ssid")}),
                 "wifi_clients": len(e.get("clients") or [])}

@@ -605,13 +605,17 @@ DEVICE` shows it; every device's own login is shown the same way, and
 each showing is logged as an event). Any change to
 the site networks or RADIUS profiles sends the whole configuration again
 (radios restart, clients reconnect). Status, clients and their VLANs come
-from the reports the access point sends every few seconds. Locate, reboot
+from the reports the access point sends every few seconds. SSH on a managed access point is kept off. An access point that
+loses its connection (a UniCLI restart, a network blip) comes back on its
+own and keeps running; if its configuration has changed meanwhile it gets
+the new one, otherwise nothing is resent. Locate, reboot
 and upgrade are not available in controller mode yet. `wpa3` personal
 (SAE only) and `--radius-vlan required` have no setting on these access
 points and are refused.
 
-Built from TP-Link's protocol (Omada Network Application 6.4) and tested
-against a simulated access point; adoption of a real EAP670 is the next step.
+Built from TP-Link's protocol (Omada Network Application 6.4); tested
+against a simulated access point and an EAP670 (firmware 1.3.13), which was
+moved from standalone to controller mode with its SSIDs and clients kept.
 
 ### RADIUS (WPA-Enterprise)
 
