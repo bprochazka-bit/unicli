@@ -689,7 +689,8 @@ class Controller:
         return out
 
     def _radius_users(self, name: str) -> list[str]:
-        """What uses RADIUS profile name: site SSIDs and devices' own SSIDs."""
+        """What uses RADIUS profile name: site SSIDs, devices' own SSIDs and
+        switches' 802.1X."""
         out = [f"SSID {s['name']} (VLAN {vid})" for vid, n in self.networks().items()
                for s in n["ssids"] if s.get("radius") == name]
         for d in self.store.devices():
@@ -697,6 +698,9 @@ class Controller:
                 for s in json.loads(d["desired_cfg"]).get("ssids") or []:
                     if isinstance(s, dict) and s.get("radius") == name:
                         out.append(f"SSID {s.get('name')} on {d['name'] or d['mac']}")
+                dx = json.loads(d["desired_cfg"]).get("dot1x") or {}
+                if dx.get("enabled") and dx.get("profile") == name:
+                    out.append(f"802.1X on {d['name'] or d['mac']}")
         return out
 
     def api_radius_set(self, name: str, auth: list | None = None, acct: list | None = None) -> dict:
@@ -715,7 +719,7 @@ class Controller:
             self.store.event(None, "network", f"RADIUS profile {name} {'changed' if old else 'added'}")
             self.cond.notify_all()
         if old and self._radius_users(name):
-            self._resync_aps()
+            self._resync_radius()
         return radius.public(profiles)
 
     def api_radius_remove(self, name: str) -> dict:
@@ -790,7 +794,7 @@ class Controller:
             if enable is not None:
                 self._systemctl("enable" if enable else "disable", "--now", self.RADIUS_UNIT)
             if self._radius_users(radiusd.LOCAL):
-                self._resync_aps()
+                self._resync_radius()
         return self.radius_server_status()
 
     def radius_server_status(self) -> dict:
@@ -798,6 +802,7 @@ class Controller:
         out = {"enabled": bool(cur.get("enabled")), "listen": cur.get("listen") or [],
                "running": self._systemctl("is-active", self.RADIUS_UNIT) == "active",
                "users": len(self.store.get_setting("radius_users") or {}),
+               "macs": len(self.store.get_setting("radius_macs") or {}),
                "used_by": self._radius_users(radiusd.LOCAL) if cur.get("enabled") else []}
         if cur.get("cert"):
             out["certificate"] = radiusd.cert_info(cur["cert"])
@@ -857,10 +862,51 @@ class Controller:
             self.store.event(None, "radius", f"user {name} removed")
         return self.api_radius_user_list()
 
-    def _resync_aps(self) -> None:
+    def api_radius_mac_list(self) -> dict:
+        return {m: {"name": x.get("name"), "vlan": x.get("vlan")}
+                for m, x in sorted((self.store.get_setting("radius_macs") or {}).items())}
+
+    def api_radius_mac_set(self, mac: str, name=_KEEP, vlan=_KEEP, create: bool | None = None) -> dict:
+        """Add or change a MAC address the built-in server accepts for MAC
+        authentication.  vlan: a VLAN id for the client, or None (the port's)."""
+        macs = dict(self.store.get_setting("radius_macs") or {})
+        m = radiusd.norm_mac(mac)
+        old = macs.get(m) or {}
+        if vlan is self._KEEP:
+            vlan = old.get("vlan")
+        elif vlan is not None:
+            try:
+                vlan = int(vlan)
+            except (TypeError, ValueError):
+                raise APIError("VLAN must be a number") from None
+        if name is self._KEEP:
+            name = old.get("name")
+        m = radiusd.check_mac(mac, name, vlan)
+        if create is True and m in macs:
+            raise APIError(f"MAC {m} exists (use set)")
+        if create is False and m not in macs:
+            raise APIError(f"no MAC {m}")
+        with self.lock:
+            self.store.set_setting("radius_macs", {**macs, m: {"name": name, "vlan": vlan}})
+            self.store.event(None, "radius", f"MAC {m} {'changed' if m in macs else 'added'}")
+        return self.api_radius_mac_list()
+
+    def api_radius_mac_remove(self, mac: str) -> dict:
+        macs = dict(self.store.get_setting("radius_macs") or {})
+        m = radiusd.norm_mac(mac)
+        if m not in macs:
+            raise APIError(f"no MAC {mac}")
+        del macs[m]
+        with self.lock:
+            self.store.set_setting("radius_macs", macs)
+            self.store.event(None, "radius", f"MAC {m} removed")
+        return self.api_radius_mac_list()
+
+    def _resync_radius(self) -> None:
         for d in self.store.devices():
             drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
-            if d["state"] == "adopted" and drv and drv.role(d) == "ap":
+            if d["state"] == "adopted" and drv and (drv.role(d) == "ap" or (
+                    json.loads(d.get("desired_cfg") or "{}").get("dot1x") or {}).get("profile")):
                 drv.changed(d["mac"])
 
     def api_network_status(self) -> dict:

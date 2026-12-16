@@ -41,6 +41,9 @@ mirror    {"source": 2, "destination": 6}  -- one mirror session, both
 dot1x     {"enabled": true, "radius": [{"ip": "10.0.0.2", "secret": "s",
            "auth_port": 1812, "acct_port": 1813}], "guest_vlan": 30,
            "dynamic_vlan": true}
+           or, instead of "radius", "profile": "<name>": a RADIUS profile
+           (unicli radius; "local" is the built-in server), resolved to
+           its first two authentication servers when rendered.
            Port modes (port "dot1x"): force_authorized (default; no
            authentication), auto (802.1X, multiple hosts after one
            authenticates), multi_host (802.1X), mac_based (802.1X then MAC
@@ -259,12 +262,25 @@ def _validate_dot1x(cfg: dict, vlans: dict) -> None:
         for k in ("auth_port", "acct_port"):
             if not 1 <= srv[k] <= 65535:
                 raise ConfigError(f"dot1x.radius[{i}]: {k} out of range")
+        if r.get("acct_ip"):  # accounting on another server (from a RADIUS profile)
+            try:
+                srv["acct_ip"] = str(ipaddress.IPv4Address(str(r["acct_ip"])))
+            except ValueError:
+                raise ConfigError(f"dot1x.radius[{i}]: acct_ip is not an IPv4 address") from None
+            srv["acct_secret"] = _safe_text(r.get("acct_secret") or r["secret"], "RADIUS secret")
         servers.append(srv)
     if len(servers) > 2:
         raise ConfigError("at most 2 RADIUS servers")
     out["radius"] = servers
-    if out["enabled"] and not servers:
-        raise ConfigError("802.1X needs at least one RADIUS server (dot1x.radius)")
+    profile = d.get("profile") or None
+    if profile is not None:
+        if not isinstance(profile, str) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$", profile):
+            raise ConfigError(f"dot1x.profile {profile!r} is not a RADIUS profile name")
+        if servers:
+            raise ConfigError("dot1x: give either RADIUS servers or a profile, not both")
+        out["profile"] = profile
+    if out["enabled"] and not servers and not profile:
+        raise ConfigError("802.1X needs a RADIUS profile (dot1x.profile) or server (dot1x.radius)")
     if d.get("guest_vlan") not in (None, "", 0):
         gv = int(d["guest_vlan"])
         if str(gv) not in vlans:

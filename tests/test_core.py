@@ -179,6 +179,20 @@ class SwitchFeatureTest(unittest.TestCase):
             devcfg.validate(self.cfg(dot1x={"enabled": True}))
         with self.assertRaises(devcfg.ConfigError):
             devcfg.validate(self.cfg(dot1x={"enabled": True, "radius": [{"ip": "10.0.0.2", "secret": "a\nb"}]}))
+        # a RADIUS profile instead of servers, but not both
+        self.assertEqual(devcfg.validate(self.cfg(dot1x={"enabled": True, "profile": "local"}))["dot1x"]["profile"],
+                         "local")
+        for bad in ({"enabled": True, "profile": "local", "radius": [{"ip": "10.0.0.2", "secret": "s"}]},
+                    {"enabled": True, "profile": "bad name"}):
+            with self.assertRaises(devcfg.ConfigError, msg=bad):
+                devcfg.validate(self.cfg(dot1x=bad))
+        # separate accounting server
+        c = self.cfg(dot1x={"enabled": True, "radius": [{"ip": "10.0.0.2", "secret": "s"}]})
+        c = devcfg.validate(c)
+        c["dot1x"]["radius"][0].update(acct_ip="10.0.0.3", acct_secret="t")
+        out = syscfg.render_system_cfg(c, None, "admin", "$6$h").splitlines()
+        self.assertIn("switch.radius.acct.1.ip=10.0.0.3", out)
+        self.assertIn("switch.radius.acct.1.secret=t", out)
 
     def test_acl(self):
         out = self.render(self.cfg(acl={
@@ -1687,6 +1701,43 @@ class UniFiAPTest(unittest.TestCase):
         self.assertEqual(sorted(ev), ["accepted bob (aa:bb:cc:00:00:02) via U6-Pro",
                                       "rejected eve (aa:bb:cc:00:00:03) via U6-Pro: wrong password",
                                       "rejected mallory (aa:bb:cc:00:00:04) via U6-Pro: eap_peap: x (again.)"])
+        # MAC authentication (switch ports in mac_based mode)
+        ctl.api_radius_mac_set("AA-BB-CC-00-00-09", name="printer", vlan="20", create=True)
+        ctl.api_radius_mac_set("aabbcc00000a", create=True)
+        with self.assertRaises(APIError):
+            ctl.api_radius_mac_set("aa:bb:cc:00:00:09", create=True)  # exists
+        with self.assertRaises(APIError):
+            ctl.api_radius_mac_set("not-a-mac")
+        ctl.api_radius_mac_set("aa:bb:cc:00:00:0a", vlan=30)
+        self.assertEqual(ctl.api_radius_mac_list(), {"aa:bb:cc:00:00:09": {"name": "printer", "vlan": 20},
+                                                     "aa:bb:cc:00:00:0a": {"name": None, "vlan": 30}})
+        files = sup.wanted()[1]
+        self.assertIn('"aa:bb:cc:00:00:09"\n\tTunnel-Type = VLAN,', files["macs"])
+        self.assertIn("files macs {", files["radiusd.conf"])
+        self.assertIn("expr {", files["radiusd.conf"])  # %{tolower:} needs it
+        self.assertEqual(radiusd.norm_mac("AA.BB.CC.00.00.0A"), "aa:bb:cc:00:00:0a")
+        sup._read(type("P", (), {"stdout": io.StringIO(
+            "Auth: (2) Login OK: [AABBCC000009] (from client sw port 5 cli AA:BB:CC:00:00:09)\n"
+            "Auth: (3) Login incorrect (unknown MAC address): [AABBCC00000B] (from client sw port 6 cli "
+            "AA:BB:CC:00:00:0B)\n")})())
+        ev = [e["message"] for e in store.events(20) if e["kind"] == "radius" and " port " in e["message"]]
+        self.assertEqual(ev, ["accepted MAC aa:bb:cc:00:00:09 (printer) on sw port 5",
+                              "rejected MAC aa:bb:cc:00:00:0b on sw port 6: unknown MAC address"])
+        ctl.api_radius_mac_remove("AA:BB:CC:00:00:0A")
+        self.assertEqual(list(ctl.api_radius_mac_list()), ["aa:bb:cc:00:00:09"])
+        self.assertEqual(ctl.radius_server_status()["macs"], 1)
+        # a switch's 802.1X on the built-in server: this host's address, the server's secret
+        dev = store.get_device(self.MAC)
+        cfg = {"dot1x": {"enabled": True, "profile": "local", "radius": [], "dynamic_vlan": True}}
+        out = drv._dot1x_servers(dev, cfg)["dot1x"]
+        self.assertNotIn("profile", out)
+        self.assertEqual(out["radius"], [{"ip": "10.0.0.1", "secret": secret, "auth_port": 1812,
+                                          "acct_ip": "10.0.0.1", "acct_port": 1813, "acct_secret": secret}])
+        store.upsert_device("ac:8b:a9:00:00:99", name="sw", state="adopted", desired_cfg=json.dumps(cfg))
+        self.assertIn("802.1X on sw", ctl._radius_users("local"))
+        store.upsert_device("ac:8b:a9:00:00:99", desired_cfg=json.dumps({"dot1x": {**cfg["dot1x"], "enabled": False}}))
+        self.assertNotIn("802.1X on sw", ctl._radius_users("local"))
+        store.upsert_device("ac:8b:a9:00:00:99", desired_cfg=None)
         ctl.api_set_config(self.MAC, {**ctl.cfg(store.get_device(self.MAC)), "ssids": []})
         ctl.api_radius_server(enable=False)
         self.assertNotIn("local", ctl.radius_profiles())

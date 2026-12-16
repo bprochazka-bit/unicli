@@ -12,6 +12,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import threading
@@ -453,8 +454,9 @@ def _radius_server(app: App):
     print(f"built-in RADIUS server: {state}")
     if r["enabled"]:
         print(f"listening on:  {', '.join(r['listen'])} (UDP 1812 auth, 1813 accounting)")
-        print(f"profile:       local (use --radius local on an SSID)")
+        print("profile:       local (--radius local on an SSID or a switch's dot1x)")
         print(f"users:         {r['users']} (unicli radius user list)")
+        print(f"MAC addresses: {r.get('macs', 0)} (unicli radius mac list)")
         if r["used_by"]:
             print(f"used by:       {', '.join(r['used_by'])}")
     if r.get("certificate"):
@@ -502,12 +504,48 @@ def _radius_user(app: App):
         print(f"user {a.arg}: " + (f"VLAN {u['vlan']}" if u["vlan"] else "the SSID's VLAN"))
 
 
+def _radius_mac(app: App):
+    a = app.a
+    sub = a.name or "list"
+    if sub == "list":
+        r = app.be.call("radius_mac_list")
+        if app.out(r):
+            return
+        if not r:
+            print("no MAC addresses; add one with: unicli radius mac add MAC [--name NAME] [--vlan N]",
+                  file=sys.stderr)
+            return
+        table([[m, x["name"] or "-", x["vlan"] or "-"] for m, x in r.items()], ["MAC", "NAME", "VLAN"])
+        return
+    if sub not in ("add", "set", "remove") or not a.arg:
+        raise APIError("unicli radius mac list | add MAC [--name NAME] [--vlan N] | set MAC [--name NAME] "
+                       "[--vlan N|none] | remove MAC")
+    if sub == "remove":
+        r = app.be.call("radius_mac_remove", mac=a.arg)
+        if not app.out(r):
+            print(f"removed MAC {a.arg}")
+        return
+    kw = {"mac": a.arg, "create": sub == "add"}
+    if a.vlan is not None:
+        kw["vlan"] = None if a.vlan == "none" else a.vlan
+    if a.mac_name is not None:
+        kw["name"] = a.mac_name or None
+    r = app.be.call("radius_mac_set", **kw)
+    if not app.out(r):
+        m = next(k for k in r if k.replace(":", "") == a.arg.lower().replace(":", "").replace("-", "").replace(".", ""))
+        x = r[m]
+        print(f"MAC {m}" + (f" ({x['name']})" if x["name"] else "") + ": "
+              + (f"VLAN {x['vlan']}" if x["vlan"] else "the port's VLAN"))
+
+
 def cmd_radius(app: App):
     a = app.a
     if a.action == "server":
         return _radius_server(app)
     if a.action == "user":
         return _radius_user(app)
+    if a.action == "mac":
+        return _radius_mac(app)
     if a.action == "ca":
         r = app.be.call("radius_ca")
         if not app.out(r):
@@ -1033,7 +1071,11 @@ def cmd_dot1x(app: App):
     changed = False
     if a.enable is not None:
         cur["enabled"], changed = a.enable, True
-    if a.radius:
+    if a.radius and len(a.radius) == 1 and "," not in a.radius[0] and not re.match(r"^[\d.]+$", a.radius[0]):
+        cur.pop("radius", None)
+        cur["profile"], changed = a.radius[0], True
+    elif a.radius:
+        cur.pop("profile", None)
         servers = []
         for spec in a.radius:
             ip, _, rest = spec.partition(",")
@@ -1050,6 +1092,8 @@ def cmd_dot1x(app: App):
         if app.out(cur):
             return
         print(f"enabled       {'yes' if cur.get('enabled') else 'no'}")
+        if cur.get("profile"):
+            print(f"radius        profile {cur['profile']}" + (" (built-in server)" if cur["profile"] == "local" else ""))
         for r in cur.get("radius", []):
             print(f"radius        {r['ip']} auth {r['auth_port']} acct {r['acct_port']} (secret set)")
         print(f"guest vlan    {cur.get('guest_vlan') or '-'}")
@@ -1328,8 +1372,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("dot1x", cmd_dot1x, "802.1X port authentication")
     p.add_argument("--enable", dest="enable", action="store_true", default=None)
     p.add_argument("--disable", dest="enable", action="store_false")
-    p.add_argument("--radius", action="append", type=arg_radius, metavar="IP,secret=S[,auth_port=N][,acct_port=N]",
-                   help="RADIUS server (repeat for a second); replaces the list")
+    p.add_argument("--radius", action="append", type=arg_radius, metavar="PROFILE|IP,secret=S[,...]",
+                   help="a RADIUS profile (unicli radius; 'local' is the built-in server), or a server "
+                        "IP,secret=S[,auth_port=N][,acct_port=N] (repeat for a second); replaces the list")
     p.add_argument("--guest-vlan", type=_check(lambda s: s in ("none", "0") or _vid(s), "VLAN id or 'none'"),
                    help="VLAN for clients that fail or lack 802.1X, or 'none'")
     p.add_argument("--dynamic-vlan", type=parse_bool, metavar="on|off",
@@ -1378,19 +1423,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--radius-vlan", choices=("off", "optional", "required"),
                    help="--ssid: let the RADIUS server assign the client's VLAN (default off)")
 
-    p = add("radius", cmd_radius, "RADIUS for WPA-Enterprise: server profiles, the built-in server, its users",
+    p = add("radius", cmd_radius, "RADIUS for WPA-Enterprise and 802.1X: server profiles, the built-in server, "
+                                  "its users and MAC addresses",
             dev=False)
-    p.add_argument("action", choices=["list", "add", "set", "remove", "server", "user", "ca"],
+    p.add_argument("action", choices=["list", "add", "set", "remove", "server", "user", "mac", "ca"],
                    help="list/add/set/remove: profiles; server: the built-in server (status|enable|disable|"
-                        "new-cert); user: its users (list|add|set|remove NAME); ca: print its CA certificate")
+                        "new-cert); user: its users (list|add|set|remove NAME); mac: MAC addresses it "
+                        "accepts for MAC authentication (list|add|set|remove MAC); ca: print its CA certificate")
     p.add_argument("name", nargs="?", help="profile name; or for server/user what to do")
-    p.add_argument("arg", nargs="?", help="user: the user name")
+    p.add_argument("arg", nargs="?", help="user: the user name; mac: the MAC address")
+    p.add_argument("--name", dest="mac_name", help="mac: a name for the device ('' removes it)")
     p.add_argument("--listen", metavar="IP,...", help="server: addresses to listen on (default: this host's "
                                                        "addresses towards the adopted devices)")
     p.add_argument("--cert", help="server: install this certificate (PEM) instead of UniCLI's own")
     p.add_argument("--key", help="server: the certificate's private key (PEM)")
     p.add_argument("--ca", help="server: the CA that signed the certificate (PEM)")
-    p.add_argument("--vlan", help="user: VLAN the server assigns ('none': the SSID's own)")
+    p.add_argument("--vlan", help="user/mac: VLAN the server assigns ('none': the SSID's or port's own)")
     p.add_argument("--password", action="store_true", help="user set: change the password (asks)")
     p.add_argument("--auth", action="append", metavar="IP[:PORT]",
                    help="authentication server (port 1812 by default); repeat for more, tried in order")

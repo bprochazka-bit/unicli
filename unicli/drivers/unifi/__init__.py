@@ -223,7 +223,11 @@ class UniFiDriver(Driver):
 
     def validate(self, cfg: dict, dev: dict) -> dict:
         if not self.is_ap(dev):
-            return super().validate(cfg, dev)
+            cfg = super().validate(cfg, dev)
+            prof = cfg["dot1x"].get("profile")
+            if prof and prof not in self.ctl.radius_profiles():
+                raise ConfigError(f"802.1X: no RADIUS profile {prof!r} (see unicli radius)")
+            return cfg
         cfg = apcfg.validate(cfg)
         radios = {apcfg.RADIO_BAND.get(r.get("radio")): r for r in self.raw(dev).get("radio_table") or []}
         if cfg["radios"]["5g"]["width"] == 160 and "5g" in radios and not radios["5g"].get("has_ht160"):
@@ -256,6 +260,23 @@ class UniFiDriver(Driver):
                 s["servers"] = self.ctl.radius_profile(s["radius"], dev)
         return out
 
+    def _dot1x_servers(self, dev: dict, cfg: dict) -> dict:
+        """cfg with a switch's 802.1X RADIUS profile resolved into servers
+        (the first two authentication servers, each with the accounting
+        server in the same position, or itself on port 1813)."""
+        dx = cfg.get("dot1x") or {}
+        if not dx.get("profile"):
+            return cfg
+        p = self.ctl.radius_profile(dx["profile"], dev)
+        if not p:
+            raise ConfigError(f"802.1X: no RADIUS profile {dx['profile']!r} (see unicli radius)")
+        servers = []
+        for i, a in enumerate(p["auth"][:2]):
+            c = p["acct"][i] if i < len(p["acct"]) else {"ip": a["ip"], "port": 1813, "secret": a["secret"]}
+            servers.append({"ip": a["ip"], "secret": a["secret"], "auth_port": a["port"],
+                            "acct_ip": c["ip"], "acct_port": c["port"], "acct_secret": c["secret"]})
+        return {**cfg, "dot1x": {**{k: v for k, v in dx.items() if k != "profile"}, "radius": servers}}
+
     def render(self, dev: dict) -> tuple[str, str, dict]:
         cfg = self.ctl.cfg(dev)
         creds = self.ctl.device_creds()
@@ -267,7 +288,8 @@ class UniFiDriver(Driver):
             sys_cfg = apcfg.render(cfg, base, apcfg.radios_of(self.raw(dev), base), self._ssids(dev, cfg),
                                    creds["username"], creds["hash"])
             return sys_cfg, apcfg.cfg_version(sys_cfg, cfg), cfg
-        sys_cfg = syscfg.render_system_cfg(cfg, dev.get("baseline_cfg"), creds["username"], creds["hash"])
+        sys_cfg = syscfg.render_system_cfg(self._dot1x_servers(dev, cfg), dev.get("baseline_cfg"),
+                                           creds["username"], creds["hash"])
         return sys_cfg, syscfg.cfg_version(sys_cfg, cfg), cfg
 
     def desired_version(self, dev: dict) -> str | None:

@@ -530,14 +530,24 @@ class SecurityView(ListView):
         vlans = [(None, "none")] + [(int(v), f"{v} {(n or {}).get('name', '')}".strip())
                                     for v, n in sorted(self.m.cfg["vlans"].items(), key=lambda kv: int(kv[0]))]
         on = lambda v: v["enabled"]  # noqa: E731
-        fields = [Field("enabled", "802.1X", d.get("enabled", False), "bool")]
+        own = lambda v: v["enabled"] and not v["profile"]  # noqa: E731
+        try:
+            names = sorted(self.app.call("radius_list"))
+        except Exception:  # noqa: BLE001 -- older service
+            names = []
+        if d.get("profile") and d["profile"] not in names:
+            names.append(d["profile"])
+        profiles = [("", "servers below")] + [(n, n + (" (built-in server)" if n == "local" else "")) for n in names]
+        fields = [Field("enabled", "802.1X", d.get("enabled", False), "bool"),
+                  Field("profile", "RADIUS profile", d.get("profile") or "", "choice", profiles, visible=on,
+                        help="unicli radius; 'local' is UniCLI's own server")]
         for i in (0, 1):
             fields += [
-                heading(f"RADIUS server {i + 1}" + (" (optional)" if i else "")),
-                Field(f"ip{i}", "address", r[i].get("ip", ""), visible=on),
-                Field(f"secret{i}", "shared secret", r[i].get("secret", ""), "secret", visible=on),
-                Field(f"auth{i}", "auth port", str(r[i].get("auth_port", 1812)), "int", visible=on),
-                Field(f"acct{i}", "accounting port", str(r[i].get("acct_port", 1813)), "int", visible=on),
+                Field(None, f"RADIUS server {i + 1}" + (" (optional)" if i else ""), kind="heading", visible=own),
+                Field(f"ip{i}", "address", r[i].get("ip", ""), visible=own),
+                Field(f"secret{i}", "shared secret", r[i].get("secret", ""), "secret", visible=own),
+                Field(f"auth{i}", "auth port", str(r[i].get("auth_port", 1812)), "int", visible=own),
+                Field(f"acct{i}", "accounting port", str(r[i].get("acct_port", 1813)), "int", visible=own),
             ]
         fields += [
             heading("Behaviour"),
@@ -550,11 +560,11 @@ class SecurityView(ListView):
         def apply(c, v):
             servers = []
             for i in (0, 1):
-                if v[f"ip{i}"].strip():
+                if not v["profile"] and v[f"ip{i}"].strip():
                     servers.append({"ip": v[f"ip{i}"].strip(), "secret": v[f"secret{i}"],
                                     "auth_port": int(v[f"auth{i}"] or 1812), "acct_port": int(v[f"acct{i}"] or 1813)})
             c["dot1x"] = {"enabled": v["enabled"], "radius": servers, "guest_vlan": v["guest"],
-                          "dynamic_vlan": v["dynvlan"]}
+                          "dynamic_vlan": v["dynvlan"], **({"profile": v["profile"]} if v["profile"] else {})}
         self.app.overlay = Form("802.1X", fields, lambda v: self.app.update_config("802.1X", lambda c: apply(c, v)),
                                 width=64)
 
@@ -631,6 +641,9 @@ class SecurityView(ListView):
         self.s.put(y, x + 1, state, C.sel if sel else (C.ok if d.get("enabled") else C.dim))
         cy = y + 1
         if d.get("enabled"):
+            if d.get("profile"):
+                self.s.put(cy, 6, f"RADIUS profile {d['profile']}", C.text)
+                cy += 1
             for r in d.get("radius", []):
                 self.s.put(cy, 6, f"RADIUS {r['ip']}  auth {r['auth_port']}  acct {r['acct_port']}", C.text)
                 cy += 1

@@ -128,8 +128,9 @@ def render_system_cfg(cfg: dict, baseline: str | None, ssh_user: str, ssh_hash: 
         for i, r in enumerate(dx["radius"], 1):
             out += [f"switch.radius.auth.{i}.ip={r['ip']}", f"switch.radius.auth.{i}.port={r['auth_port']}",
                     f"switch.radius.auth.{i}.secret={r['secret']}",
-                    f"switch.radius.acct.{i}.ip={r['ip']}", f"switch.radius.acct.{i}.port={r['acct_port']}",
-                    f"switch.radius.acct.{i}.secret={r['secret']}"]
+                    f"switch.radius.acct.{i}.ip={r.get('acct_ip') or r['ip']}",
+                    f"switch.radius.acct.{i}.port={r['acct_port']}",
+                    f"switch.radius.acct.{i}.secret={r.get('acct_secret') or r['secret']}"]
     else:
         out.append("switch.dot1x.status=disabled")
     out += _render_acl(cfg["acl"])

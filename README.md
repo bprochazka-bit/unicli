@@ -101,7 +101,8 @@ unicli lag add usw 1 --ports 2,3 ;  unicli lag list usw ;  unicli lag remove usw
 unicli mirror usw 2 6                                  # copy port 2 (both ways) to port 6
 unicli mirror usw --off
 
-unicli dot1x usw --enable --radius 10.77.0.5,secret=S [--radius ...] [--guest-vlan 30] [--dynamic-vlan on]
+unicli dot1x usw --enable --radius local [--guest-vlan 30] [--dynamic-vlan on]   # a RADIUS profile
+unicli dot1x usw --enable --radius 10.77.0.5,secret=S [--radius ...]               # or servers
 unicli dot1x usw                                       # status and port modes
 unicli dot1x usw --disable
 
@@ -137,6 +138,10 @@ and is delivered the next time the controller runs.
 fallback) and `force_unauthorized` (blocked). Every port is written with
 an explicit mode, because the firmware treats a port without one as
 `auto`, which would lock out the uplink as soon as 802.1X is switched on.
+`--radius PROFILE` uses a RADIUS profile (`unicli radius`): its first two
+authentication servers, each with the accounting server in the same
+place. `local` is UniCLI's [built-in server](#built-in-radius-server),
+which then also answers the switch; a profile in use cannot be removed.
 
 ACLs are global, as on the stock controller: the rules are checked in
 order on every port, and anything that no rule matches is permitted.
@@ -546,6 +551,9 @@ unicli radius user add alice                  # asks for the password
 unicli radius user add bob --vlan 20          # the server puts bob on VLAN 20
 unicli site add 40 corp --subnet 10.40.0.1/24 --ssid corp --security wpa2/wpa3-enterprise \
     --radius local --radius-vlan optional
+unicli radius mac add 00:11:22:33:44:55 --name printer [--vlan 30]   # MAC authentication
+unicli dot1x usw --enable --radius local --dynamic-vlan on
+unicli port usw 5 --dot1x mac_based
 unicli radius server                          # status, clients, recent logins
 unicli radius ca > unicli-radius-ca.pem       # for devices that check the server
 ```
@@ -567,10 +575,25 @@ unicli radius ca > unicli-radius-ca.pem       # for devices that check the serve
   years; the CA 10). `server new-cert` replaces both; `server --cert F
   --key F --ca F` installs your own. Devices either trust the CA
   (`unicli radius ca`) or must be told not to validate the server.
+* Switch ports: users log in with 802.1X (PEAP/TTLS as above) on ports in
+  `auto` or `multi_host` mode (not yet tested with a wired 802.1X
+  client). On `mac_based` ports the switch
+  authenticates the client's MAC address at once (UniFi switches send it
+  as user name and password, `AABBCCDDEEFF`, with PAP): a MAC added with
+  `radius mac add` is accepted, with its VLAN if it has one (and the
+  switch has `--dynamic-vlan on`); any other is rejected and the port
+  stays closed to it. Tested on a USW-Lite-8-PoE (7.6.11) with an access
+  point on the port: accepted, moved to VLAN 20, and rejected once removed.
 * Logins are controller events (`unicli events`): "accepted bob
-  (aa:bb:…) via lab-ap", "rejected eve …: wrong password".
+  (aa:bb:…) via lab-ap", "rejected eve …: wrong password", "accepted MAC
+  00:11:22:33:44:55 (printer) on usw port 5", "rejected MAC … on usw port
+  6: unknown MAC address".
+* A configuration freeradius refuses is checked before it replaces the
+  running one, so a bad change leaves the server running as before (an
+  event says why).
 * `server disable` stops it; not while an SSID uses `local`.
-* Not yet: EAP-TLS (client certificates) and MAC authentication.
+* Not yet: EAP-TLS (client certificates), MAC authentication for Wi-Fi
+  clients, and 802.1X on Omada or Easy Smart switches.
 
 `site add/set/remove` wait until every device has applied the change and
 then print the status; the exit status is 3 if something did not converge.
@@ -743,7 +766,8 @@ disassembling `mcad`/`ubntconf` (MIPS16):
   RADIUS-assigned VLANs; tested with FreeRADIUS and PEAP/MSCHAPv2), VLANs,
   channel, width and power, client isolation. There is no captive portal,
   band steering, MAC authentication or mesh. The built-in RADIUS server
-  (FreeRADIUS 3.2) does PEAP/TTLS with MSCHAPv2, not EAP-TLS.
+  (FreeRADIUS 3.2) does PEAP/TTLS with MSCHAPv2, not EAP-TLS, and MAC
+  authentication for switch ports.
   UniFi gateways are not supported.
 * Link aggregation always uses LACP active mode (the firmware's only
   option). There is one mirror session with one source port.
