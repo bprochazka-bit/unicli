@@ -217,3 +217,91 @@ def server_context(chain: str, key: str) -> ssl.SSLContext:
     ctx.load_cert_chain(chain, key)
     ctx.verify_mode = ssl.CERT_NONE
     return ctx
+
+
+# -- adoption: mutual verification (legacy path) ------------------------------
+# Firmware that sends an empty PRE_CONNECT_INFO (EAP670 1.3.13) proves it
+# knows the AP's local account, and so must the controller: both hash the
+# account with a random key the other side chose. Nothing is encrypted.
+PROTOCOL_VERSION = "2.0.0"      # what the controller writes in its headers
+CIPHER_SHA256, CIPHER_MD5 = 4, 5
+VERIFY_RESULT_ACK = 1048585
+INIT_SYNC_RESULT_ACK = 1048586
+_HEX_UPPER = set("0123456789ABCDEF")
+
+
+def password_hash(password: str, cipher_type: int | None, salt: str | None) -> str:
+    import hashlib
+    if cipher_type in (None, CIPHER_MD5):
+        return hashlib.md5(password.encode()).hexdigest().upper()
+    if cipher_type == CIPHER_SHA256:
+        if not salt or len(salt) < 12 or set(salt) - _HEX_UPPER:
+            raise ECSPError("bad salt for SHA256 verification")
+        return hashlib.sha256(hashlib.md5(password.encode()).digest() + bytes.fromhex(salt)).hexdigest().upper()
+    raise ECSPError(f"unknown cipherType {cipher_type}")
+
+
+def legacy_auth(username: str, pw_hash: str, random_key: str) -> str:
+    import hashlib
+    inner = hashlib.sha256((username + pw_hash).encode()).hexdigest().upper()
+    return hashlib.sha256((inner + random_key).encode()).hexdigest().upper()
+
+
+class Verified:
+    """The outcome of a verification: the AP's MAC, its PRE_CONNECT_INFO and
+    the account it accepted."""
+
+    def __init__(self, mac: str, pre_connect: dict, username: str, password: str):
+        self.mac, self.pre_connect, self.username, self.password = mac, pre_connect, username, password
+
+
+def verify(ch: Channel, accounts: list[tuple[str, str]], dest_ip: str, timeout: float = 15) -> Verified:
+    """Run the controller side of verification on a fresh manage channel,
+    up to VERIFY_RESULT_ACK. accounts: (username, password) candidates for
+    the AP's local account. Changes nothing on the AP: what follows
+    (SYSTEM_NEGOTIATION) is what adopts it."""
+    import hmac
+    import uuid
+    ch.sock.settimeout(timeout)
+    pci = ch.recv()
+    h = pci["header"]
+    if h.get("type") != MessageType.PRE_CONNECT_INFO:
+        raise ECSPError(f"expected PRE_CONNECT_INFO, got {MessageType.name(h.get('type'))}")
+    mac = mac_plain(h.get("mac", ""))
+    body = pci.get("body") or {}
+    if body.get("preVerify") or body.get("pake") or body.get("features") or body.get("secureCap"):
+        raise ECSPError("this AP asks for SPAKE2+ or quick adoption, which UniCLI does not do yet")
+    dev_key = str(uuid.uuid4())
+    ch.send(message(header(MessageType.PRE_CONNECT_INFO_RESPONSE, mac, PROTOCOL_VERSION, seq=h.get("seq")), {
+        "randomKeyForDeviceVerify": dev_key, "destIp": dest_ip, "destPort": MANAGE_PORT,
+        "destDiscPort": DISCOVERY_PORT, "cipherCap": [CIPHER_SHA256, CIPHER_MD5], "encryptCap": 65540,
+        "spakeEnable": 1}))
+    dvi = ch.recv()
+    if dvi["header"].get("type") != MessageType.DEVICE_VERIFY_INFO:
+        raise ECSPError(f"expected DEVICE_VERIFY_INFO, got {MessageType.name(dvi['header'].get('type'))}")
+    b = dvi.get("body") or {}
+    if b.get("shareV") or b.get("encryptType"):
+        raise ECSPError("this AP verifies with SPAKE2+, which UniCLI does not do yet")
+    sys_key, ctype, salt = b.get("randomKeyForSystemVerify") or "", b.get("cipherType"), b.get("salt")
+    if len(sys_key) < 36:
+        raise ECSPError("the AP's random key is too short")
+    got = (b.get("auth") or "").upper()
+    for user, pw in accounts:
+        try:
+            pwh = password_hash(pw, ctype, salt)
+        except ECSPError as e:
+            ch.send(message(header(MessageType.DEVICE_VERIFY_RESPONSE, mac, PROTOCOL_VERSION, error=-25004), {}))
+            raise ECSPError(f"verification refused: {e}") from None
+        if hmac.compare_digest(legacy_auth(user, pwh, dev_key), got):
+            break
+    else:
+        ch.send(message(header(MessageType.DEVICE_VERIFY_RESPONSE, mac, PROTOCOL_VERSION, error=-1), {}))
+        raise ECSPError("the AP's account matches none UniCLI knows (give it with --username/--password)")
+    ch.send(message(header(MessageType.DEVICE_VERIFY_RESPONSE, mac, PROTOCOL_VERSION),
+                    {"auth": legacy_auth(user, pwh, sys_key)}))
+    res = ch.recv()
+    if res["header"].get("type") != MessageType.SYSTEM_VERIFY_RESULT or res["header"].get("error", 0) != 0:
+        raise ECSPError(f"the AP did not accept the controller ({MessageType.name(res['header'].get('type'))}, "
+                        f"error {res['header'].get('error')})")
+    ch.send(message(header(VERIFY_RESULT_ACK, mac, PROTOCOL_VERSION)))
+    return Verified(mac, pci, user, pw)

@@ -2520,3 +2520,76 @@ class ECSPTransportTest(unittest.TestCase):
         raw = b.recv(1000)
         self.assertEqual(raw[4:6], b"\xf0\x03")
         self.assertEqual(json.loads(raw[6:]), msg)
+
+    def test_legacy_auth_vectors(self):
+        # produced by TP-Link's own EcspUtils/CipherUtils (controller 6.4.0.53)
+        from unicli.drivers.omada_eap import ecsp
+        rk = "3f2c1a8e-6b7d-4c9e-a1f0-123456789abc"
+        self.assertEqual(ecsp.legacy_auth("admin", ecsp.password_hash("admin", 5, None), rk),
+                         "3DAE5F3B6E0100B78E27BA58160EBCD2B004F54D0EC8A53BB6B7D0B85090EA06")
+        self.assertEqual(ecsp.legacy_auth("admin", ecsp.password_hash("admin", 4, "0123456789ABCDEF"), rk),
+                         "E6C8C212AF31AD00A8AC7B32578B9496E190D7F770FEBADD0E9502E0850CCFFA")
+        for bad in ("0123456789abcdef", "0123"):
+            with self.assertRaises(ecsp.ECSPError):
+                ecsp.password_hash("admin", 4, bad)
+
+    def _fake_ap(self, sock, user, pw, cipher=4, salt="00112233445566778899AABB", accept=True):
+        """The AP's side, as the EAP670 does it (legacy path)."""
+        import uuid
+        from unicli.drivers.omada_eap import ecsp
+        ap = ecsp.Channel(sock, None)
+        mac = "02:00:00:00:fa:01"
+        ap.send({"header": {"version": "1.3.0", "mac": mac.upper(), "type": 3, "device": "ap", "seq": 0,
+                            "error": 0, "verCap": 3}, "body": {}})
+        r = ap.recv()
+        self.result["pcir"] = r
+        sys_key = str(uuid.uuid4())
+        pwh = ecsp.password_hash(pw, cipher, salt)
+        ap.send({"header": {"version": "1.3.0", "mac": mac.upper(), "type": 1048577, "error": 0},
+                 "body": {"auth": ecsp.legacy_auth(user, pwh, r["body"]["randomKeyForDeviceVerify"]),
+                          "randomKeyForSystemVerify": sys_key, "cipherType": cipher, "salt": salt}})
+        r = ap.recv()
+        self.result["dvr"] = r
+        if r["header"]["error"] != 0:
+            return
+        ok = accept and r["body"]["auth"] == ecsp.legacy_auth(user, pwh, sys_key)
+        self.result["ap_accepted"] = ok
+        ap.send({"header": {"version": "1.3.0", "mac": mac.upper(), "type": 1048579, "error": 0 if ok else -1}})
+        if ok:
+            self.result["ack"] = ap.recv()
+
+    def _run_verify(self, accounts, **kw):
+        import socket
+        import threading
+        from unicli.drivers.omada_eap import ecsp
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        self.result = {}
+        t = threading.Thread(target=self._fake_ap, args=(b,), kwargs=kw, daemon=True)
+        t.start()
+        try:
+            return ecsp.verify(ecsp.Channel(a, None), accounts, "10.0.0.1", timeout=5)
+        finally:
+            t.join(5)
+
+    def test_verify_legacy(self):
+        from unicli.drivers.omada_eap import ecsp
+        v = self._run_verify([("admin", "admin"), ("site", "s3cret!")], user="site", pw="s3cret!")
+        self.assertEqual((v.mac, v.username), ("02:00:00:00:fa:01", "site"))
+        r = self.result["pcir"]
+        self.assertEqual((r["header"]["type"], r["header"]["version"], r["header"]["seq"], r["header"]["mac"]),
+                         (1048576, "2.0.0", 0, "02-00-00-00-FA-01"))
+        self.assertEqual(r["body"]["destIp"], "10.0.0.1")
+        self.assertTrue(self.result["ap_accepted"])
+        self.assertEqual(self.result["ack"]["header"]["type"], 1048585)
+        # MD5 without a salt
+        self.assertEqual(self._run_verify([("admin", "admin")], user="admin", pw="admin", cipher=5,
+                                          salt=None).username, "admin")
+        # an account UniCLI does not know: refused with error -1, nothing more
+        with self.assertRaisesRegex(ecsp.ECSPError, "matches none"):
+            self._run_verify([("admin", "admin")], user="admin", pw="other")
+        self.assertEqual(self.result["dvr"]["header"]["error"], -1)
+        # the AP rejects the controller's proof
+        with self.assertRaisesRegex(ecsp.ECSPError, "did not accept"):
+            self._run_verify([("admin", "admin")], user="admin", pw="admin", accept=False)
