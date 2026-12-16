@@ -3012,6 +3012,30 @@ class OmadaControllerModeTest(unittest.TestCase):
         self.assertEqual(uptime_seconds(12), 12)
         self.assertIsNone(uptime_seconds("soon"))
 
+    def test_avoid_dfs_channels(self):
+        from unicli.errors import APIError
+        from unicli.drivers.omada_eap import ctlconfig
+        self.store.set_setting(f"eap_negotiation:{self.mac}", {"channelInfo": [
+            {"radioId": 0, "channelList": [{"fr": 2412, "vl": 1}]},
+            {"radioId": 1, "channelList": [{"fr": 5180, "vl": 1, "dFlag": 0}, {"fr": 5260, "vl": 5, "dFlag": 4418},
+                                           {"fr": 5745, "vl": 20, "dFlag": 0}]}]})
+        with self.assertRaises(APIError):   # standalone: not here
+            self.ctl.api_omada_radio(self.mac, "5g", dfs=False)
+        self.ctl.api_omada_mode(self.mac, "controller")
+        dev = self.store.get_device(self.mac)
+        before = self.drv.desired_version(dev)
+        self.assertEqual(self.ctl.api_omada_radio(self.mac, "5g", dfs=False)["dfs"], False)
+        self.assertNotEqual(self.drv.desired_version(dev), before)
+        cfg = self.drv.controlled.config(dev, self.store.get_setting(f"eap_negotiation:{self.mac}"))
+        self.assertEqual(cfg["wirelessBasic_5G"]["channelRange"], [5180, 5745])
+        self.assertNotIn("channelRange", cfg["wirelessBasic_2G"])
+        self.ctl.api_omada_radio(self.mac, "5g", dfs=True)
+        cfg = self.drv.controlled.config(dev, {})
+        self.assertNotIn("channelRange", cfg["wirelessBasic_5G"])
+        with self.assertRaises(APIError):
+            self.ctl.api_omada_radio(self.mac, "2g", dfs=False)
+        self.assertEqual(ctlconfig.no_dfs_channels({}, 1), [])
+
     def test_untagged_clients_are_not_vlan1(self):
         from unicli.drivers.omada_eap.controlled import Controlled
         raw = {"ecsp": {"clients": [{"mac": "02-00-00-00-FA-03", "vlan": 0}, {"mac": "02-00-00-00-FA-04", "vlan": 20}]}}

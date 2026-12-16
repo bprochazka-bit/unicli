@@ -615,7 +615,10 @@ the new one, otherwise nothing is resent. Locate, reboot and upgrade work as usu
 locate turns itself off after 10 minutes, and for an upgrade the access
 point downloads the image itself from UniCLI over HTTPS (TCP 8044, a random
 link per upgrade, with the same certificate as the manage port).
-Daylight-saving changes reach the access point without a restart, and
+`unicli omada-radio DEVICE 5g --dfs off` keeps the automatic 5 GHz
+channel off radar-detection (DFS) channels, which otherwise stay silent for
+1-10 minutes after every radio restart (the allowed list comes from the
+access point's own channel report). Daylight-saving changes reach the access point without a restart, and
 `unicli show` counts its Wi-Fi clients per band. `wpa3` personal
 (SAE only) and `--radius-vlan required` have no setting on these access
 points and are refused.

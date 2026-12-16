@@ -1376,6 +1376,18 @@ class Controller:
         drv.changed(d["mac"])
         return r
 
+    def api_omada_radio(self, device: str, band: str, dfs: bool | None = None) -> dict:
+        """Radio options of an Omada access point in controller mode."""
+        d = self.resolve(device)
+        drv = self.driver_for(d)
+        if drv.name != "omada-eap" or d["state"] != "adopted":
+            raise APIError(f"{d['mac']} is not an adopted Omada access point")
+        with self.lock:
+            r = drv.controlled.set_radio(d, band, dfs)
+            self.cond.notify_all()
+        drv.changed(d["mac"])
+        return r
+
     def api_reboot(self, device: str) -> dict:
         return self._queue(device, "reboot")
 

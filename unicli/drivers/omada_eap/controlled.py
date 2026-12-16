@@ -31,6 +31,7 @@ log = logging.getLogger("unicli")
 MODE_KEY = "eap_mode:{}"        # "controller" or absent
 ACCOUNT_KEY = "eap_ctl_account:{}"  # the login UniCLI gives an adopted AP
 NEGOTIATION_KEY = "eap_negotiation:{}"  # the AP's last DEVICE_NEGOTIATION (radios, LAN), for rebuilds
+RADIO_KEY = "eap_radio:{}"              # per-band radio options UniCLI keeps for an AP ({"5g": {"dfs": false}})
 APPLIED_KEY = "eap_applied:{}"          # {version, digest, dst} of the configuration the AP runs
 
 
@@ -149,6 +150,28 @@ class Controlled:
         if self.fw:
             self.fw.stop()
 
+    def radio_settings(self, mac: str) -> dict:
+        return self.store.get_setting(RADIO_KEY.format(mac)) or {}
+
+    def set_radio(self, dev: dict, band: str, dfs: bool | None) -> dict:
+        """Radio options of a controlled AP; the configuration follows."""
+        mac = dev["mac"]
+        if not self.is_controlled(dev):
+            raise APIError("radio options are set in controller mode only (unicli omada-mode)")
+        if band != "5g":
+            raise APIError("only 5g has radar-detection (DFS) channels")
+        r = self.radio_settings(mac)
+        opts = dict(r.get(band) or {})
+        if dfs is not None:
+            if not dfs and not ctlconfig.no_dfs_channels(
+                    self.store.get_setting(NEGOTIATION_KEY.format(mac)) or {}, 1):
+                raise APIError("the access point has reported no channels without radar detection (DFS)")
+            opts["dfs"] = dfs
+        r[band] = opts
+        self.store.set_setting(RADIO_KEY.format(mac), r)
+        self.store.event(mac, "radio", f"{band}: radar-detection (DFS) channels {'allowed' if opts.get('dfs', True) else 'avoided'}")
+        return {"mac": mac, "band": band, "dfs": opts.get("dfs", True)}
+
     # -- commands ------------------------------------------------------------------
     LOCATE_SECONDS = 600   # TP-Link's controller shows an AP as locating for 10 minutes
     UPGRADE_ERRORS = {-1: "the download failed", -2: "the image did not validate",
@@ -230,7 +253,8 @@ class Controlled:
                 raise APIError(f"no RADIUS profile {name!r}")
             return p
         return ctlconfig.full_config(self.ctl.networks(), profile, self.controller_id(),
-                                     self.account(dev["mac"]), negotiation, current=current)
+                                     self.account(dev["mac"]), negotiation, current=current,
+                                     radios=self.radio_settings(dev["mac"]))
 
     def _initial_config(self, sess: ctlserver.Session) -> dict:
         dev = self.store.get_device(sess.mac)

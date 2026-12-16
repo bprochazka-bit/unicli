@@ -261,6 +261,8 @@ class OmadaEAPDriver(PushDriver):
                 for k, v in sorted(self._plan(dev).items())}
         if self.controlled.is_controlled(dev):
             plan["mode"] = "controller"
+            if self.controlled.radio_settings(dev["mac"]):
+                plan["radios"] = self.controlled.radio_settings(dev["mac"])
         return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:16]
 
     def _owned(self, mac: str) -> dict:

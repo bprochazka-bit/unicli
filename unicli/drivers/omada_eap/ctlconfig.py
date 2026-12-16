@@ -259,9 +259,18 @@ def radio_caps(negotiation_body: dict) -> dict[int, dict]:
     return {int(r.get("radioId", i)): r for i, r in enumerate(negotiation_body.get("radioCap") or [])}
 
 
+def no_dfs_channels(negotiation_body: dict, radio_id: int) -> list[int]:
+    """The frequencies (MHz) of a radio that need no radar detection, from the
+    channel list the AP reported (a nonzero dFlag marks a DFS channel)."""
+    for r in negotiation_body.get("channelInfo") or []:
+        if r.get("radioId") == radio_id:
+            return [c["fr"] for c in r.get("channelList") or [] if c.get("fr") and not c.get("dFlag")]
+    return []
+
+
 def full_config(networks: dict, profile, omadac_id: str, account: tuple[str, str],
                 negotiation_body: dict, lan: dict | None = None, now: float | None = None,
-                current: tuple[str, str] | None = None) -> dict:
+                current: tuple[str, str] | None = None, radios: dict | None = None) -> dict:
     """The keys of the first SET_REQUEST: everything the AP runs.
     networks: the site networks ({vid: {"ssids": [...]}}); profile(name) ->
     RADIUS profile or None. current: the AP's login now, when the account
@@ -282,8 +291,15 @@ def full_config(networks: dict, profile, omadac_id: str, account: tuple[str, str
 
     def basic(radio_id: int) -> dict:
         cap = caps.get(radio_id) or {}
-        return {"radioId": radio_id, "radioEnable": True, "chanWidth": 4 if radio_id == 0 else 6,  # 20/40 MHz auto; 80 MHz
-                "channel": 0, "txPower": cap.get("maxPow", 20), "freq": 0}
+        b = {"radioId": radio_id, "radioEnable": True, "chanWidth": 4 if radio_id == 0 else 6,  # 20/40 MHz auto; 80 MHz
+             "channel": 0, "txPower": cap.get("maxPow", 20), "freq": 0}
+        opts = (radios or {}).get("2g" if radio_id == 0 else "5g") or {}
+        if opts.get("dfs") is False:
+            rng = no_dfs_channels(negotiation_body, radio_id)
+            if not rng:
+                raise APIError("the access point reported no channels without radar detection (DFS)")
+            b["channelRange"] = rng   # automatic choice among these only
+        return b
 
     nego = negotiation(omadac_id, account, now, current=current or account)
     cfg = prune({

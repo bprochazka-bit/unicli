@@ -989,6 +989,14 @@ def cmd_login(app: App):
         print(f"{r['mac']} ({r['note']})\nusername: {r['username'] or '(none)'}\npassword: {r['password']}")
 
 
+def cmd_omada_radio(app: App):
+    dfs = None if app.a.dfs is None else app.a.dfs == "on"
+    r = app.be.call("omada_radio", device=app.a.device, band=app.a.band, dfs=dfs)
+    if not app.out(r):
+        print(f"{r['mac']} {r['band']}: radar-detection (DFS) channels {'allowed' if r['dfs'] else 'avoided'}"
+              + ("" if dfs is None else " -- the access point takes it in about a minute (radios restart)"))
+
+
 def cmd_omada_mode(app: App):
     if not app.a.yes:
         raise SystemExit("this resets the access point's own settings: in controller mode it runs only what UniCLI "
@@ -1425,6 +1433,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("omada-mode", cmd_omada_mode, "run an Omada AP in controller or standalone mode")
     p.add_argument("eap_mode", metavar="mode", choices=("controller", "standalone"))
     p.add_argument("--yes", action="store_true", help="confirm: the AP's own settings are reset")
+    p = add("omada-radio", cmd_omada_radio, "radio options of an Omada AP in controller mode")
+    p.add_argument("band", choices=("5g",))
+    p.add_argument("--dfs", choices=("on", "off"),
+                   help="off: the automatic channel avoids radar-detection channels (no 1-10 minute wait after "
+                        "each radio restart)")
     p = add("power-cycle", _simple("power_cycle", "power-cycle"), "power-cycle PoE on a port")
     p.add_argument("port", type=int, help="port number")
     p = add("clear-counters", _simple("clear_counters", "clear-counters"), "reset port counters")
