@@ -238,7 +238,7 @@ def full_config(networks: dict, profile, omadac_id: str, account: tuple[str, str
 
     def basic(radio_id: int) -> dict:
         cap = caps.get(radio_id) or {}
-        return {"radioId": radio_id, "radioEnable": True, "chanWidth": 2 if radio_id == 0 else 6,
+        return {"radioId": radio_id, "radioEnable": True, "chanWidth": 4 if radio_id == 0 else 6,  # 20/40 MHz auto; 80 MHz
                 "channel": 0, "txPower": cap.get("maxPow", 20), "freq": 0}
 
     nego = negotiation(omadac_id, account, now)
