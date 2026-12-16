@@ -124,9 +124,12 @@ def dumps(msg: dict) -> bytes:
 
 def loads(data: bytes) -> dict:
     try:
-        msg = json.loads(data.decode("utf-8"))
+        text = data.decode("utf-8")
+        msg, end = json.JSONDecoder().raw_decode(text)
     except (UnicodeDecodeError, ValueError) as e:
         raise ECSPError(f"not ECSP JSON: {e}") from None
+    if text[end:].strip("\0 \r\n"):
+        raise ECSPError(f"ECSP JSON followed by {len(text) - end} more bytes: {text[end:end + 40]!r}")
     if not isinstance(msg, dict) or not isinstance(msg.get("header"), dict):
         raise ECSPError("ECSP message without a header")
     return msg
@@ -149,10 +152,27 @@ def udp_unpack(datagram: bytes) -> dict:
     return loads(datagram[4:])
 
 
+SERVER_VERCAP = 0b0010   # the protocol versions UniCLI speaks: v2 only (bit n-1 = version n)
+
+
+def negotiated_version(ver_cap: int | None) -> str | None:
+    """The highest protocol version both sides support, as the controller
+    writes it ("2.0.0"); None if there is none. The AP adopts with the
+    version named in the PRE_ADOPT_REQUEST: echoing its own header version
+    ("1.3.0") puts it into the v1 (RSA) handshake."""
+    common = (ver_cap or 0) & SERVER_VERCAP
+    if not common:
+        return None
+    return f"{common.bit_length()}.0.0"
+
+
 def pre_adopt_request(discovery: dict, adopt_port: int = MANAGE_PORT) -> dict:
     """The answer to an AP's DISCOVERY that sends it to our manage port."""
     h = discovery["header"]
-    return message(header(MessageType.PRE_ADOPT_REQUEST, h["mac"], h.get("version"), dest=h.get("dest")),
+    version = negotiated_version(h.get("verCap"))
+    if not version:
+        raise ECSPError(f"the AP speaks no protocol version UniCLI does (verCap {h.get('verCap')})")
+    return message(header(MessageType.PRE_ADOPT_REQUEST, h["mac"], version, dest=h.get("dest")),
                    {"adoptPort": adopt_port})
 
 

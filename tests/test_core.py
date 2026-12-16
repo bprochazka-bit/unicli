@@ -2496,11 +2496,14 @@ class ECSPTransportTest(unittest.TestCase):
         with self.assertRaises(ecsp.ECSPError):
             ecsp.udp_unpack(d[:-1])
         r = ecsp.pre_adopt_request(self.DISCOVERY)
-        self.assertEqual(r, {"header": {"version": "1.3.0", "mac": "02-00-00-00-FA-01", "type": 2, "error": 0,
+        self.assertEqual(r, {"header": {"version": "2.0.0", "mac": "02-00-00-00-FA-01", "type": 2, "error": 0,
                                         "dest": "c21f969b5f03d33d43e04f8f136e7682"},
                              "body": {"adoptPort": 29814}})
         self.assertEqual(list(r["header"]), ["version", "mac", "type", "error", "dest"])  # TP-Link's order
         self.assertEqual((ecsp.ecsp_major("1.3.0"), ecsp.ecsp_major("x 4.0.0"), ecsp.ecsp_major(None)), (1, 4, 1))
+        # the AP adopts with the version named here: never echo its own "1.3.0" (that is v1)
+        self.assertEqual((ecsp.negotiated_version(3), ecsp.negotiated_version(15), ecsp.negotiated_version(1)),
+                         ("2.0.0", "2.0.0", None))
 
     def test_tcp_frames_and_ping(self):
         import socket
@@ -2520,6 +2523,13 @@ class ECSPTransportTest(unittest.TestCase):
         raw = b.recv(1000)
         self.assertEqual(raw[4:6], b"\xf0\x03")
         self.assertEqual(json.loads(raw[6:]), msg)
+
+    def test_nul_padding(self):
+        # the EAP670 pads its JSON with NULs over TLS
+        from unicli.drivers.omada_eap import ecsp
+        self.assertEqual(ecsp.loads(b'{"header":{"type":3}}\x00\x00'), {"header": {"type": 3}})
+        with self.assertRaisesRegex(ecsp.ECSPError, "more bytes"):
+            ecsp.loads(b'{"header":{"type":3}}{"x":1}')
 
     def test_legacy_auth_vectors(self):
         # produced by TP-Link's own EcspUtils/CipherUtils (controller 6.4.0.53)
