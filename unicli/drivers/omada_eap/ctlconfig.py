@@ -158,11 +158,11 @@ def _server(s: dict) -> dict:
 
 
 def ssid_entry(s: dict, vid: int, profile: dict | None, ssid_id: int, index: int, guest: bool = False) -> dict:
-    """One SSID of a site network (on VLAN vid; guest: the network's guest flag) as the AP's SsidC."""
+    """One SSID of a site network (on VLAN vid, 0: untagged; guest: the network's guest flag) as the AP's SsidC."""
     name, sec = s["name"], s.get("security") or "wpa2"
     c: dict[str, Any] = {
         "id": ssid_id, "index": index, "operation": 1, "ssidName": name,
-        "vlanId": 0 if vid == 1 else vid, "ssidBcast": not s.get("hidden"),
+        "vlanId": vid, "ssidBcast": not s.get("hidden"),  # vlanId 0: untagged
         "portal": False, "ssidIsolation": bool(s.get("isolation") or guest), "rateCtl": 0,
         "multiCast": {"multiCastEn": True, "chUtil": 100, "arpCastEn": True, "ipv6CastEn": True, "mode": 1},
         "greEn": False,

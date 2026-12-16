@@ -521,13 +521,23 @@ unicli site remove 99 --ssid test-ssid                   # take one SSID off
 unicli site remove 99         # take the network down everywhere
 ```
 
-VLAN 1 is the untagged LAN. As a site network it carries SSIDs only (no
-subnet, DHCP or guest flag): the router and switches already have it and
-are left as they are, and the access points put its SSIDs on the LAN
-untagged.
+`untagged` is a site network of its own: traffic without an 802.1Q tag,
+whatever VLAN each switch port carries it in natively (it is not "VLAN 1").
+
+* **access points:** its SSIDs go out untagged
+* **router:** the interface that gets the trunk port's untagged traffic,
+  the port's own or the bridge it is a member of (e.g. OPNsense's LAN
+  bridge). `--subnet` must be the address that interface already has:
+  UniCLI checks it and never changes it, since that could cut the router
+  off. `--dhcp` adds a UniCLI range there, and is refused while another
+  DHCP range serves that interface. No firewall rules are added.
+* **switches:** not involved (status n/a)
+
+It cannot be a guest network.
 
 ```
-unicli site add 1 lan --ssid home --security wpa2/wpa3 --passphrase -
+unicli site add untagged lan --ssid home --security wpa2/wpa3 --passphrase -
+unicli site set untagged --subnet 192.168.1.1/24 --dhcp 192.168.1.100-192.168.1.199
 ```
 
 A UniFi access point generates its whole wireless configuration, so it

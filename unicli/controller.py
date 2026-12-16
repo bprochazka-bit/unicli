@@ -463,7 +463,7 @@ class Controller:
         need: dict = {}
         for vid, net in nets.items():
             out = res.setdefault(vid, [])
-            if not net.get("ssids") or vid == "1":  # VLAN 1: untagged, every link carries it
+            if not net.get("ssids") or vid == "0":  # untagged: rides each port's native VLAN, not checked here
                 continue
             for ap in (n for n in nodes if n.role == "ap"):
                 apdev = self.store.get_device(ap.id)
@@ -592,7 +592,7 @@ class Controller:
         their value and ssids are added to (or replace, by name) the
         network's SSIDs."""
         cur = self.networks()
-        key = str(int(vlan))
+        key = str(networks.parse_vid(vlan))
         old = cur.get(key, {})
         new = dict(old) if merge else {}
         if name is not None:
@@ -626,24 +626,24 @@ class Controller:
                                 e.pop(k, None)
                 have[s.get("name")] = e
             new["ssids"] = list(have.values())
-        return self._set_networks({**cur, key: new}, f"VLAN {key} " + ("changed" if old else "added"))
+        return self._set_networks({**cur, key: new}, f"{networks.label(key)} " + ("changed" if old else "added"))
 
     def api_network_remove_ssid(self, vlan: int, ssid: str) -> dict:
         cur = self.networks()
-        key = str(int(vlan))
+        key = str(networks.parse_vid(vlan))
         if key not in cur:
-            raise APIError(f"VLAN {key} is not a site network")
+            raise APIError(f"{networks.label(key)} is not a site network")
         ss = [s for s in cur[key]["ssids"] if s["name"] != ssid]
         if len(ss) == len(cur[key]["ssids"]):
-            raise APIError(f"SSID {ssid!r} is not on VLAN {key}")
-        return self._set_networks({**cur, key: {**cur[key], "ssids": ss}}, f"SSID {ssid} removed from VLAN {key}")
+            raise APIError(f"SSID {ssid!r} is not on {networks.label(key)}")
+        return self._set_networks({**cur, key: {**cur[key], "ssids": ss}}, f"SSID {ssid} removed from {networks.label(key)}")
 
     def api_network_remove(self, vlan: int) -> dict:
         cur = self.networks()
-        key = str(int(vlan))
+        key = str(networks.parse_vid(vlan))
         if key not in cur:
-            raise APIError(f"VLAN {key} is not a site network")
-        return self._set_networks({k: v for k, v in cur.items() if k != key}, f"VLAN {key} removed")
+            raise APIError(f"{networks.label(key)} is not a site network")
+        return self._set_networks({k: v for k, v in cur.items() if k != key}, f"{networks.label(key)} removed")
 
     def _set_networks(self, nets: dict, what: str) -> dict:
         old = self.networks()
@@ -656,9 +656,9 @@ class Controller:
                 continue
             cfg = self.cfg(d)
             for vid, n in nets.items():
-                if vid != "1":  # the untagged LAN: the switch has it, under its own name
+                if vid != "0":  # untagged: not a switch VLAN
                     cfg["vlans"].setdefault(vid, {})["name"] = n["name"]
-            for vid in set(old) - set(nets) - {"1"}:
+            for vid in set(old) - set(nets) - {"0"}:
                 if vid in cfg["vlans"]:
                     for pidx, p in cfg["ports"].items():
                         if p.get("native_vlan") == int(vid):
@@ -1009,9 +1009,9 @@ class Controller:
             if d["state"] != "adopted" or not role:
                 continue
             if role == "switch":
-                states = self._switch_network_state(d, drv, {v: n for v, n in nets.items() if v != "1"})
-                if "1" in nets:
-                    states["1"] = ("n/a", "untagged LAN")
+                states = self._switch_network_state(d, drv, {v: n for v, n in nets.items() if v != "0"})
+                if "0" in nets:
+                    states["0"] = ("n/a", "untagged: each port's native VLAN")
             else:
                 states = drv.network_state(d, nets)
                 ok, why = self._synced(d["mac"])

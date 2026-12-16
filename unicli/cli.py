@@ -326,7 +326,7 @@ def _site_status(app: App, only: str | None = None) -> None:
         return
     for vid, n in st.items():
         mark = "converged" if n["converged"] else "NOT converged"
-        print(f"VLAN {vid} {n['name']}: {mark}")
+        print(f"{'untagged' if vid == '0' else 'VLAN ' + vid} {n['name']}: {mark}")
         table([["", d["role"], d["name"] or d["mac"], d["state"], d["detail"]] for d in n["devices"]],
               ["", "ROLE", "DEVICE", "STATE", "DETAIL"])
         if n.get("paths"):
@@ -667,14 +667,14 @@ def cmd_site(app: App):
                            f"{', MAC auth' if s.get('mac_auth') else ''}"
                            f"{', hidden' if s['hidden'] else ''})"
                            for s in n["ssids"])
-            rows.append([vid, n["name"] + (" (guest)" if n.get("guest") else ""), n["subnet"] or "-", f"{d['start']}-{d['end']}" if d else "-", ss or "-"])
+            rows.append(["untagged" if vid == "0" else vid, n["name"] + (" (guest)" if n.get("guest") else ""), n["subnet"] or "-", f"{d['start']}-{d['end']}" if d else "-", ss or "-"])
         table(rows, ["VLAN", "NAME", "ROUTER", "DHCP", "SSIDS"])
         return
     if a.action == "status":
         _site_status(app, a.vid)
         return
     if a.vid is None:
-        raise APIError("give a VLAN id")
+        raise APIError("give a VLAN id or untagged")
     if a.action == "remove":
         if a.ssid:
             r = app.be.call("network_remove_ssid", vlan=a.vid, ssid=a.ssid)
@@ -682,7 +682,7 @@ def cmd_site(app: App):
             r = app.be.call("network_remove", vlan=a.vid)
     else:
         if a.action == "add" and not a.name:
-            raise APIError("give a name: unicli site add VLAN NAME ...")
+            raise APIError("give a name: unicli site add VLAN|untagged NAME ...")
         dhcp = None
         if a.dhcp is not None:
             if a.dhcp in ("off", "no", "none"):
@@ -970,6 +970,14 @@ def cmd_forget(app: App):
     app.finish(r, "forget")
 
 
+def _vid(v: str) -> int:
+    from .networks import parse_vid
+    try:
+        return parse_vid(v)
+    except APIError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 def cmd_omada_mode(app: App):
     if not app.a.yes:
         raise SystemExit("this resets the access point's own settings: in controller mode it runs only what UniCLI "
@@ -1052,7 +1060,7 @@ def cmd_vlan(app: App):
         table(rows, ["VLAN", "NAME", "UNTAGGED", "TAGGED", "MGMT"])
         return
     if a.vid is None:
-        raise APIError("give a VLAN id")
+        raise APIError("give a VLAN id or untagged")
     r = app.be.call("set_vlan", device=a.device, vlan=a.vid, name=a.name, remove=a.action == "remove")
     _apply(app, r, f"vlan {a.vid}")
 
@@ -1479,7 +1487,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("site", cmd_site, "site-wide VLANs: router interface, switch VLAN and SSIDs at once", dev=False)
     p.add_argument("action", choices=["list", "status", "add", "set", "remove"], help="what to do")
-    p.add_argument("vid", type=int, nargs="?", help="VLAN id 2-4094, or 1 (the untagged LAN) for SSIDs only")
+    p.add_argument("vid", type=_vid, nargs="?", help="VLAN id 2-4094, or untagged")
     p.add_argument("name", nargs="?", help="add/set: network name")
     p.add_argument("--subnet", help="router address and prefix, e.g. 10.20.0.1/24 ('' removes the router part)")
     p.add_argument("--dhcp", help="START-END, on (default range) or off")

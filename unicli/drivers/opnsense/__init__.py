@@ -10,6 +10,12 @@ trunk port (device configuration "trunk", e.g. igc1):
     on a guest network, rules before it that let clients use the router's
     DNS and DHCP and block the router itself and the private networks
     ("unicli guest ... vlan N")
+The untagged network (key "0") lives on the interface that gets the trunk
+port's untagged traffic: the trunk's own interface, or the bridge it is a
+member of.  Its address is only checked (changing it could cut the
+router off); its DHCP range is a dnsmasq range "unicli vlan 0" there,
+refused while a range UniCLI did not make serves that interface.  No
+firewall rules are added for it.
 Objects without the unicli marks are never changed or removed.  Networks
 removed from the site are taken down in reverse order.
 
@@ -167,6 +173,11 @@ class OPNsenseDriver(PushDriver):
             by_dev[dev_] = {"bytes received": v.get("received-bytes"), "bytes transmitted": v.get("sent-bytes"),
                             "packets received": v.get("received-packets"),
                             "packets transmitted": v.get("sent-packets")}
+        try:
+            bridges = [{"bridgeif": b.get("bridgeif"), "members": [m for m in (b.get("members") or "").split(",") if m]}
+                       for b in api.rows("interfaces/bridge_settings/searchItem")]
+        except OPNsenseError:
+            bridges = []
         fdb = None  # bridge MAC tables: the add-on API route or SSH; retried every 10 minutes after a failure
         if time.time() - self._fdb_fail.get(dev["ip"], 0) > 600:
             try:
@@ -189,7 +200,7 @@ class OPNsenseDriver(PushDriver):
                             "tx_packets": int(by_dev.get(r.get("device"), {}).get("packets transmitted", 0)
                                               or 0)}
                            for r in ifaces],
-            "bridge_fdb": fdb,
+            "bridge_fdb": fdb, "bridges": bridges,
             "vlans": [{k: v.get(k) for k in ("uuid", "if", "tag", "vlanif", "descr")} for v in vlans],
             "ranges": ranges, "dhcp_listen": listen,
             "rules": [{k: r.get(k) for k in ("uuid", "description", "enabled", "interface")} for r in rules],
@@ -286,19 +297,40 @@ class OPNsenseDriver(PushDriver):
         return {"name": str(cfg.get("name") or ""), "trunk": trunk}
 
     def _wanted(self, dev: dict) -> tuple[str, dict]:
+        """The trunk port and the tagged site networks with a router part."""
         cfg = self.ctl.cfg(dev)
-        nets = {vid: n for vid, n in self.ctl.networks().items() if n["subnet"]}
+        nets = {vid: n for vid, n in self.ctl.networks().items() if n["subnet"] and vid != "0"}
         return cfg.get("trunk") or "", nets
+
+    def _untagged(self) -> dict | None:
+        """The untagged network, if the router has a part in it."""
+        n = self.ctl.networks().get("0")
+        return n if n and (n.get("subnet") or n.get("dhcp")) else None
+
+    @staticmethod
+    def untagged_if(trunk: str, ifaces: list[dict], bridges: list[dict]) -> dict | None:
+        """The interface row that gets the trunk port's untagged traffic:
+        the trunk's own assigned interface, or the bridge it is a member of."""
+        own = next((r for r in ifaces if r.get("device") == trunk and r.get("identifier")), None)
+        if own:
+            br = next((b for b in bridges if own["identifier"] in b["members"]), None)
+            if br:
+                return next((r for r in ifaces if r.get("device") == br["bridgeif"] and r.get("identifier")), None)
+        return own
 
     def desired_version(self, dev: dict) -> str | None:
         trunk, nets = self._wanted(dev)
         plan = {"trunk": trunk, "nets": {vid: [n["name"], n["subnet"], n["dhcp"]] + (["guest"] if n.get("guest") else [])
                                          for vid, n in nets.items()}}
+        unt = self._untagged()
+        if unt:
+            plan["untagged"] = [unt["subnet"], unt["dhcp"]]
         return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:16]
 
     def apply(self, dev: dict) -> None:
         trunk, nets = self._wanted(dev)
-        if nets and not trunk:
+        unt = self._untagged()
+        if (nets or unt) and not trunk:
             raise OPNsenseError("no trunk port set: unicli config set ROUTER trunk=<port>")
         api = self.api(dev["ip"])
         # 1. VLAN devices
@@ -324,17 +356,42 @@ class OPNsenseDriver(PushDriver):
                 ifname[vid] = row["identifier"]
                 continue
             ifname[vid] = api.assign(vdev[vid], _ifdescr(n["name"]), str(want.ip), want.network.prefixlen)
+        # the untagged network: its interface and address are checked, not changed
+        dnets = dict(nets)
+        if unt:
+            try:
+                bridges = [{"bridgeif": b.get("bridgeif"), "members": (b.get("members") or "").split(",")}
+                           for b in api.rows("interfaces/bridge_settings/searchItem")]
+            except OPNsenseError:
+                bridges = []
+            row = self.untagged_if(trunk, ifaces, bridges)
+            if not row:
+                raise OPNsenseError(f"no interface gets the untagged traffic of {trunk}: assign it (or a bridge "
+                                    f"with it) in OPNsense")
+            have = {str(a.get("ipaddr")) for a in row.get("ipv4") or []}
+            if unt["subnet"] and unt["subnet"] not in have:
+                raise OPNsenseError(f"the untagged network is {unt['subnet']}, but {row['identifier']} has "
+                                    f"{', '.join(sorted(have)) or 'no address'}; UniCLI does not change it")
+            if unt["dhcp"]:
+                other = [r for r in api.rows("dnsmasq/settings/searchRange")
+                         if r.get("interface") == row["identifier"] and not r.get("description", "").startswith(MARK)]
+                if other:
+                    raise OPNsenseError(f"{row['identifier']} already has a DHCP range UniCLI did not make "
+                                        f"({other[0].get('start_addr')}-{other[0].get('end_addr')}); "
+                                        f"remove it or leave dhcp off on the untagged network")
+            ifname["0"] = row["identifier"]
+            dnets["0"] = unt
         # 3. DHCP (dnsmasq)
         dns = api.call("dnsmasq/settings/get")["dnsmasq"]
         listen = [k for k, v in dns["interface"].items() if v.get("selected")]
-        dhcp_ifs = [ifname[vid] for vid, n in nets.items() if n["dhcp"]]
+        dhcp_ifs = [ifname[vid] for vid, n in dnets.items() if n["dhcp"]]
         dirty = False
         if listen and set(dhcp_ifs) - set(listen):
             api.change("dnsmasq/settings/set", {"dnsmasq": {"interface": ",".join(listen + sorted(set(dhcp_ifs)
                                                                                          - set(listen)))}})
             dirty = True
         ranges = [r for r in api.rows("dnsmasq/settings/searchRange") if r.get("description", "").startswith(MARK)]
-        for vid, n in nets.items():
+        for vid, n in dnets.items():
             desc = f"{MARK} vlan {vid}"
             mine = [r for r in ranges if r["description"] == desc]
             body = {"range": {"interface": ifname[vid], "start_addr": (n["dhcp"] or {}).get("start", ""),
@@ -351,7 +408,7 @@ class OPNsenseDriver(PushDriver):
                 api.change(f"dnsmasq/settings/setRange/{mine[0]['uuid']}", body)
                 dirty = True
         for r in ranges:  # networks no longer on the site
-            if r["description"].split()[-1] not in nets:
+            if r["description"].split()[-1] not in dnets:
                 api.change(f"dnsmasq/settings/delRange/{r['uuid']}")
                 dirty = True
         if dirty:
@@ -392,6 +449,25 @@ class OPNsenseDriver(PushDriver):
         if gone:
             api.change("interfaces/vlan_settings/reconfigure")
 
+    def _untagged_state(self, raw: dict, trunk: str, n: dict) -> tuple[str, str]:
+        if not (n.get("subnet") or n.get("dhcp")):
+            return "n/a", "no subnet or DHCP: the router is not involved"
+        if not trunk:
+            return "error", "no trunk port set"
+        row = self.untagged_if(trunk, raw.get("interfaces", []), raw.get("bridges", []))
+        if not row:
+            return "error", f"no interface gets the untagged traffic of {trunk}"
+        have = {str(a.get("ipaddr")) for a in row.get("ipv4") or []}
+        if n["subnet"] and n["subnet"] not in have:
+            return "error", f"{row['identifier']} has {', '.join(sorted(have)) or 'no address'}, not {n['subnet']}"
+        parts = [f"{row['identifier']} ({row.get('device')}) {n['subnet'] or ''}".strip()]
+        if n["dhcp"]:
+            r = next((r for r in raw.get("ranges", []) if r["description"] == f"{MARK} vlan 0"), None)
+            if not r or (r.get("start_addr"), r.get("end_addr")) != (n["dhcp"]["start"], n["dhcp"]["end"]):
+                return "pending", "DHCP range missing or different"
+            parts.append(f"DHCP {n['dhcp']['start']}-{n['dhcp']['end']}")
+        return "ok", ", ".join(parts)
+
     # ------------------------------------------------------------------
     # site network status
     # ------------------------------------------------------------------
@@ -400,6 +476,9 @@ class OPNsenseDriver(PushDriver):
         trunk = self.ctl.cfg(dev).get("trunk") or ""
         out = {}
         for vid, n in nets.items():
+            if vid == "0":
+                out[vid] = self._untagged_state(raw, trunk, n)
+                continue
             if not n["subnet"]:
                 out[vid] = ("n/a", "no subnet: the router is not involved")
                 continue

@@ -248,7 +248,8 @@ class UniFiDriver(Driver):
         passphrase or a RADIUS profile; the AP's configuration is generated
         whole) and its own.  Enterprise SSIDs carry their profile's servers."""
         cfg = cfg if cfg is not None else self.ctl.cfg(dev)
-        out = [{"name": s["name"], "passphrase": s.get("passphrase"), "vlan": int(vid), "bands": s["bands"],
+        out = [{"name": s["name"], "passphrase": s.get("passphrase"), "vlan": int(vid) or 1,  # apcfg: 1 = untagged
+                "bands": s["bands"],
                 "hidden": s.get("hidden", False), "security": s.get("security", "wpa2"),
                 "isolation": s.get("isolation", False) or n.get("guest", False),
                 **({"radius": s["radius"], "radius_vlan": s.get("radius_vlan", "off")} if s.get("radius") else {}),

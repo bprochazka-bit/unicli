@@ -200,7 +200,8 @@ class EasySmartDriver(PushDriver):
                              or "none", "isolation": False, "speed": "auto"}
         vlans = {str(v): {"name": x["name"] or ("default" if v == 1 else f"vlan{v}")} for v, x in vl.items()}
         for vid, n in self.ctl.networks().items():  # site VLANs are known, but on no port yet
-            vlans.setdefault(vid, {"name": n["name"]})
+            if vid != "0":  # untagged: not a VLAN
+                vlans.setdefault(vid, {"name": n["name"]})
         return {"name": dev.get("name") or "switch", "led": True, "management_vlan": 1, "ntp": [],
                 "network": self._network(raw),
                 "syslog": {"host": "", "port": 514}, "stp": {"enabled": False, "version": "rstp", "priority": 32768},

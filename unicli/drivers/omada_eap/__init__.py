@@ -344,7 +344,7 @@ class OmadaEAPDriver(PushDriver):
             key = (v["ssidname"], v["band"])
             vlan, vid = int(v.get("vlan") or 0), int(v.get("vlan_id") or 0)
             if key in plan:
-                vlan, vid = (0, 0) if plan[key]["vid"] == 1 else (1, plan[key]["vid"])
+                vlan, vid = (0, 0) if plan[key]["vid"] == 0 else (1, plan[key]["vid"])
             elif key in moved:
                 vlan, vid = 0, 0
             if (vlan, vid) != (int(v.get("vlan") or 0), int(v.get("vlan_id") or 0)):
@@ -361,7 +361,7 @@ class OmadaEAPDriver(PushDriver):
         vlans = {(v["ssidname"], v["band"]): v for v in c.load("wireless.vlan")}
         for key, want in plan.items():
             v = vlans.get(key)
-            if want["vid"] == 1:
+            if want["vid"] == 0:
                 if not v or v.get("vlan"):
                     raise EAPError(f"SSID {key[0]} ({BAND_NAME[key[1]]}) is still on a VLAN after saving")
                 continue
@@ -420,7 +420,7 @@ class OmadaEAPDriver(PushDriver):
                     v = vlans.get((s["name"], BAND[b]))
                     if v is None:
                         bad.append(f"{s['name']} ({b}) missing")
-                    elif vid == "1" and not v.get("vlan"):
+                    elif vid == "0" and not v.get("vlan"):
                         good.append(f"{s['name']} ({b})")
                     elif not v.get("vlan") or int(v.get("vlan_id") or 0) != int(vid):
                         bad.append(f"{s['name']} ({b}) on VLAN {v.get('vlan_id') if v.get('vlan') else 'none'}")

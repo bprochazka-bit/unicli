@@ -767,6 +767,7 @@ class FakeOPNsense:
         self.listen = ["lan"]
         self.calls = []
         self.fdb = []
+        self.lan_bridge = False   # igc1 (opt1) a member of bridge0 = lan 192.168.1.1/24
 
     def bridge_fdb(self):
         return self.fdb
@@ -776,7 +777,11 @@ class FakeOPNsense:
             return {"rows": [{"device": "igc1", "is_physical": True, "status": "up", "media": "2500Base-T <full-duplex>",
                               "identifier": "opt1", "description": "WLAN", "ipv4": []}] + [
                 {"device": dev, "identifier": n, "ipv4": [{"ipaddr": f"{a['ipaddr']}/{a['subnet']}"}]}
-                for n, a in self.assigned.items() for dev in [a["device"]]]}
+                for n, a in self.assigned.items() for dev in [a["device"]]] + (
+                [{"device": "bridge0", "identifier": "lan", "ipv4": [{"ipaddr": "192.168.1.1/24"}]}]
+                if self.lan_bridge else [])}
+        if path == "interfaces/bridge_settings/searchItem":
+            return {"rows": [{"bridgeif": "bridge0", "members": "opt1,opt2"}] if self.lan_bridge else []}
         if path == "interfaces/vlan_settings/searchItem":
             return {"rows": [dict(v) for v in self.vlans]}
         if path == "dnsmasq/settings/get":
@@ -879,7 +884,7 @@ class SiteNetworkTest(unittest.TestCase):
         from unicli.controller import APIError
         n = networks.validate({"20": {"name": "iot", "subnet": "10.20.0.1/24"}})
         self.assertEqual(n["20"]["dhcp"], {"start": "10.20.0.100", "end": "10.20.0.199"})
-        for bad in ({"1": {"subnet": "10.1.0.1/24"}}, {"20": {"subnet": "10.20.0.0/24"}}, {"20": {"subnet": "10.20.0.1/24"},
+        for bad in ({"1": {}}, {"0": {"guest": True, "subnet": "10.1.0.1/24"}}, {"20": {"subnet": "10.20.0.0/24"}}, {"20": {"subnet": "10.20.0.1/24"},
                     "30": {"subnet": "10.20.0.129/25"}}, {"20": {"ssids": [{"name": "x", "passphrase": "short"}]}},
                     {"20": {"subnet": "10.20.0.1/24", "dhcp": {"start": "10.20.0.1", "end": "10.20.0.9"}}},
                     {"20": {"ssids": [{"name": "a"}]}, "30": {"ssids": [{"name": "a"}]}}):
@@ -888,26 +893,59 @@ class SiteNetworkTest(unittest.TestCase):
         self.assertEqual(networks.public({"5": {"ssids": [{"passphrase": "x"}]}})["5"]["ssids"][0]["passphrase"],
                          "(set)")
 
-    def test_untagged_lan_ssids(self):
-        """VLAN 1: SSIDs on the untagged LAN; router and switches untouched."""
+    def test_untagged_network(self):
+        """The untagged network: SSIDs without a tag, the router's untagged
+        interface (here a bridge with the trunk in it), switches untouched."""
         from unicli.controller import APIError
-        ctl, eap = self.ctl, self.eap
+        ctl, eap, opn = self.ctl, self.eap, self.opn
+        opn.lan_bridge = True
         ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
         eap.vlan[("home", 0)] = 30   # was on a VLAN: comes back off it
         sw_before = ctl.cfg(self.store.get_device(self.SW))["vlans"]
-        ctl.api_network_set(1, ssids=[{"name": "home", "passphrase": "home-pass-1"}])
-        self.assertEqual(ctl.networks()["1"]["name"], "lan")
+        ctl.api_network_set("untagged", "lan", ssids=[{"name": "home", "passphrase": "home-pass-1"}])
+        self.assertEqual(list(ctl.networks()), ["0"])
         self.assertEqual(ctl.cfg(self.store.get_device(self.SW))["vlans"], sw_before)
-        self.assertEqual(self.opn.vlans, [])
+        self.assertEqual((opn.vlans, opn.ranges), ([], []))
         self.assertEqual((eap.vlan[("home", 0)], eap.vlan[("home", 1)]), (0, 0))
-        self.ctl.drivers["omada-eap"]._run(self.ap, False)
-        st = self.status(1)
+        for drv, mac in ((ctl.drivers["omada-eap"], self.ap), (ctl.drivers["opnsense"], self.fw)):
+            drv._run(mac, False)
+        st = self.status(0)
         self.assertEqual((st["switch"][0], st["router"][0], st["ap"][0]), ("n/a", "n/a", "ok"))
-        for bad in ({"subnet": "192.168.1.1/24"}, {"guest": True}):
-            with self.assertRaisesRegex(APIError, "untagged LAN"):
-                ctl.api_network_set(1, **bad)
-        ctl.api_network_remove(1)
+        # DHCP on the untagged traffic: on the bridge the trunk is in, address checked
+        ctl.api_network_set(0, subnet="192.168.1.1/24", dhcp={"start": "192.168.1.100", "end": "192.168.1.199"})
+        self.assertEqual([(r["interface"], r["start_addr"], r["description"]) for r in opn.ranges],
+                         [("lan", "192.168.1.100", "unicli vlan 0")])
+        self.assertEqual((opn.vlans, opn.rules, opn.assigned), ([], [], {}))
+        ctl.drivers["opnsense"]._run(self.fw, False)
+        self.assertEqual(self.status(0)["router"], ("ok", "lan (bridge0) 192.168.1.1/24, DHCP 192.168.1.100-192.168.1.199"))
+        # another address than the router has: refused, not changed
+        ctl.api_network_set(0, subnet="192.168.5.1/24", dhcp={"start": "192.168.5.100", "end": "192.168.5.199"})
+        err = self.store.get_device(self.fw)["provision_error"]
+        self.assertIn("does not change it", err)
+        self.assertEqual(opn.ranges[0]["start_addr"], "192.168.1.100")
+        # a DHCP range UniCLI did not make on that interface: left alone, refused
+        ctl.api_network_set(0, subnet="192.168.1.1/24", dhcp=False)
+        self.assertEqual(opn.ranges, [])
+        opn.ranges.append({"uuid": "theirs", "interface": "lan", "start_addr": "192.168.1.10",
+                           "end_addr": "192.168.1.50", "description": "home"})
+        ctl.api_network_set(0, dhcp={"start": "192.168.1.100", "end": "192.168.1.199"})
+        self.assertIn("did not make", self.store.get_device(self.fw)["provision_error"])
+        self.assertEqual([r["uuid"] for r in opn.ranges], ["theirs"])
+        with self.assertRaisesRegex(APIError, "guest"):
+            ctl.api_network_set(0, guest=True)
+        ctl.api_network_remove("untagged")
         self.assertEqual(ctl.cfg(self.store.get_device(self.SW))["vlans"], sw_before)
+        self.assertEqual([r["uuid"] for r in opn.ranges], ["theirs"])
+
+    def test_untagged_on_unbridged_trunk(self):
+        """Without a bridge the trunk's own interface carries untagged traffic."""
+        from unicli.drivers.opnsense import OPNsenseDriver
+        rows = [{"device": "igc1", "identifier": "opt1", "ipv4": [{"ipaddr": "10.9.0.1/24"}]}]
+        self.assertEqual(OPNsenseDriver.untagged_if("igc1", rows, [])["identifier"], "opt1")
+        self.assertIsNone(OPNsenseDriver.untagged_if("igc2", rows, []))
+        self.ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
+        self.ctl.api_network_set("untagged", "lan", subnet="10.9.0.1/24")
+        self.assertIn("opt1 has no address", self.store.get_device(self.fw)["provision_error"])
 
     def test_converge_and_take_down(self):
         ctl, opn, eap = self.ctl, self.opn, self.eap
@@ -2785,7 +2823,7 @@ class ECSPConfigTest(unittest.TestCase):
 
     def test_securities(self):
         cfg = self.build({
-            "1": {"ssids": [{"name": "home", "security": "wpa2/wpa3", "passphrase": "p" * 8, "bands": ["2g", "5g"]}]},
+            "0": {"ssids": [{"name": "home", "security": "wpa2/wpa3", "passphrase": "p" * 8, "bands": ["2g", "5g"]}]},
             "20": {"ssids": [
                 {"name": "corp", "security": "wpa3-enterprise", "radius": "office", "radius_vlan": "optional",
                  "bands": ["5g"]},
@@ -2825,10 +2863,10 @@ class ECSPConfigTest(unittest.TestCase):
                        ({"name": "x", "security": "wpa2"}, "passphrase"),
                        ({"name": "x", "security": "wpa2-enterprise", "radius": "gone"}, "no RADIUS")):
             with self.assertRaisesRegex(APIError, msg):
-                self.build({"1": {"ssids": [s]}})
+                self.build({"0": {"ssids": [s]}})
         nine = [{"name": f"s{i}", "security": "wpa2", "passphrase": "p" * 8, "bands": ["2g"]} for i in range(9)]
         with self.assertRaisesRegex(APIError, "at most 8"):
-            self.build({"1": {"ssids": nine}})
+            self.build({"0": {"ssids": nine}})
 
     def test_negotiation(self):
         from unicli.drivers.omada_eap import ctlconfig
@@ -2891,7 +2929,7 @@ class OmadaControllerModeTest(unittest.TestCase):
         ctl.api_radius_set("office", auth=[{"ip": "10.0.0.1", "port": 1812, "secret": "rs"}])
         ctl.api_network_set(20, "corp", "10.20.0.1/24", ssids=[
             {"name": "corp", "security": "wpa3-enterprise", "radius": "office", "radius_vlan": "optional"}])
-        ctl.api_network_set(1, ssids=[{"name": "home", "security": "wpa2/wpa3", "passphrase": "home-pass-1"}])
+        ctl.api_network_set("untagged", "lan", ssids=[{"name": "home", "security": "wpa2/wpa3", "passphrase": "home-pass-1"}])
         self.mac = ctl.api_adopt("10.0.0.20", "admin", "pw", driver="omada-eap")["mac"]
 
     def H(self, t, **kw):
@@ -2958,7 +2996,7 @@ class OmadaControllerModeTest(unittest.TestCase):
     def test_no_ssids_no_controller_mode(self):
         from unicli.errors import APIError
         self.ctl.api_network_set(20, ssids=[], merge=False, name="corp", subnet="10.20.0.1/24")
-        self.ctl.api_network_remove(1)
+        self.ctl.api_network_remove("untagged")
         with self.assertRaisesRegex(APIError, "no SSIDs"):
             self.ctl.api_omada_mode(self.mac, "controller")
         self.assertFalse(self.drv.controlled.is_controlled(self.mac))
@@ -2989,7 +3027,7 @@ class OmadaControllerModeTest(unittest.TestCase):
                          ("1.3.13", "controller", 1))
         self.assertEqual(self.drv.clients(dev, [])[0]["vlan"], 20)
         self.assertEqual(self.drv.caps(dev), frozenset())
-        self.assertEqual([self.ctl.api_network_status()[v]["devices"][0]["state"] for v in ("1", "20")], ["ok", "ok"])
+        self.assertEqual([self.ctl.api_network_status()[v]["devices"][0]["state"] for v in ("0", "20")], ["ok", "ok"])
         # a changed site network: the whole configuration again, one version on
         import threading
         t = threading.Thread(target=self.ctl.api_network_set, args=(20,),

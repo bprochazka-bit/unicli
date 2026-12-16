@@ -424,7 +424,8 @@ class RTLPlaygroundDriver(PushDriver):
                              "speed": speed}
         vlans = {str(v): {"name": x[0] or ("default" if v == 1 else f"vlan{v}")} for v, x in st["vlans"].items()}
         for vid, n in self.ctl.networks().items():  # site VLANs are known, but on no port yet
-            vlans.setdefault(str(vid), {"name": n["name"]})
+            if vid != "0":  # untagged: not a VLAN
+                vlans.setdefault(str(vid), {"name": n["name"]})
         inf = raw.get("info", {})
         if inf.get("ip_source") == "static":
             prefix = ipaddress.IPv4Network(f"0.0.0.0/{inf.get('ip_netmask', '255.255.255.0')}").prefixlen

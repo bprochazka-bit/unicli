@@ -32,9 +32,13 @@ client on another VLAN (Tunnel-Private-Group-Id): off (default),
 optional, or required (no VLAN from the server: rejected).  Those VLANs
 must reach the access point, e.g. as site networks.
 
-VLAN 1 is the untagged default network (the LAN): it can be listed only
-to carry SSIDs (no subnet, DHCP or guest flag; the router and the
-switches already have it), e.g. the home Wi-Fi on the LAN.
+Key "0" (UNTAGGED) is the untagged network: frames without an 802.1Q
+tag, whatever VLAN the switch ports carry them in natively.  Its SSIDs go
+out of the access points untagged; on the router it is the interface that
+gets the trunk port's untagged traffic (the port's own interface, or the
+bridge it is a member of): subnet is that interface's address, which
+UniCLI checks but does not change, and dhcp a range UniCLI serves there.
+The switches are not involved, and it cannot be a guest network.
 An SSID without a passphrase must already exist on the access points; it
 keeps its own security settings and is only moved onto the VLAN.
 """
@@ -49,6 +53,21 @@ from . import radius
 from .errors import APIError
 
 BANDS = ("2g", "5g")
+UNTAGGED = 0  # the key of the untagged network
+
+
+def label(vid) -> str:
+    return "untagged" if int(vid) == UNTAGGED else f"VLAN {vid}"
+
+
+def parse_vid(v) -> int:
+    """A network key as people give it: a VLAN id or "untagged"."""
+    if isinstance(v, str) and v.strip().lower() == "untagged":
+        return UNTAGGED
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise APIError(f"{v!r} is not a VLAN id or 'untagged'") from None
 PSK = ("wpa2", "wpa2/wpa3", "wpa3")  # wpa2/wpa3: transition mode
 SECURITY = PSK + radius.ENTERPRISE
 SSID_KEYS = {"name", "passphrase", "bands", "hidden", "security", "isolation", "radius", "radius_vlan", "mac_auth"}
@@ -68,33 +87,33 @@ def validate(nets: dict, profiles: dict | None = None) -> dict:
             vid = int(key)
         except (TypeError, ValueError):
             raise APIError(f"bad VLAN id {key!r}") from None
-        if not 1 <= vid <= 4094:
-            raise APIError(f"VLAN id {vid} out of range 1-4094")
+        if vid != UNTAGGED and not 2 <= vid <= 4094:
+            raise APIError(f"VLAN id {vid} out of range 2-4094 (or untagged)")
         if not isinstance(net, dict):
-            raise APIError(f"VLAN {vid}: expected an object")
-        if vid == 1 and (net.get("subnet") or net.get("dhcp") or net.get("guest")):
-            raise APIError("VLAN 1 is the untagged LAN: it carries only SSIDs (no subnet, DHCP or guest flag)")
+            raise APIError(f"{label(vid)}: expected an object")
+        if vid == UNTAGGED and net.get("guest"):
+            raise APIError("the untagged network cannot be a guest network")
         unknown = set(net) - {"name", "subnet", "dhcp", "ssids", "guest"}
         if unknown:
-            raise APIError(f"VLAN {vid}: unknown settings {', '.join(sorted(unknown))}")
-        name = str(net.get("name") or ("lan" if vid == 1 else f"vlan{vid}"))
+            raise APIError(f"{label(vid)}: unknown settings {', '.join(sorted(unknown))}")
+        name = str(net.get("name") or ("untagged" if vid == UNTAGGED else f"vlan{vid}"))
         if not _NAME_RE.match(name):
-            raise APIError(f"VLAN {vid}: name may use letters, digits, space, _ . - (max 32)")
+            raise APIError(f"{label(vid)}: name may use letters, digits, space, _ . - (max 32)")
         n: dict = {"name": name, "subnet": None, "dhcp": None, "ssids": [], "guest": bool(net.get("guest"))}
         if n["guest"] and not net.get("subnet"):
-            raise APIError(f"VLAN {vid}: a guest network needs a subnet (the router enforces it)")
+            raise APIError(f"{label(vid)}: a guest network needs a subnet (the router enforces it)")
         if net.get("subnet"):
             try:
                 iface = ipaddress.IPv4Interface(net["subnet"])
             except ValueError:
-                raise APIError(f"VLAN {vid}: subnet must be the router address and prefix, "
+                raise APIError(f"{label(vid)}: subnet must be the router address and prefix, "
                                "e.g. 10.20.0.1/24") from None
             if iface.ip in (iface.network.network_address, iface.network.broadcast_address) \
                     or iface.network.prefixlen > 30:
-                raise APIError(f"VLAN {vid}: {iface} is not a usable router address")
+                raise APIError(f"{label(vid)}: {iface} is not a usable router address")
             for other, onet in subnets:
                 if onet.overlaps(iface.network):
-                    raise APIError(f"VLAN {vid}: {iface.network} overlaps VLAN {other}")
+                    raise APIError(f"{label(vid)}: {iface.network} overlaps VLAN {other}")
             subnets.append((vid, iface.network))
             n["subnet"] = str(iface)
             d = net.get("dhcp", True)
@@ -102,29 +121,29 @@ def validate(nets: dict, profiles: dict | None = None) -> dict:
                 d = default_dhcp(iface)
             if d:
                 if not isinstance(d, dict) or set(d) - {"start", "end"}:
-                    raise APIError(f"VLAN {vid}: dhcp must be true, false or {{start, end}}")
+                    raise APIError(f"{label(vid)}: dhcp must be true, false or {{start, end}}")
                 try:
                     lo, hi = ipaddress.IPv4Address(d["start"]), ipaddress.IPv4Address(d["end"])
                 except (KeyError, ValueError):
-                    raise APIError(f"VLAN {vid}: dhcp needs start and end addresses") from None
+                    raise APIError(f"{label(vid)}: dhcp needs start and end addresses") from None
                 if not (lo in iface.network and hi in iface.network and lo <= hi) or iface.ip in (lo, hi) \
                         or lo <= iface.ip <= hi:
-                    raise APIError(f"VLAN {vid}: DHCP range must be inside {iface.network} "
+                    raise APIError(f"{label(vid)}: DHCP range must be inside {iface.network} "
                                    f"and exclude the router address")
                 n["dhcp"] = {"start": str(lo), "end": str(hi)}
         elif net.get("dhcp"):
-            raise APIError(f"VLAN {vid}: DHCP needs a subnet")
+            raise APIError(f"{label(vid)}: DHCP needs a subnet")
         for s in net.get("ssids") or []:
             if not isinstance(s, dict) or set(s) - SSID_KEYS:
-                raise APIError(f"VLAN {vid}: an SSID is {{{', '.join(sorted(SSID_KEYS))}}}")
+                raise APIError(f"{label(vid)}: an SSID is {{{', '.join(sorted(SSID_KEYS))}}}")
             sec = s.get("security") or "wpa2"
             if sec not in SECURITY:
                 raise APIError(f"SSID {s.get('name')}: security is one of {', '.join(SECURITY)}")
             sname = str(s.get("name") or "")
             if not 1 <= len(sname.encode()) <= 32 or any(c in sname for c in "\n\r\t\"\\"):
-                raise APIError(f"VLAN {vid}: SSID name must be 1-32 bytes")
+                raise APIError(f"{label(vid)}: SSID name must be 1-32 bytes")
             if sname in ssid_names:
-                raise APIError(f"SSID {sname!r} is on VLAN {ssid_names[sname]} already")
+                raise APIError(f"SSID {sname!r} is on {label(ssid_names[sname])} already")
             ssid_names[sname] = vid
             prof, rv = radius.check_ssid(s, sname, profiles)
             pw = s.get("passphrase")
