@@ -216,6 +216,10 @@ class UniFiDriver(Driver):
         site = self.ctl.site
         return site.authkey(mac) if site else secrets.token_hex(16)
 
+    def local_login(self, dev: dict) -> dict:
+        c = self.ctl.device_creds()
+        return {"username": c["username"], "password": c["password"], "note": "SSH (every adopted UniFi device)"}
+
     def default_config(self, dev: dict) -> dict:
         if self.is_ap(dev):
             return apcfg.default_config(self.info(dev).get("hostname") or dev.get("model_display") or "ap")

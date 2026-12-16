@@ -978,6 +978,16 @@ def _vid(v: str) -> int:
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
+def cmd_login(app: App):
+    r = app.be.call("login", device=app.a.device)
+    if app.out(r):
+        return
+    if r.get("password") is None:
+        print(f"{r['mac']}: {r['note']}")
+    else:
+        print(f"{r['mac']} ({r['note']})\nusername: {r['username'] or '(none)'}\npassword: {r['password']}")
+
+
 def cmd_omada_mode(app: App):
     if not app.a.yes:
         raise SystemExit("this resets the access point's own settings: in controller mode it runs only what UniCLI "
@@ -1410,6 +1420,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("locate", _simple("locate", "locate"), "flash the device LEDs")
     p.add_argument("--off", action="store_true")
     add("reboot", _simple("reboot", "reboot"), "reboot a device")
+    add("login", cmd_login, "show a device's own login, as UniCLI keeps it")
     p = add("omada-mode", cmd_omada_mode, "run an Omada AP in controller or standalone mode")
     p.add_argument("eap_mode", metavar="mode", choices=("controller", "standalone"))
     p.add_argument("--yes", action="store_true", help="confirm: the AP's own settings are reset")

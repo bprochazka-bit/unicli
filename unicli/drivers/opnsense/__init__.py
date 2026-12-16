@@ -284,6 +284,10 @@ class OPNsenseDriver(PushDriver):
     # ------------------------------------------------------------------
     # configuration
     # ------------------------------------------------------------------
+    def local_login(self, dev: dict) -> dict:
+        raise APIError(f"UniCLI keeps no OPNsense login: it uses the API key in {self.s.opnsense_api_file} "
+                       f"and the SSH key {self.s.opnsense_ssh_key}")
+
     def default_config(self, dev: dict) -> dict:
         return {"name": dev.get("name") or "router", "trunk": ""}
 

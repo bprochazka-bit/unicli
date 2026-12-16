@@ -600,7 +600,9 @@ Only access points switched to controller mode are invited (UDP 29810);
 they connect back over TLS (TCP 29814), prove they know the AP's login
 and check UniCLI's, then take the configuration. **Adoption resets the
 access point's own settings**: from then on it runs only what UniCLI sends,
-and its local login is a random one UniCLI keeps for it. Any change to
+and its local login is a random one UniCLI keeps for it (`unicli login
+DEVICE` shows it; every device's own login is shown the same way, and
+each showing is logged as an event). Any change to
 the site networks or RADIUS profiles sends the whole configuration again
 (radios restart, clients reconnect). Status, clients and their VLANs come
 from the reports the access point sends every few seconds. Locate, reboot

@@ -452,6 +452,12 @@ class RTLPlaygroundDriver(PushDriver):
                 cfg["mirror"] = {"source": src[0], "destination": dst}
         return cfg
 
+    def local_login(self, dev: dict) -> dict:
+        if dev.get("authkey"):
+            return {"username": "", "password": None,
+                    "note": "password login is off; UniCLI signs its requests with the switch's API key"}
+        return {"username": "", "password": self.password(dev), "note": "its web login"}
+
     def default_config(self, dev: dict) -> dict:
         return self.import_config(dev)
 

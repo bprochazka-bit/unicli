@@ -187,6 +187,13 @@ class OmadaEAPDriver(PushDriver):
     # ------------------------------------------------------------------
     # configuration: the SSIDs of the site networks
     # ------------------------------------------------------------------
+    def local_login(self, dev: dict) -> dict:
+        if self.controlled.is_controlled(dev):
+            user, pw = self.controlled.account(dev["mac"])
+            return {"username": user, "password": pw,
+                    "note": "the login UniCLI gave it in controller mode (it takes effect on adoption)"}
+        return super().local_login(dev)
+
     def default_config(self, dev: dict) -> dict:
         return {"name": dev.get("name") or "ap"}
 

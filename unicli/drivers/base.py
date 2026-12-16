@@ -168,6 +168,12 @@ class Driver:
         return []
 
     # -- configuration --------------------------------------------------
+    def local_login(self, dev: dict) -> dict:
+        """The device's own login as UniCLI keeps it: {username, password, note}."""
+        if not dev.get("adopt_pass"):
+            raise APIError("UniCLI keeps no login for this device")
+        return {"username": dev.get("adopt_user") or "", "password": dev["adopt_pass"], "note": "its web login"}
+
     def default_config(self, dev: dict) -> dict:
         inf = self.info(dev)
         return devcfg.default_config(inf.get("hostname") or dev.get("model_display") or dev.get("model") or "",

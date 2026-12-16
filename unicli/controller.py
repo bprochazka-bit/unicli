@@ -1353,6 +1353,16 @@ class Controller:
     def api_locate(self, device: str, on: bool = True) -> dict:
         return self._queue(device, "locate", on=bool(on))
 
+    def api_login(self, device: str) -> dict:
+        """A device's own local login, as UniCLI keeps it (logged as an event)."""
+        d = self.resolve(device)
+        if d["state"] != "adopted":
+            raise APIError(f"{d['mac']} is not adopted")
+        r = self.driver_for(d).local_login(d)
+        with self.lock:
+            self.store.event(d["mac"], "login_shown", "its local login was shown")
+        return {"mac": d["mac"], **r}
+
     def api_omada_mode(self, device: str, mode: str) -> dict:
         """Run an Omada access point in controller or standalone mode (see
         unicli/drivers/omada_eap/controlled.py)."""

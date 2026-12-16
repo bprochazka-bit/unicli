@@ -3002,8 +3002,12 @@ class OmadaControllerModeTest(unittest.TestCase):
         self.assertFalse(self.drv.controlled.is_controlled(self.mac))
 
     def test_controller_mode(self):
+        self.assertEqual(self.ctl.api_login(self.mac)["password"], "pw")        # standalone: its web login
         r = self.ctl.api_omada_mode(self.mac, "controller")
         self.assertEqual(r["mode"], "controller")
+        login = self.ctl.api_login(self.mac)
+        self.assertEqual((login["username"], login["password"]), self.drv.controlled.account(self.mac))
+        self.assertIn("login_shown", [e["kind"] for e in self.store.events(10, self.mac)])
         self.assertEqual(self.announce()["header"]["type"], 2)
         ap = self.connect()
         # UniCLI gives the AP its own login
