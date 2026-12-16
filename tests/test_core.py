@@ -3042,9 +3042,38 @@ class OmadaControllerModeTest(unittest.TestCase):
             dev = self.store.get_device(self.mac)
             return dev["cfgversion"] == self.drv.desired_version(dev) and not dev["provision_error"]
         self.assertTrue(self.wait(in_sync))
-        # and it reports as usual
+        # and it reports as usual; a frame it garbles is skipped, not fatal
+        import struct
+        bad = b'{"header": {"type": 256} "body": {}}'
+        ap.sock.sendall(struct.pack(">I", len(bad)) + bad)
         ap.send({"header": self.H(256, seq=8), "body": {"deviceInfo": {"name": "ap", "firmwareVersion": "1.3.13"}}})
         self.assertEqual(ap.recv()["header"]["type"], 512)
+        ap.close()
+        self.assertTrue(self.wait(lambda: self.mac not in self.srv.sessions))
+        # back again with the version it took: the short answer, nothing resent
+        ap2 = self.verified_channel("admin")
+        ap2.send({"header": self.H(36864, seq=9), "body": {"configVersion": 1}})
+        r = ap2.recv()
+        self.assertEqual((r["header"]["type"], r["header"]["seq"], r["body"]), (40960, 9, {"errorCode": 0, "reset": 1}))
+        self.assertTrue(self.wait(lambda: self.mac in self.srv.sessions and self.srv.sessions[self.mac].configured.is_set()))
+
+    def verified_channel(self, pw):
+        """A connection from the AP through verification (it knows pw)."""
+        import socket
+        import uuid
+        from unicli.drivers.omada_eap import ecsp
+        self.srv._invited.clear()
+        ap = ecsp.Channel(socket.create_connection(("127.0.0.1", self.srv.manage_port), timeout=5), None)
+        self.addCleanup(ap.close)
+        ap.send({"header": self.H(3, seq=0), "body": {}})
+        r = ap.recv()
+        ap.send({"header": self.H(1048577), "body": {
+            "auth": ecsp.legacy_auth("admin", ecsp.password_hash(pw, None, None), r["body"]["randomKeyForDeviceVerify"]),
+            "randomKeyForSystemVerify": str(uuid.uuid4())}})
+        self.assertEqual(ap.recv()["header"]["error"], 0)
+        ap.send({"header": self.H(1048579)})
+        ap.recv()
+        return ap
 
     def answer(self, ap, req, errcode=0):
         ap.send({"header": self.H(8192), "body": {"sequenceId": req["body"]["sequenceId"], "errcode": errcode,

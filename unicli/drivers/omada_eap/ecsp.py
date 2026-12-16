@@ -81,6 +81,15 @@ class ECSPError(Exception):
     pass
 
 
+class BadMessage(ECSPError):
+    """A whole frame arrived but is not a message UniCLI can read: the
+    stream is still in step, so the connection can go on."""
+
+    def __init__(self, msg: str, excerpt: str = ""):
+        super().__init__(msg)
+        self.excerpt = excerpt
+
+
 HEADER_ORDER = ("seq", "version", "verCap", "device", "mac", "type", "error", "compress", "dest",
                 "timestamp", "ip", "seqNum", "last")
 
@@ -126,10 +135,11 @@ def dumps(msg: dict) -> bytes:
 
 def loads(data: bytes) -> dict:
     try:
-        text = data.decode("utf-8")
-        msg, end = json.JSONDecoder().raw_decode(text)
-    except (UnicodeDecodeError, ValueError) as e:
-        raise ECSPError(f"not ECSP JSON: {e}") from None
+        text = data.decode("utf-8", errors="replace")
+        msg, end = json.JSONDecoder(strict=False).raw_decode(text)
+    except ValueError as e:
+        pos = getattr(e, "pos", 0) or 0
+        raise BadMessage(f"not ECSP JSON: {e}", text[max(0, pos - 120):pos + 60]) from None
     if text[end:].strip("\0 \r\n"):
         raise ECSPError(f"ECSP JSON followed by {len(text) - end} more bytes: {text[end:end + 40]!r}")
     if not isinstance(msg, dict) or not isinstance(msg.get("header"), dict):

@@ -49,6 +49,7 @@ class Session:
         self._frags: dict = {}
         self.pending: dict | None = None      # the full configuration being sent
         self.rebuild: dict | None = None      # the AP's REBUILD_REQUEST, if it came back that way
+        self.rebuild_reported = 0             # the configVersion it reported then
         self._seq = 0
         self._waiting: dict[int, list] = {}  # sequenceId -> [event, response]
         self._lock = threading.Lock()
@@ -70,7 +71,9 @@ class Session:
             body = ecsp.body_of(m)
             log.info("%s: rebuild request (configVersion %s; %s)", self.mac, body.get("configVersion"),
                      ", ".join(sorted(body)) or "no body")
-            self.config_version = ecsp.next_config_version(int(body.get("configVersion") or 0))
+            reported = int(body.get("configVersion") or 0)
+            self.rebuild_reported = reported
+            self.config_version = ecsp.next_config_version(reported)
             return
         if m["header"].get("type") != T.DEVICE_NEGOTIATION:
             raise ecsp.ECSPError(f"expected DEVICE_NEGOTIATION, got {T.name(m['header'].get('type'))}")
@@ -127,6 +130,15 @@ class Session:
         seq = req.get("seq")
         try:
             cfg = self.server.build_config(self)
+            if self.server.runs(self, self.rebuild_reported, cfg):
+                # it runs this configuration already: TP-Link's short answer, nothing resent
+                self.config_version = self.rebuild_reported
+                self.ch.send(ecsp.message(self._hdr(T.REBUILD_RESPONSE, seq=seq), {"errorCode": 0, "reset": 1}))
+                log.info("%s: back, configuration %s unchanged", self.mac, self.config_version)
+                self.pending = cfg
+                self.server.on_configured(self)
+                self.configured.set()
+                return
             body = {**cfg, "sequenceId": seq, "configVersion": self.config_version,
                     "errorCode": 0, "reset": 0, "needResult": 1}
             ev = threading.Event()
@@ -162,7 +174,11 @@ class Session:
             threading.Thread(target=self._send_rebuild, daemon=True, name=f"ecsp-rebuild-{self.mac}").start()
         try:
             while True:
-                m = self.ch.recv()
+                try:
+                    m = self.ch.recv()
+                except ecsp.BadMessage as e:
+                    log.warning("%s: skipped a message: %s; around it: %r", self.mac, e, e.excerpt)
+                    continue
                 h = m["header"]
                 t = h.get("type")
                 if t == T.INFORM_REQUEST:
@@ -259,6 +275,7 @@ class ECSPServer:
         self.build_config = build_config            # Session -> keys of the full configuration SET
         self.on_configured = on_configured or (lambda s: None)
         self.load_negotiation = lambda mac: None  # mac -> the AP's last DEVICE_NEGOTIATION body
+        self.runs = lambda sess, version, cfg: False  # does the AP run cfg already, under version?
         self.on_session = on_session or (lambda s: None)
         self.on_inform = on_inform or (lambda s, b: None)
         self.on_close = on_close or (lambda s: None)

@@ -30,6 +30,15 @@ log = logging.getLogger("unicli")
 MODE_KEY = "eap_mode:{}"        # "controller" or absent
 ACCOUNT_KEY = "eap_ctl_account:{}"  # the login UniCLI gives an adopted AP
 NEGOTIATION_KEY = "eap_negotiation:{}"  # the AP's last DEVICE_NEGOTIATION (radios, LAN), for rebuilds
+APPLIED_KEY = "eap_applied:{}"          # {version, digest} of the configuration the AP accepted
+
+
+def digest(cfg: dict) -> str:
+    """A fingerprint of a configuration, without the clock and the login change."""
+    import hashlib
+    import json
+    keep = {k: v for k, v in cfg.items() if k not in ("timeSetting", "dst", "userAccount")}
+    return hashlib.sha256(json.dumps(keep, sort_keys=True).encode()).hexdigest()
 SECRET_WORDS = ("key", "pwd", "password", "psk", "secret")
 
 
@@ -103,6 +112,7 @@ class Controlled:
                 on_configured=self._on_configured, on_close=self._on_close,
                 discovery_port=self.PORTS[0], manage_port=self.PORTS[1])
             self.server.load_negotiation = lambda mac: self.store.get_setting(NEGOTIATION_KEY.format(mac))
+            self.server.runs = self._runs
             self.server.start()
         except (OSError, RuntimeError, ValueError) as e:
             self.server = None
@@ -151,10 +161,16 @@ class Controlled:
                 self.store.event(sess.mac, "provision_failed", sess.config_error)
             else:
                 self._applied[sess.mac] = sess.pending
+                self.store.set_setting(APPLIED_KEY.format(sess.mac),
+                                       {"version": sess.config_version, "digest": digest(sess.pending)})
                 self.store.upsert_device(sess.mac, cfgversion=self.drv.desired_version(dev),
                                          provisioned_at=time.time(), provision_error=None)
                 self.store.event(sess.mac, "provisioned", f"configuration {sess.config_version} in place")
             self.ctl.cond.notify_all()
+
+    def _runs(self, sess: ctlserver.Session, version: int, cfg: dict) -> bool:
+        a = self.store.get_setting(APPLIED_KEY.format(sess.mac)) or {}
+        return bool(version) and a.get("version") == version and a.get("digest") == digest(cfg)
 
     def _on_close(self, sess: ctlserver.Session) -> None:
         self._applied.pop(sess.mac, None)
@@ -173,6 +189,7 @@ class Controlled:
             return
         sess.push_full(cfg)
         self._applied[dev["mac"]] = cfg
+        self.store.set_setting(APPLIED_KEY.format(dev["mac"]), {"version": sess.config_version, "digest": digest(cfg)})
 
     # -- status -------------------------------------------------------------------
     def poll(self, dev: dict) -> tuple[dict, dict]:
