@@ -5,7 +5,7 @@ What the driver manages: hostname, login password, management address
 (DHCP or static) and management VLAN, VLANs with names, untagged/tagged
 members and PVIDs, port names, enable and speed, port isolation, LACP link
 aggregation, one port mirror, STP (on/off, version, bridge priority),
-LLDP, NTP and syslog.  It reads status, 64-bit port counters, the MAC table
+LLDP, jumbo frames, NTP and syslog.  It reads status, 64-bit port counters, the MAC table
 and LLDP neighbours.
 
 How a configuration is applied: the driver renders it as the firmware's
@@ -23,8 +23,10 @@ Lock-out guard: the port that leads to the controller keeps the management
 VLAN as it carries it now.  If UniCLI does not know which port that is, no
 port that is up may change how it carries the management VLAN.
 
-Known limits of the firmware: no PoE, no 802.1X, no ACLs, no SNMP; LAGs
-are always LACP (UniCLI's model); one NTP server.
+Known limits of the firmware: no PoE, no 802.1X, no ACLs, no SNMP; SFP
+ports cannot be switched off or set to a fixed speed; one NTP server.
+LAGs are always LACP (UniCLI's model). Jumbo frames are the firmware's
+default; with them off UniCLI limits every port to 1536-byte frames.
 """
 
 from __future__ import annotations
@@ -43,6 +45,10 @@ from .client import AuthError, RTLPError, RTLPlayground
 
 FACTORY_PASSWORD = "1234"
 IMAGE_SIZE = 524288
+# frame size limits: the firmware's default (and maximum), and UniCLI's
+# limit with jumbo frames off (a VLAN-tagged 1500-byte frame fits)
+MTU_JUMBO = 16383
+MTU_STANDARD = 1536
 
 # speed in Mb/s -> the firmware's speed word
 SPEED_WORD = {10: "10m", 100: "100m", 1000: "1g", 2500: "2g5", 5000: "5g", 10000: "10g"}
@@ -89,7 +95,7 @@ class RTLPlaygroundDriver(PushDriver):
     title = "RTLPlayground switch"
     site_role = "switch"
     capabilities = frozenset({"vlans", "lags", "mirror", "reboot", "reset", "upgrade", "static_ip"})
-    template_keys = ("management_vlan", "ntp", "syslog", "stp", "lldp", "vlans", "lags", "mirror")
+    template_keys = ("management_vlan", "ntp", "syslog", "stp", "lldp", "jumbo", "vlans", "lags", "mirror")
     template_port_keys = ("name", "enabled", "native_vlan", "tagged", "isolation", "speed")
     poe_modes: tuple = ()
     max_lags = 4
@@ -241,7 +247,10 @@ class RTLPlaygroundDriver(PushDriver):
                 "temperature": float(temp.group(1)) if temp else None,
                 "hardware": inf.get("hw_ver"), "pcb": inf.get("pcb_ver"), "firmware_built": inf.get("build_date"),
                 "sfp": inf.get("sfp_slot_0") or None, "address": inf.get("ip_source"),
-                "lldp": bool(self.raw(dev).get("lldp", {}).get("on"))}
+                "lldp_enabled": bool(self.raw(dev).get("lldp", {}).get("on")),
+                # neighbours, in the shape of the UniFi LLDP table
+                "lldp": [{"local_port_idx": n["port"], "chassis_id": n["chassis"], "port_id": n["port_id"],
+                          "system_name": n["name"]} for n in self.lldp(dev)]}
 
     def ports(self, dev: dict) -> list[dict]:
         raw = self.raw(dev)
@@ -329,7 +338,10 @@ class RTLPlaygroundDriver(PushDriver):
         return {"vlans": vlans, "pvid": pvid, "ports": ports, "isolation": isolation, "lags": lags,
                 "mirror": mirror, "stp": (bool(s.get("on")), s.get("type") or "rstp", int(s.get("prio", 8)) * 4096),
                 "lldp": bool(raw.get("lldp", {}).get("on")), "mgmt": int(raw.get("vlanlist", {}).get("mgmt", 1)),
-                "hostname": raw.get("info", {}).get("hostname") or ""}
+                "hostname": raw.get("info", {}).get("hostname") or "",
+                # firmware newer than 4fcf95a reports what the ingress command set
+                "ingress": {int(p["port"]): p["ingress"] for p in raw.get("ports", []) if p.get("ingress")},
+                "mtu": {int(p["port"]): _hex(p["mtu"]) for p in raw.get("ports", []) if p.get("mtu")}}
 
     def import_config(self, dev: dict) -> dict:
         """The switch's current state as a configuration."""
@@ -368,7 +380,7 @@ class RTLPlaygroundDriver(PushDriver):
                "ntp": ntp[-1:], "network": network,
                "syslog": {"host": "" if sl_host in ("", "0.0.0.0") else sl_host, "port": int(sl_port or 514)},
                "stp": {"enabled": on, "version": typ if typ in ("rstp", "stp") else "rstp", "priority": prio},
-               "lldp": st["lldp"], "jumbo": False,
+               "lldp": st["lldp"], "jumbo": any(m > 9000 for m in st["mtu"].values()) if st["mtu"] else True,
                "snmp": {"enabled": False, "community": "public", "location": "", "contact": ""},
                "vlans": vlans, "ports": ports,
                "lags": {str(n): {"ports": sorted(x[1])} for n, x in st["lags"].items()}}
@@ -430,6 +442,7 @@ class RTLPlaygroundDriver(PushDriver):
                 "stp": (bool(stp.get("enabled")), stp.get("version") or "rstp", int(stp.get("priority", 32768))),
                 "lldp": bool(cfg.get("lldp", True)), "mgmt": int(cfg.get("management_vlan", 1)),
                 "hostname": _hostname(cfg.get("name")),
+                "mtu": {p: MTU_JUMBO if cfg.get("jumbo") else MTU_STANDARD for p in nums},
                 "tagged_only": frozenset(p for p in nums
                                          if cfg["ports"].get(str(lead.get(p, p)), {}).get("native_vlan") is None),
                 "ntp": list(cfg.get("ntp") or [])[:1], "syslog": (sl.get("host") or "", int(sl.get("port") or 514)),
@@ -441,6 +454,14 @@ class RTLPlaygroundDriver(PushDriver):
         words = [f"vlan {vid}"] + ([name] if name else [])
         words += [str(p) for p in sorted(untagged)] + [f"{p}t" for p in sorted(tagged)]
         return " ".join(words)
+
+    @staticmethod
+    def _ingress(plan: dict) -> dict:
+        return {p: "t" if p in plan["tagged_only"] else "a" for p in sorted(plan["pvid"])}
+
+    @classmethod
+    def _ingress_cmd(cls, plan: dict) -> str:
+        return "ingress " + " ".join(f"{p}{m}" for p, m in cls._ingress(plan).items())
 
     @staticmethod
     def _speed_cmds(p: int, enabled: bool, speed: str) -> list[str]:
@@ -464,8 +485,8 @@ class RTLPlaygroundDriver(PushDriver):
                 ln.append("dns server " + " ".join(net["dns"][:2]))
         ln += [self._vlan_cmd(v, x) for v, x in sorted(plan["vlans"].items())]
         ln += [f"pvid {p} {v}" for p, v in sorted(plan["pvid"].items())]
-        ln.append("ingress " + " ".join(f"{p}{'t' if p in plan['tagged_only'] else 'a'}"
-                                        for p in sorted(plan["pvid"])))
+        ln.append(self._ingress_cmd(plan))
+        ln += [f"mtu {p} {m}" for p, m in sorted(plan["mtu"].items()) if m != MTU_JUMBO]
         for p, (name, enabled, speed) in sorted(plan["ports"].items()):
             if name:
                 ln.append(f"port {p} name {name}")
@@ -514,8 +535,6 @@ class RTLPlaygroundDriver(PushDriver):
                 raise APIError(f"port {pidx}: speed {sp} is not supported")
         if cfg.get("snmp", {}).get("enabled"):
             raise APIError("RTLPlayground has no SNMP")
-        if cfg.get("jumbo"):
-            raise APIError("UniCLI does not set jumbo frames on RTLPlayground switches yet")
         if cfg.get("led") is False:
             raise APIError("RTLPlayground's LEDs cannot be switched off")
         prio = int((cfg.get("stp") or {}).get("priority", 32768))
@@ -588,6 +607,13 @@ class RTLPlaygroundDriver(PushDriver):
         for p, v in sorted(plan["pvid"].items()):
             if cur["pvid"].get(p) != v:
                 out.append((f"port {p} PVID {cur['pvid'].get(p)} instead of {v}", [f"pvid {p} {v}"]))
+        if cur["ingress"]:
+            wrong = [p for p, m in self._ingress(plan).items() if cur["ingress"].get(p) != m]
+            if wrong:
+                out.append(("ingress filter on port " + ",".join(map(str, wrong)), [self._ingress_cmd(plan)]))
+        for p, m in sorted(plan["mtu"].items()):
+            if cur["mtu"] and cur["mtu"].get(p) != m:
+                out.append((f"port {p} frame size {cur['mtu'].get(p)}", [f"mtu {p} {m}"]))
         for p, (name, enabled, speed) in sorted(plan["ports"].items()):
             cn, ce, cs = cur["ports"].get(p, ("", True, "auto"))
             if cn != name:
@@ -664,8 +690,9 @@ class RTLPlaygroundDriver(PushDriver):
                 c.cmd(line)
                 sent.append(line)
             lines = self.render(plan, pw)
-            # which ports take untagged frames is not readable: always sent
-            c.cmd(next(x for x in lines if x.startswith("ingress ")))
+            if not self.state(raw)["ingress"]:
+                # older firmware does not report the ingress filters: always sent
+                c.cmd(self._ingress_cmd(plan))
             if pw != c.password:
                 c.cmd(f"passwd {pw}")
                 # logins made with the old password end here

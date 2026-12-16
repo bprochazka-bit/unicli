@@ -341,7 +341,9 @@ rtlplayground` (the factory password 1234 is tried; give another with
 `-p`). Adopting imports the switch's state, so the only change is its
 password, which becomes the site's device password. UniCLI sets the
 hostname, management address and VLAN, VLANs, PVIDs, port names, enable
-and speed, isolation, LACP LAGs, one mirror, STP, LLDP, NTP and syslog;
+and speed, isolation, LACP LAGs, one mirror, STP, LLDP, jumbo frames
+(the firmware's default; off limits every port to 1536-byte frames), NTP
+and syslog;
 it reads link state, 64-bit counters, the MAC table and LLDP neighbours
 (so these switches join the topology by themselves). A change is sent as
 the firmware's own console commands, only for what differs, then written
@@ -350,7 +352,10 @@ reboot; if someone changes the switch by hand, UniCLI applies its
 configuration again. `unicli reboot`, `unicli upgrade` (the plain 512 KiB
 `rtlplayground-*.bin` built for the switch's board, checked before sending)
 and `unicli forget` (factory reset) work. Not supported by the firmware:
-PoE, 802.1X, ACLs, SNMP; SFP+ ports stay enabled at automatic speed.
+PoE, 802.1X, ACLs, SNMP; SFP+ ports stay enabled at automatic speed (the
+firmware has no PHY to set for them). Firmware that reports each port's
+ingress filter in `ports.json` lets UniCLI send it only when it differs;
+with older builds it is sent with every change.
 Lock-out guard as for Easy Smart switches, with the management VLAN.
 
 ### Physical topology

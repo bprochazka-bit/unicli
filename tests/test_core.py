@@ -2099,6 +2099,8 @@ class FakeRTLPSwitch:
         self.pvid = {p: 1 for p in range(1, 10)}
         self.ports = {p: {"name": "", "enabled": True, "adv": None} for p in range(1, 10)}
         self.isolation = {p: set(range(0, 10)) for p in range(1, 10)}
+        self.ingress = {p: "a" for p in range(1, 10)}
+        self.mtu = {p: 16383 for p in range(1, 10)}
         self.lags = {}
         self.mirror = None
         self.stp = [False, "rstp", 8]
@@ -2120,8 +2122,13 @@ class FakeRTLPSwitch:
             self.dhcp = True
         elif w[0] == "ip":
             self.dhcp, self.ip = False, w[1]
-        elif w[0] in ("gw", "netmask", "ingress", "ntp", "syslog", "dns"):
+        elif w[0] in ("gw", "netmask", "ntp", "syslog", "dns"):
             pass
+        elif w[0] == "ingress":
+            for x in w[1:]:
+                self.ingress[int(x[:-1])] = x[-1]
+        elif w[0] == "mtu":
+            self.mtu[int(w[1])] = int(w[2])
         elif w[0] == "vlan" and w[2:] == ["d"]:
             self.vlans.pop(int(w[1]), None)
         elif w[0] == "vlan" and w[2:] == ["mgmt"]:
@@ -2177,8 +2184,9 @@ class FakeRTLPSwitch:
         if path == "/ports.json":
             all_adv = ["2.5G", "1G", "100M-FD", "100M-HD", "10M-FD", "10M-HD"]
             return [{"port": p, "name": x["name"], "isSFP": False, "enabled": x["enabled"],
-                     "adv": x["adv"] or all_adv} if p < 9 else
-                    {"port": 9, "name": x["name"], "isSFP": True, "enabled": False}
+                     "adv": x["adv"] or all_adv, "mtu": hex(self.mtu[p]), "ingress": self.ingress[p]} if p < 9 else
+                    {"port": 9, "name": x["name"], "isSFP": True, "enabled": False, "mtu": hex(self.mtu[p]),
+                     "ingress": self.ingress[p]}
                     for p, x in self.ports.items()]
         if path == "/traffic.json":
             return [{"port": p, "link": "1000M" if p in (1, 2) else "DOWN", "txG": "0x10", "txB": "0x0",
@@ -2276,13 +2284,15 @@ class RTLPlaygroundTest(unittest.TestCase):
         site = self.ctl.device_creds()["password"]
         self.assertEqual(self.sw.pw, site)
         self.assertEqual(self.dev()["adopt_pass"], site)
-        self.assertEqual([x for x in self.sw.sent if not x.startswith(("ingress", "passwd"))], [])
+        self.assertEqual([x for x in self.sw.sent if not x.startswith("passwd")], [])
+        self.assertTrue(self.ctl.cfg(self.dev())["jumbo"])
         self.assertTrue(self.ctl.api_device(self.mac)["in_sync"])
         startup = self.sw.startup.split("\n")
         self.assertIn(f"passwd {site}", startup)
         self.assertIn("vlan 1 1 2 3 4 5 6 7 8 9", startup)
         self.assertNotIn("port 9 off", startup)  # the empty SFP cage is not a disabled port
         self.assertEqual(self.drv.lldp(self.dev())[0]["name"], "USW-Lite-8-PoE")
+        self.assertEqual(self.ctl.api_device(self.mac)["lldp"][0]["local_port_idx"], 1)
         self.assertEqual(self.drv.fdb(self.dev())[1], {"02:00:00:00:18:07"})
         p1 = self.drv.ports(self.dev())[0]
         self.assertEqual((p1["up"], p1["speed"], p1["rx_bytes"], p1["tx_packets"], p1["mac_count"]),
@@ -2316,7 +2326,16 @@ class RTLPlaygroundTest(unittest.TestCase):
         # nothing is sent again when nothing changed
         sw.sent.clear()
         self.drv.apply(self.dev())
-        self.assertEqual([x for x in sw.sent if not x.startswith("ingress")], [])
+        self.assertEqual(sw.sent, [])
+        # a port without a native VLAN takes tagged frames only; jumbo frames off
+        cfg["ports"]["5"].update(native_vlan=None, tagged=[20])
+        cfg["jumbo"] = False
+        self.ctl.api_set_config(self.mac, cfg)
+        self.assertEqual((sw.ingress[5], sw.ingress[4]), ("t", "a"))
+        self.assertEqual(set(sw.mtu.values()), {1536})
+        self.assertIn("mtu 1 1536", sw.startup.split("\n"))
+        cfg["ports"]["5"].update(native_vlan=1, tagged="none")
+        cfg["jumbo"] = True
         # removing it all again
         cfg["vlans"].pop("20")
         cfg["ports"]["1"]["tagged"] = "all"
@@ -2367,3 +2386,9 @@ class RTLPlaygroundTest(unittest.TestCase):
         self.store.upsert_device(self.mac, cfgversion=None)
         self.drv._job(self.mac, True)
         self.assertEqual(self.sw.pw, self.ctl.device_creds()["password"])
+
+    def test_forget_factory_resets(self):
+        r = self.ctl.api_forget(self.mac)  # the switch restarts without answering (the fake: an error)
+        self.assertEqual(self.sw.sent[-1], "factory-reset")
+        self.assertEqual(r, {"mac": self.mac, "removed": True, "reset": True})
+        self.assertIsNone(self.store.get_device(self.mac))

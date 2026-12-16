@@ -1397,7 +1397,10 @@ class Controller:
                 self.store.set_setting("pending_templates", pending)
         drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
         if reset and d["state"] == "adopted" and drv and "reset" in drv.caps(d):
-            return self._queue(device, "reset")
+            r = self._queue(device, "reset")
+            if not self.store.get_device(d["mac"]):  # a push driver reset and removed it already
+                return {"mac": d["mac"], "removed": True, "reset": True}
+            return r
         with self.lock:
             self.store.delete_device(d["mac"])
             self.store.event(d["mac"], "forgotten", "removed from controller")

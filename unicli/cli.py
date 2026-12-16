@@ -962,7 +962,7 @@ def cmd_forget(app: App):
     r = app.be.call("forget", device=app.a.device, reset=not app.a.keep_config)
     if r.get("removed"):
         if not app.out({**r, "result": "done"}):
-            print(f"{r['mac']} removed")
+            print(f"{r['mac']} " + ("factory reset and removed" if r.get("reset") else "removed"))
         return
     app.note(f"factory reset queued for {r['mac']}")
     app.finish(r, "forget")
