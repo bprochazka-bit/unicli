@@ -168,6 +168,8 @@ class OmadaEAPDriver(PushDriver):
         plan = {}
         for vid, n in self.ctl.networks().items():
             for s in n["ssids"]:
+                if s.get("radius"):
+                    continue  # WPA-Enterprise: not done by this driver (network_state says so)
                 for b in s["bands"]:
                     plan[(s["name"], BAND[b])] = {"vid": int(vid), "passphrase": s.get("passphrase"),
                                                   "hidden": s.get("hidden", False),
@@ -295,6 +297,9 @@ class OmadaEAPDriver(PushDriver):
             bad, good = [], []
             for s in n["ssids"]:
                 sec = s.get("security", "wpa2")
+                if s.get("radius"):
+                    bad.append(f"{s['name']}: WPA-Enterprise is not supported by the Omada EAP driver yet")
+                    continue
                 if sec == "wpa3":
                     bad.append(f"{s['name']}: the EAP firmware has no WPA3-only mode (use wpa2/wpa3)")
                 if s.get("isolation") and not n.get("guest"):

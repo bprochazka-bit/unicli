@@ -427,6 +427,7 @@ VLAN 2 and up, cannot express):
   SAE with optional management-frame protection, older ones WPA2) or `wpa3`
   (SAE only, protection required). Site network SSIDs take the same
   setting: `unicli site set 20 --ssid home-iot --security wpa2/wpa3`.
+  For WPA-Enterprise see [RADIUS](#radius-wpa-enterprise).
 * `isolation`: keep the SSID's clients from reaching each other, on the
   same band or across bands (always on for a guest network's SSIDs).
 * `width`: channel width in MHz: 20 or 40 on 2.4 GHz; 20, 40, 80 or 160
@@ -490,6 +491,42 @@ pending in `site status`. `--security` and isolation per access point:
 
 UniCLI turns the EAP's guest flag off again only on SSIDs it created or
 turned it on for. A `wpa2` SSID in WPA/WPA2 mode is left as it is.
+
+### RADIUS (WPA-Enterprise)
+
+An enterprise SSID has no passphrase. The access points send each client
+to the servers of a RADIUS profile:
+
+```
+unicli radius add office --auth 10.0.0.5 --auth 10.0.0.6 --acct 10.0.0.5 --secret -
+unicli radius list
+unicli site add 40 corp --subnet 10.40.0.1/24 --ssid corp --security wpa2/wpa3-enterprise --radius office
+unicli site set 40 --ssid corp --radius-vlan optional     # the server may move a client to another VLAN
+unicli radius set office --auth 10.0.0.7 --secret -      # new servers/secret reach every AP using it
+```
+
+* `--security`: `wpa2-enterprise` (802.1X, WPA-EAP), `wpa2/wpa3-enterprise`
+  (WPA-EAP and WPA-EAP-SHA256, management-frame protection optional) or
+  `wpa3-enterprise` (WPA-EAP-SHA256, protection required).
+* `--auth`/`--acct`: up to four servers each, tried in order (ports 1812
+  and 1813 unless given). The APs talk to them from their own management
+  address, so each server needs the APs (or their subnet) as clients with
+  the same secret. The AP's name is sent as NAS-Identifier.
+* `--radius-vlan`: `off` (default) keeps every client on the SSID's VLAN;
+  `optional` puts a client on the VLAN the server returns
+  (`Tunnel-Type = VLAN`, `Tunnel-Medium-Type = IEEE-802`,
+  `Tunnel-Private-Group-Id = 20`); `required` rejects clients the server
+  gives no VLAN. Those VLANs must reach the AP (make them site networks).
+  `unicli clients` shows the VLAN the client actually got.
+* An AP's own SSIDs take `"security"`, `"radius"` and `"radius_vlan"` too.
+* A profile in use cannot be removed. Secrets are stored like SSID
+  passphrases and never listed.
+
+With PEAP or TTLS the VLAN attributes are in the inner reply; the server
+has to copy them to the outer Access-Accept (FreeRADIUS:
+`use_tunneled_reply = yes` in the `peap`/`ttls` sections of `mods-enabled/eap`).
+Omada EAPs do not take enterprise SSIDs from UniCLI yet; `site status`
+reports them as pending there.
 
 `site add/set/remove` wait until every device has applied the change and
 then print the status; the exit status is 3 if something did not converge.
@@ -594,7 +631,16 @@ disassembling `mcad`/`ubntconf` (MIPS16):
   the generator writes `sae_password` and `wpa_key_mgmt=WPA-PSK SAE` or
   `SAE`. Width is `radio.N.ieee_mode` (`11nght20/40`,
   `11naht20/40/80/160`); on 11ax radios the firmware runs these as
-  `11GHE*`/`11AHE*`. Client isolation is `wireless.N.l2_isolation`
+  `11GHE*`/`11AHE*`. WPA-Enterprise is `aaa.N.wpa.key.1.mgmt=WPA-EAP`
+  plus `aaa.N.radius.auth.M.{ip,port,secret,status}` (and `acct`),
+  `aaa.N.dynamic_vlan` (0/1/2) and `aaa.N.nas_identifier`. The generator
+  writes `ieee8021x=1` and the server lines only when key 1 is `WPA-EAP`:
+  WPA3-Enterprise is key 1 `WPA-EAP`, key 2 `WPA-EAP-SHA256`, transition off
+  and PMF required, which comes out as `wpa_key_mgmt=WPA-EAP-SHA256`. With
+  `WPA-EAP-SHA256` as key 1, clients associate and are dropped at once
+  (reason 2). Dynamic VLANs use `vlan_file` `* athX.#` and `vlan_bridge br0.`,
+  so a client on VLAN 20 joins `br0.20` through `athX.20`; the inform's
+  `sta_table` reports it as `vlan_id`. Client isolation is `wireless.N.l2_isolation`
   (the driver's `ap_bridge 0` and `isolation 1`). `ubntconf -c FILE -o DIR` compiles a
   config offline, but it still writes `/etc/passwd` and `/etc/hostapd`
   live.
@@ -641,9 +687,11 @@ disassembling `mcad`/`ubntconf` (MIPS16):
 ## Limitations
 
 * Tested on USW-Lite-8-PoE and U6-Pro (clients: RTL8821CE and MT7921AU).
-  UniFi APs get WPA2/WPA3 personal SSIDs, VLANs, channel, width and
-  power, client isolation. There is no RADIUS (enterprise), captive
-  portal, band steering or mesh. UniFi gateways are not supported.
+  UniFi APs get WPA2/WPA3 personal and enterprise SSIDs (RADIUS, with
+  RADIUS-assigned VLANs; tested with FreeRADIUS and PEAP/MSCHAPv2), VLANs,
+  channel, width and power, client isolation. There is no captive portal,
+  band steering, MAC authentication or mesh, and no built-in RADIUS server.
+  UniFi gateways are not supported.
 * Link aggregation always uses LACP active mode (the firmware's only
   option). There is one mirror session with one source port.
 * 802.1X configuration was verified on the switch, but not with a real

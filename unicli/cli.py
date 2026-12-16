@@ -416,6 +416,53 @@ def cmd_link(app: App):
         print(f"removed the declared link on {r['removed']}")
 
 
+def cmd_radius(app: App):
+    a = app.a
+    if a.action == "list":
+        ps = app.be.call("radius_list")
+        if app.out(ps):
+            return
+        if not ps:
+            print("no RADIUS profiles; add one with: unicli radius add NAME --auth IP[:PORT] --secret -",
+                  file=sys.stderr)
+            return
+        table([[name, ", ".join(f"{s['ip']}:{s['port']}" for s in p["auth"]),
+                ", ".join(f"{s['ip']}:{s['port']}" for s in p["acct"]) or "-"] for name, p in ps.items()],
+              ["PROFILE", "AUTHENTICATION", "ACCOUNTING"])
+        return
+    if not a.name:
+        raise APIError(f"give a profile name: unicli radius {a.action} NAME")
+    if a.action == "remove":
+        r = app.be.call("radius_remove", name=a.name)
+        if not app.out(r):
+            print(f"removed RADIUS profile {a.name}")
+        return
+    if a.action == "add" and not a.auth:
+        raise APIError("give the authentication server: --auth IP[:PORT]")
+    secret = a.secret
+    if (a.auth or a.acct) and not secret:
+        raise APIError("give the shared secret: --secret SECRET, or --secret - to type it")
+    if secret == "-":
+        import getpass
+        secret = getpass.getpass("shared secret: ")
+
+    def servers(lst, port):
+        if lst is None:
+            return None
+        out = []
+        for x in lst:
+            ip, _, p = x.partition(":")
+            out.append({"ip": ip, "port": int(p) if p.isdigit() else port, "secret": secret})
+        return out
+    r = app.be.call("radius_set", name=a.name, auth=servers(a.auth, 1812),
+                    acct=servers(a.acct if a.acct is None or a.acct != ["none"] else [], 1813))
+    if not app.out(r):
+        p = r[a.name]
+        auth = ", ".join(f"{s['ip']}:{s['port']}" for s in p["auth"])
+        acct = ", ".join(f"{s['ip']}:{s['port']}" for s in p["acct"]) or "none"
+        print(f"RADIUS profile {a.name}: authentication {auth}; accounting {acct}")
+
+
 def cmd_site(app: App):
     a = app.a
     if a.action == "list":
@@ -427,6 +474,8 @@ def cmd_site(app: App):
             d = n["dhcp"]
             ss = ", ".join(f"{s['name']}({'+'.join(s['bands'])}"
                            f"{', ' + s['security'] if s.get('security', 'wpa2') != 'wpa2' else ''}"
+                           f"{', radius ' + s['radius'] if s.get('radius') else ''}"
+                           f"{', vlan from radius ' + s['radius_vlan'] if s.get('radius_vlan', 'off') != 'off' else ''}"
                            f"{', hidden' if s['hidden'] else ''})"
                            for s in n["ssids"])
             rows.append([vid, n["name"] + (" (guest)" if n.get("guest") else ""), n["subnet"] or "-", f"{d['start']}-{d['end']}" if d else "-", ss or "-"])
@@ -461,7 +510,7 @@ def cmd_site(app: App):
                 import getpass
                 pw = getpass.getpass(f"passphrase for {a.ssid}: ")
             ssids = [{"name": a.ssid, "passphrase": pw, "bands": a.bands, "hidden": a.hidden or None,
-                      "security": a.security,
+                      "security": a.security, "radius": a.radius, "radius_vlan": a.radius_vlan,
                       "isolation": None if a.isolation is None else a.isolation == "on"}]
         r = app.be.call("network_set", vlan=a.vid, name=a.name, subnet=a.subnet, dhcp=dhcp, ssids=ssids,
                         guest=None if a.guest is None else a.guest == "on")
@@ -1225,8 +1274,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--passphrase", help="passphrase for --ssid ('-' asks); needed to create an SSID")
     p.add_argument("--bands", help="2g,5g (default both)")
     p.add_argument("--hidden", action="store_true", help="do not broadcast the SSID")
-    p.add_argument("--security", choices=("wpa2", "wpa2/wpa3", "wpa3"),
-                   help="SSID security (default wpa2; wpa2/wpa3 is transition mode)")
+    p.add_argument("--security", choices=("wpa2", "wpa2/wpa3", "wpa3", "wpa2-enterprise",
+                                          "wpa2/wpa3-enterprise", "wpa3-enterprise"),
+                   help="SSID security (default wpa2; wpa2/wpa3 is transition mode; "
+                        "the enterprise ones need --radius)")
+    p.add_argument("--radius", help="--ssid: the RADIUS profile of an enterprise SSID (see unicli radius)")
+    p.add_argument("--radius-vlan", choices=("off", "optional", "required"),
+                   help="--ssid: let the RADIUS server assign the client's VLAN (default off)")
+
+    p = add("radius", cmd_radius, "RADIUS server profiles for WPA-Enterprise SSIDs", dev=False)
+    p.add_argument("action", choices=["list", "add", "set", "remove"], help="what to do")
+    p.add_argument("name", nargs="?", help="profile name")
+    p.add_argument("--auth", action="append", metavar="IP[:PORT]",
+                   help="authentication server (port 1812 by default); repeat for more, tried in order")
+    p.add_argument("--acct", action="append", metavar="IP[:PORT]",
+                   help="accounting server (port 1813 by default); repeat for more; 'none' removes them")
+    p.add_argument("--secret", help="the shared secret of the servers given ('-' asks)")
 
     add("topology", cmd_topology, "physical links between devices, found or declared", dev=False,
         aliases=["topo"])

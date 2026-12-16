@@ -849,6 +849,12 @@ class SiteNetworkTest(unittest.TestCase):
         st = self.status(50)["ap"]
         self.assertEqual(st[0], "pending")
         self.assertIn("no WPA3-only mode", st[1])
+        # WPA-Enterprise: reported, nothing created
+        ctl.api_radius_set("corp", auth=[{"ip": "10.0.0.5", "secret": "s3cret"}])
+        ctl.api_network_set(51, "corp", "10.51.0.1/24", ssids=[{"name": "corp", "security": "wpa2-enterprise",
+                                                                 "radius": "corp"}])
+        self.assertFalse([x for r in (0, 1) for x in eap.rows[r] if x["ssidname"] == "corp"])
+        self.assertIn("not supported by the Omada EAP driver", self.status(51)["ap"][1])
 
     def test_guest_network(self):
         from unicli.controller import APIError
@@ -1461,7 +1467,8 @@ class UniFiAPTest(unittest.TestCase):
                 "default": cfgversion == "?", "radio_table": self.RADIOS, "if_table": [{"name": "eth0"}],
                 "vap_table": [{"essid": e, "radio": r, "radio_name": "wifi0" if r == "ng" else "wifi1",
                                "usage": "user", "up": True, "num_sta": 0,
-                               "sta_table": [{"mac": "AA:00:00:00:00:01", "ip": "10.20.0.50"}] if e == "lab-iot" else []}
+                               "sta_table": [{"mac": "AA:00:00:00:00:01", "ip": "10.20.0.50"}] if e == "lab-iot" else
+                               [{"mac": "AA:00:00:00:00:02", "vlan_id": 30}] if e == "corp" else []}
                               for e, r in vaps]}
 
     def inform(self, key: bytes, **kw):
@@ -1538,6 +1545,78 @@ class UniFiAPTest(unittest.TestCase):
         self.assertFalse(any(l.startswith(("wireless.1.", "aaa.1.")) for l in empty))
         with self.assertRaises(Exception):
             apcfg.render(cfg, self.base, radios, [dict(ssids[0], name=f"s{i}") for i in range(9)], "a", "h")
+
+    def _adopted(self):
+        self.inform(inform.DEFAULT_KEY)
+        self.store.upsert_device(self.MAC, state="adopting", authkey="11" * 16, baseline_cfg=self.base)
+        self.inform(inform.DEFAULT_KEY)
+        self.inform(bytes.fromhex("11" * 16))
+        return self.store.get_device(self.MAC)
+
+    def test_enterprise(self):
+        from unicli.controller import APIError
+        drv, store, ctl = self.drv, self.store, self.ctl
+        dev = self._adopted()
+        with self.assertRaises(APIError):  # no such profile yet
+            ctl.api_network_set(20, "corp", ssids=[{"name": "corp", "security": "wpa2-enterprise", "radius": "lab"}])
+        with self.assertRaises(APIError):  # profile needs an auth server
+            ctl.api_radius_set("lab", auth=[])
+        ctl.api_radius_set("lab", auth=[{"ip": "10.0.0.5", "secret": "s3cret"},
+                                        {"ip": "10.0.0.6", "port": 1645, "secret": "s3cret"}],
+                           acct=[{"ip": "10.0.0.5", "secret": "s3cret"}])
+        self.assertEqual(ctl.api_radius_list()["lab"]["auth"][0], {"ip": "10.0.0.5", "port": 1812, "secret": "(set)"})
+        with self.assertRaises(APIError):  # enterprise has no passphrase
+            ctl.api_network_set(20, "corp", ssids=[{"name": "corp", "security": "wpa2-enterprise", "radius": "lab",
+                                                    "passphrase": "longenough"}])
+        with self.assertRaises(APIError):  # and a PSK SSID no RADIUS profile
+            ctl.api_network_set(20, "corp", ssids=[{"name": "corp", "radius": "lab", "passphrase": "longenough"}])
+        ctl.api_network_set(20, "corp", ssids=[{"name": "corp", "security": "wpa2-enterprise", "radius": "lab",
+                                                "radius_vlan": "optional"}])
+        sc = drv.render(store.get_device(self.MAC))[0]
+        for line in ("aaa.1.ssid=corp", "aaa.1.wpa.key.1.mgmt=WPA-EAP", "aaa.1.radius.auth.1.ip=10.0.0.5",
+                     "aaa.1.radius.auth.1.port=1812", "aaa.1.radius.auth.1.secret=s3cret",
+                     "aaa.1.radius.auth.2.port=1645", "aaa.1.radius.acct.1.port=1813", "aaa.1.dynamic_vlan=1",
+                     "aaa.1.nas_identifier=U6-Pro", "aaa.1.br.devname=br0.20"):
+            self.assertIn(line, sc)
+        self.assertNotIn("aaa.1.wpa.psk", sc)
+        self.assertEqual(drv.network_state(store.get_device(self.MAC), ctl.networks())["20"][0], "pending")
+        self.inform(bytes.fromhex("11" * 16), cfgversion="x", vaps=[("corp", "ng"), ("corp", "na")])
+        self.assertEqual(drv.network_state(store.get_device(self.MAC), ctl.networks())["20"][0], "ok")
+        self.assertEqual({c["vlan"] for c in drv.clients(store.get_device(self.MAC), [])}, {30})  # from RADIUS
+        # WPA3-Enterprise: SHA-256 key management, PMF required; transition offers both
+        ctl.api_network_set(20, ssids=[{"name": "corp", "security": "wpa3-enterprise"}])
+        sc = drv.render(store.get_device(self.MAC))[0]
+        self.assertIn("aaa.1.wpa.key.1.mgmt=WPA-EAP", sc)  # key 1 must be WPA-EAP (firmware)
+        self.assertIn("aaa.1.wpa.key.2.mgmt=WPA-EAP-SHA256", sc)
+        self.assertIn("aaa.1.wpa3.transition=disabled", sc)
+        self.assertIn("aaa.1.pmf.mode=2", sc)
+        self.assertIn("aaa.1.dynamic_vlan=1", sc)  # kept through the change
+        ctl.api_network_set(20, ssids=[{"name": "corp", "security": "wpa2/wpa3-enterprise"}])
+        sc = drv.render(store.get_device(self.MAC))[0]
+        self.assertIn("aaa.1.wpa.key.2.mgmt=WPA-EAP-SHA256", sc)
+        self.assertIn("aaa.1.pmf.mode=1", sc)
+        # a new secret reaches the AP's configuration
+        v1 = drv.desired_version(store.get_device(self.MAC))
+        ctl.api_radius_set("lab", auth=[{"ip": "10.0.0.5", "secret": "other"}])
+        self.assertNotEqual(drv.desired_version(store.get_device(self.MAC)), v1)
+        self.assertEqual(len(ctl.radius_profiles()["lab"]["acct"]), 1)  # kept: not given
+        # a profile in use cannot go; back to PSK drops the RADIUS settings
+        with self.assertRaises(APIError):
+            ctl.api_radius_remove("lab")
+        ctl.api_network_set(20, ssids=[{"name": "corp", "security": "wpa2", "passphrase": "longenough"}])
+        self.assertNotIn("radius", ctl.networks()["20"]["ssids"][0])
+        # the AP's own enterprise SSID
+        with self.assertRaises(APIError):
+            ctl.api_set_config(self.MAC, {**ctl.cfg(dev), "ssids": [
+                {"name": "own", "security": "wpa3-enterprise", "radius": "nope"}]})
+        ctl.api_set_config(self.MAC, {**ctl.cfg(dev), "ssids": [
+            {"name": "own", "security": "wpa3-enterprise", "radius": "lab"}]})
+        with self.assertRaises(APIError):
+            ctl.api_radius_remove("lab")
+        self.assertIn("aaa.2.radius.auth.1.secret=other", drv.render(store.get_device(self.MAC))[0])
+        ctl.api_set_config(self.MAC, {**ctl.cfg(dev), "ssids": []})
+        ctl.api_radius_remove("lab")
+        self.assertEqual(ctl.api_radius_list(), {})
 
     def test_adopt_and_provision(self):
         drv, store, ctl = self.drv, self.store, self.ctl

@@ -18,7 +18,7 @@ import shutil
 import threading
 import time
 
-from . import devcfg, drivers, networks, sitekey, sshutil, templates, topology
+from . import devcfg, drivers, networks, radius, sitekey, sshutil, templates, topology
 from .drivers.base import ACTIONS, Driver
 from .errors import APIError
 from .settings import Settings
@@ -112,6 +112,10 @@ class Controller:
     def networks(self) -> dict:
         """The site networks (see unicli/networks.py)."""
         return self.store.get_setting("networks") or {}
+
+    def radius_profiles(self) -> dict:
+        """RADIUS server profiles (see unicli/radius.py), with secrets."""
+        return self.store.get_setting("radius") or {}
 
     def desired_version(self, dev: dict) -> str | None:
         if dev["state"] != "adopted":
@@ -586,7 +590,13 @@ class Controller:
             have = {s["name"]: s for s in (new.get("ssids") or [])} if merge else {}
             for s in ssids:
                 prev = have.get(s.get("name"), {})
-                have[s.get("name")] = {**prev, **{k: v for k, v in s.items() if v is not None}}
+                e = {**prev, **{k: v for k, v in s.items() if v is not None}}
+                if s.get("security"):  # a change of kind drops the other kind's settings
+                    drop = ("radius", "radius_vlan") if e["security"] not in radius.ENTERPRISE else ("passphrase",)
+                    for k in drop:
+                        if k not in s or s[k] is None:
+                            e.pop(k, None)
+                have[s.get("name")] = e
             new["ssids"] = list(have.values())
         return self._set_networks({**cur, key: new}, f"VLAN {key} " + ("changed" if old else "added"))
 
@@ -609,7 +619,7 @@ class Controller:
 
     def _set_networks(self, nets: dict, what: str) -> dict:
         old = self.networks()
-        nets = networks.validate(nets)
+        nets = networks.validate(nets, self.radius_profiles())
         # switches: the VLAN in each adopted switch's configuration
         plans = []
         for d in self.store.devices():
@@ -648,6 +658,57 @@ class Controller:
             if d["state"] == "adopted" and drv and drv.role(d):
                 drv.changed(d["mac"])
         return {"networks": networks.public(nets)}
+
+    # -- RADIUS profiles ---------------------------------------------------
+    def api_radius_list(self) -> dict:
+        return radius.public(self.radius_profiles())
+
+    def _radius_users(self, name: str) -> list[str]:
+        """What uses RADIUS profile name: site SSIDs and devices' own SSIDs."""
+        out = [f"SSID {s['name']} (VLAN {vid})" for vid, n in self.networks().items()
+               for s in n["ssids"] if s.get("radius") == name]
+        for d in self.store.devices():
+            if d.get("desired_cfg"):
+                for s in json.loads(d["desired_cfg"]).get("ssids") or []:
+                    if isinstance(s, dict) and s.get("radius") == name:
+                        out.append(f"SSID {s.get('name')} on {d['name'] or d['mac']}")
+        return out
+
+    def api_radius_set(self, name: str, auth: list | None = None, acct: list | None = None) -> dict:
+        """Add or replace a RADIUS profile.  auth/acct: [{ip, port, secret}]
+        or "IP[:PORT]" strings with the secret given per server; a list not
+        given keeps its servers (secrets included)."""
+        cur = self.radius_profiles()
+        old = cur.get(name) or {}
+        new = {"auth": auth if auth is not None else old.get("auth") or [],
+               "acct": acct if acct is not None else old.get("acct") or []}
+        profiles = radius.validate({**cur, name: new})
+        with self.lock:
+            self.store.set_setting("radius", profiles)
+            self.store.event(None, "network", f"RADIUS profile {name} {'changed' if old else 'added'}")
+            self.cond.notify_all()
+        if old and self._radius_users(name):
+            self._resync_aps()
+        return radius.public(profiles)
+
+    def api_radius_remove(self, name: str) -> dict:
+        cur = self.radius_profiles()
+        if name not in cur:
+            raise APIError(f"no RADIUS profile {name!r}")
+        users = self._radius_users(name)
+        if users:
+            raise APIError(f"RADIUS profile {name} is in use: {', '.join(users)}")
+        profiles = {k: v for k, v in cur.items() if k != name}
+        with self.lock:
+            self.store.set_setting("radius", profiles)
+            self.store.event(None, "network", f"RADIUS profile {name} removed")
+        return radius.public(profiles)
+
+    def _resync_aps(self) -> None:
+        for d in self.store.devices():
+            drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+            if d["state"] == "adopted" and drv and drv.role(d) == "ap":
+                drv.changed(d["mac"])
 
     def api_network_status(self) -> dict:
         """Per site network, each adopted device's part of it."""

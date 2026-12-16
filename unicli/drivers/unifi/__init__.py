@@ -193,8 +193,9 @@ class UniFiDriver(Driver):
         if not self.is_ap(dev):
             return super().clients(dev, ports)
         vlan = {s["name"]: s["vlan"] for s in self._ssids(dev)}
+        # vlan_id: a VLAN the RADIUS server assigned (dynamic VLAN)
         return [{"mac": str(c.get("mac") or "").lower(), "ip": c.get("ip") if c.get("ip") != "0.0.0.0" else None,
-                 "port": None, "vlan": vlan.get(v.get("essid"), 1)}
+                 "port": None, "vlan": int(c.get("vlan_id") or 0) or vlan.get(v.get("essid"), 1)}
                 for v in self.raw(dev).get("vap_table") or [] for c in v.get("sta_table") or [] if c.get("mac")]
 
     def fdb(self, dev: dict) -> dict[int, set[str]] | None:
@@ -230,21 +231,31 @@ class UniFiDriver(Driver):
         if cfg["network"].get("mode") == "static" and "static_ip" not in self.caps(dev):
             raise ConfigError("this device does not support a static address")
         site = {s["name"]: vid for vid, n in self.ctl.networks().items() for s in n["ssids"]}
+        profiles = self.ctl.radius_profiles()
         for s in cfg["ssids"]:
+            if s.get("radius") and s["radius"] not in profiles:
+                raise ConfigError(f"SSID {s['name']}: no RADIUS profile {s['radius']!r} (see unicli radius)")
             if s["name"] in site:
                 raise ConfigError(f"SSID {s['name']!r} already comes from site network VLAN {site[s['name']]}")
         return cfg
 
     def _ssids(self, dev: dict, cfg: dict | None = None) -> list[dict]:
         """Every SSID the AP serves: the site networks' (those with a
-        passphrase; the AP's configuration is generated whole) and its own."""
+        passphrase or a RADIUS profile; the AP's configuration is generated
+        whole) and its own.  Enterprise SSIDs carry their profile's servers."""
         cfg = cfg if cfg is not None else self.ctl.cfg(dev)
-        out = [{"name": s["name"], "passphrase": s["passphrase"], "vlan": int(vid), "bands": s["bands"],
+        out = [{"name": s["name"], "passphrase": s.get("passphrase"), "vlan": int(vid), "bands": s["bands"],
                 "hidden": s.get("hidden", False), "security": s.get("security", "wpa2"),
-                "isolation": s.get("isolation", False) or n.get("guest", False)}
+                "isolation": s.get("isolation", False) or n.get("guest", False),
+                **({"radius": s["radius"], "radius_vlan": s.get("radius_vlan", "off")} if s.get("radius") else {})}
                for vid, n in self.ctl.networks().items() if apcfg.serves(cfg, vid)
-               for s in n["ssids"] if s.get("passphrase")]
-        return out + list(cfg.get("ssids") or [])
+               for s in n["ssids"] if s.get("passphrase") or s.get("radius")]
+        out += [dict(s) for s in cfg.get("ssids") or []]
+        profiles = self.ctl.radius_profiles()
+        for s in out:
+            if s.get("radius"):
+                s["servers"] = profiles.get(s["radius"])
+        return out
 
     def render(self, dev: dict) -> tuple[str, str, dict]:
         cfg = self.ctl.cfg(dev)
@@ -289,7 +300,7 @@ class UniFiDriver(Driver):
                 continue
             bad, good = [], []
             for s in n["ssids"]:
-                if not s.get("passphrase"):
+                if not s.get("passphrase") and not s.get("radius"):
                     bad.append(f"{s['name']} has no passphrase (UniFi APs need one)")
                     continue
                 for b in s["bands"]:

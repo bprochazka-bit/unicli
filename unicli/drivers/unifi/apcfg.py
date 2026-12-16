@@ -17,8 +17,10 @@ site networks (unicli/networks.py), each on its network's VLAN::
 Extra SSIDs are {"name", "passphrase", "vlan", "bands", "hidden",
 "security", "isolation"}; vlan 1 (the default) is untagged.  security is
 wpa2 (default), wpa2/wpa3 (transition: WPA3 clients use SAE, others WPA2)
-or wpa3.  isolation keeps the SSID's clients from reaching each other
-through the AP.
+or wpa3; or, with "radius": PROFILE and no passphrase, wpa2-enterprise,
+wpa2/wpa3-enterprise or wpa3-enterprise (see unicli/radius.py; radius_vlan
+off/optional/required lets the server assign the client's VLAN).
+isolation keeps the SSID's clients from reaching each other through the AP.
 Channel width "auto" keeps the model's factory setting (U6-Pro: 20 MHz
 on 2.4 GHz, 40 MHz on 5 GHz); the firmware runs HE (Wi-Fi 6) modes at
 the given width on 11ax radios.  They suit a lab AP or an untagged SSID, which
@@ -37,10 +39,11 @@ import hashlib
 import ipaddress
 import re
 
+from ... import radius
 from ...devcfg import ConfigError, _validate_network
 
 BANDS = ("2g", "5g")
-SECURITY = ("wpa2", "wpa2/wpa3", "wpa3")
+SECURITY = ("wpa2", "wpa2/wpa3", "wpa3") + radius.ENTERPRISE
 WIDTHS = {"2g": (20, 40), "5g": (20, 40, 80, 160)}
 _MODE = {"2g": "11nght{}", "5g": "11naht{}"}  # system.cfg radio.N.ieee_mode
 RADIO_BAND = {"ng": "2g", "na": "5g", "6e": "6g"}
@@ -157,17 +160,20 @@ def serves(cfg: dict, vid) -> bool:
 
 
 def validate_ssid(s: dict, where: str) -> dict:
-    if not isinstance(s, dict) or set(s) - {"name", "passphrase", "vlan", "bands", "hidden", "security",
-                                            "isolation"}:
-        raise ConfigError(f"{where}: an SSID is {{name, passphrase, vlan, bands, hidden, security, isolation}}")
+    keys = {"name", "passphrase", "vlan", "bands", "hidden", "security", "isolation", "radius", "radius_vlan"}
+    if not isinstance(s, dict) or set(s) - keys:
+        raise ConfigError(f"{where}: an SSID is {{{', '.join(sorted(keys))}}}")
     sec = s.get("security") or "wpa2"
     if sec not in SECURITY:
         raise ConfigError(f"SSID {s.get('name')}: security is one of {', '.join(SECURITY)}")
     name = str(s.get("name") or "")
     if not 1 <= len(name.encode()) <= 32 or any(c in name for c in "\n\r\t\"\\="):
         raise ConfigError(f"{where}: SSID name must be 1-32 bytes, without quotes, '=' or '\\'")
+    prof, rv = radius.check_ssid(s, name, None, ConfigError)
     pw = s.get("passphrase")
-    if not isinstance(pw, str) or not 8 <= len(pw) <= 63 or not pw.isprintable() or not pw.isascii():
+    if prof:
+        pw = None
+    elif not isinstance(pw, str) or not 8 <= len(pw) <= 63 or not pw.isprintable() or not pw.isascii():
         raise ConfigError(f"SSID {name}: passphrase must be 8-63 printable ASCII characters")
     try:
         vlan = int(s.get("vlan") or 1)
@@ -180,8 +186,46 @@ def validate_ssid(s: dict, where: str) -> dict:
         bands = [b.strip() for b in bands.split(",") if b.strip()]
     if not bands or any(b not in BANDS for b in bands):
         raise ConfigError(f"SSID {name}: bands are {', '.join(BANDS)}")
-    return {"name": name, "passphrase": pw, "vlan": vlan, "bands": sorted(set(bands)),
-            "hidden": bool(s.get("hidden")), "security": sec, "isolation": bool(s.get("isolation"))}
+    out = {"name": name, "passphrase": pw, "vlan": vlan, "bands": sorted(set(bands)),
+           "hidden": bool(s.get("hidden")), "security": sec, "isolation": bool(s.get("isolation"))}
+    if prof:
+        out.update(radius=prof, radius_vlan=rv)
+    return out
+
+
+def _enterprise(n: int, s: dict, nas_id: str) -> list[str]:
+    """aaa.N lines of a WPA-Enterprise SSID: 802.1X against the profile's
+    RADIUS servers.  WPA3-Enterprise is EAP with SHA-256 key management
+    and required management frame protection; transition mode offers both
+    with PMF optional."""
+    sec, srv = s["security"], s.get("servers")
+    if not srv or not srv.get("auth"):
+        raise ConfigError(f"SSID {s['name']}: RADIUS profile {s.get('radius')!r} not found")
+    out = []
+    if sec == "wpa2-enterprise":
+        out += [f"aaa.{n}.wpa.key.1.mgmt=WPA-EAP", f"aaa.{n}.wpa3.support=disabled"]
+    elif sec == "wpa2/wpa3-enterprise":
+        out += [f"aaa.{n}.wpa.key.1.mgmt=WPA-EAP", f"aaa.{n}.wpa.key.2.mgmt=WPA-EAP-SHA256",
+                f"aaa.{n}.wpa3.support=enabled", f"aaa.{n}.wpa3.transition=enabled",
+                f"aaa.{n}.pmf.status=enabled", f"aaa.{n}.pmf.mode=1"]
+    else:
+        # the firmware writes the 802.1X and RADIUS lines only when key 1 is
+        # WPA-EAP; with transition off and PMF required it then offers
+        # WPA-EAP-SHA256 alone (WPA-EAP-SHA256 as key 1: no 802.1X at all)
+        out += [f"aaa.{n}.wpa.key.1.mgmt=WPA-EAP", f"aaa.{n}.wpa.key.2.mgmt=WPA-EAP-SHA256",
+                f"aaa.{n}.wpa3.support=enabled", f"aaa.{n}.wpa3.transition=disabled",
+                f"aaa.{n}.pmf.status=enabled", f"aaa.{n}.pmf.mode=2"]
+    for kind in ("auth", "acct"):
+        for m, x in enumerate(srv.get(kind) or [], 1):
+            out += [f"aaa.{n}.radius.{kind}.{m}.status=enabled", f"aaa.{n}.radius.{kind}.{m}.ip={x['ip']}",
+                    f"aaa.{n}.radius.{kind}.{m}.port={x['port']}", f"aaa.{n}.radius.{kind}.{m}.secret={x['secret']}"]
+    out.append(f"aaa.{n}.dynamic_vlan={RADIUS_VLAN_MODE[s.get('radius_vlan') or 'off']}")
+    if nas_id:
+        out.append(f"aaa.{n}.nas_identifier={nas_id}")
+    return out
+
+
+RADIUS_VLAN_MODE = {"off": 0, "optional": 1, "required": 2}  # hostapd dynamic_vlan
 
 
 def radios_of(raw: dict, baseline: str | None) -> list[dict]:
@@ -199,7 +243,8 @@ def radios_of(raw: dict, baseline: str | None) -> list[dict]:
 def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
            ssh_user: str, ssh_hash: str) -> str:
     """system.cfg for an access point.  ssids: every SSID to serve (site
-    networks and the AP's own), validated, with "vlan"."""
+    networks and the AP's own), validated, with "vlan"; enterprise ones
+    also with "servers", their RADIUS profile ({auth, acct})."""
     lines = []
     factory_mode = {}
     for line in baseline.splitlines():
@@ -282,16 +327,19 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
             f"aaa.{n}.br.devname={br}", f"aaa.{n}.devname={dev}", f"aaa.{n}.driver=madwifi",
             f"aaa.{n}.ssid={s['name']}", f"aaa.{n}.status=enabled", f"aaa.{n}.verbose=2",
             f"aaa.{n}.wpa=2", f"aaa.{n}.eapol_version=2", f"aaa.{n}.wpa.group_rekey=0",
-            f"aaa.{n}.wpa.1.pairwise=CCMP", f"aaa.{n}.wpa.psk={s['passphrase']}",
+            f"aaa.{n}.wpa.1.pairwise=CCMP",
         ]
         # WPA3 (SAE) needs protected management frames: optional in
         # transition mode, required in WPA3-only mode
         sec = s.get("security", "wpa2")
-        if sec == "wpa2":
+        if sec in radius.ENTERPRISE:
+            out += _enterprise(n, s, cfg.get("name") or "")
+        elif sec == "wpa2":
+            out.append(f"aaa.{n}.wpa.psk={s['passphrase']}")
             out += [f"aaa.{n}.wpa.key.1.mgmt=WPA-PSK", f"aaa.{n}.wpa3.support=disabled"]
         else:
             only = sec == "wpa3"
-            out += [f"aaa.{n}.wpa.key.1.mgmt={'SAE' if only else 'WPA-PSK'}", f"aaa.{n}.wpa3.support=enabled",
+            out += [f"aaa.{n}.wpa.psk={s['passphrase']}", f"aaa.{n}.wpa.key.1.mgmt={'SAE' if only else 'WPA-PSK'}", f"aaa.{n}.wpa3.support=enabled",
                     f"aaa.{n}.wpa3.transition={'disabled' if only else 'enabled'}",
                     f"aaa.{n}.pmf.status=enabled", f"aaa.{n}.pmf.mode={2 if only else 1}"]
 

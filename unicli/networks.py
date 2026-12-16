@@ -15,13 +15,22 @@ Stored as the "networks" setting::
             "subnet": "10.99.0.1/24",            # router address/prefix; null: no router part
             "dhcp": {"start": "10.99.0.100", "end": "10.99.0.199"},   # null: no DHCP
             "ssids": [{"name": "unicli-test", "passphrase": "...",
-                       "bands": ["2g", "5g"], "hidden": false}],
+                       "bands": ["2g", "5g"], "hidden": false},
+                      {"name": "unicli-corp", "security": "wpa2-enterprise",
+                       "radius": "office", "radius_vlan": "optional"}],
             "guest": false}}
 
 A guest network reaches the internet only: the router lets its clients
 use its DNS and DHCP and blocks the router itself and every private
 network (the LAN and the other VLANs); access points isolate its
 clients from each other.
+
+An enterprise SSID (security wpa2-enterprise, wpa2/wpa3-enterprise or
+wpa3-enterprise) has no passphrase: the access points ask the servers of
+its RADIUS profile (unicli/radius.py).  radius_vlan lets the server put a
+client on another VLAN (Tunnel-Private-Group-Id): off (default),
+optional, or required (no VLAN from the server: rejected).  Those VLANs
+must reach the access point, e.g. as site networks.
 
 VLAN 1 is the untagged default network and is not listed here.
 An SSID without a passphrase must already exist on the access points; it
@@ -34,15 +43,19 @@ import copy
 import ipaddress
 import re
 
+from . import radius
 from .errors import APIError
 
 BANDS = ("2g", "5g")
-SECURITY = ("wpa2", "wpa2/wpa3", "wpa3")  # wpa2/wpa3: transition mode
+PSK = ("wpa2", "wpa2/wpa3", "wpa3")  # wpa2/wpa3: transition mode
+SECURITY = PSK + radius.ENTERPRISE
+SSID_KEYS = {"name", "passphrase", "bands", "hidden", "security", "isolation", "radius", "radius_vlan"}
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,31}$")
 
 
-def validate(nets: dict) -> dict:
-    """Check and normalise the whole set of site networks."""
+def validate(nets: dict, profiles: dict | None = None) -> dict:
+    """Check and normalise the whole set of site networks; profiles: the
+    RADIUS profiles enterprise SSIDs may name (None: not checked)."""
     if not isinstance(nets, dict):
         raise APIError("networks must be an object keyed by VLAN id")
     out: dict = {}
@@ -98,8 +111,8 @@ def validate(nets: dict) -> dict:
         elif net.get("dhcp"):
             raise APIError(f"VLAN {vid}: DHCP needs a subnet")
         for s in net.get("ssids") or []:
-            if not isinstance(s, dict) or set(s) - {"name", "passphrase", "bands", "hidden", "security", "isolation"}:
-                raise APIError(f"VLAN {vid}: an SSID is {{name, passphrase, bands, hidden, security, isolation}}")
+            if not isinstance(s, dict) or set(s) - SSID_KEYS:
+                raise APIError(f"VLAN {vid}: an SSID is {{{', '.join(sorted(SSID_KEYS))}}}")
             sec = s.get("security") or "wpa2"
             if sec not in SECURITY:
                 raise APIError(f"SSID {s.get('name')}: security is one of {', '.join(SECURITY)}")
@@ -109,6 +122,7 @@ def validate(nets: dict) -> dict:
             if sname in ssid_names:
                 raise APIError(f"SSID {sname!r} is on VLAN {ssid_names[sname]} already")
             ssid_names[sname] = vid
+            prof, rv = radius.check_ssid(s, sname, profiles)
             pw = s.get("passphrase")
             if pw is not None and (not 8 <= len(pw) <= 63 or not pw.isprintable()):
                 raise APIError(f"SSID {sname}: passphrase must be 8-63 printable characters")
@@ -117,9 +131,11 @@ def validate(nets: dict) -> dict:
                 bands = [b.strip() for b in bands.split(",") if b.strip()]
             if not bands or any(b not in BANDS for b in bands):
                 raise APIError(f"SSID {sname}: bands are {', '.join(BANDS)}")
-            n["ssids"].append({"name": sname, "passphrase": pw, "bands": sorted(set(bands)),
-                               "hidden": bool(s.get("hidden")), "security": sec,
-                               "isolation": bool(s.get("isolation"))})
+            e = {"name": sname, "passphrase": pw, "bands": sorted(set(bands)),
+                 "hidden": bool(s.get("hidden")), "security": sec, "isolation": bool(s.get("isolation"))}
+            if prof:
+                e.update(radius=prof, radius_vlan=rv)
+            n["ssids"].append(e)
         out[str(vid)] = n
     return dict(sorted(out.items(), key=lambda kv: int(kv[0])))
 
