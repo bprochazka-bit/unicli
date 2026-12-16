@@ -6,9 +6,11 @@ from .base import ACTIONS, CAPABILITIES, Driver, port_status
 from .easysmart import EasySmartDriver
 from .omada_eap import OmadaEAPDriver
 from .opnsense import OPNsenseDriver
+from .rtlplayground import RTLPlaygroundDriver
 from .unifi import UniFiDriver
 
-REGISTRY: dict[str, type[Driver]] = {d.name: d for d in (UniFiDriver, OPNsenseDriver, OmadaEAPDriver, EasySmartDriver)}
+REGISTRY: dict[str, type[Driver]] = {d.name: d for d in (UniFiDriver, OPNsenseDriver, OmadaEAPDriver, EasySmartDriver,
+                                                RTLPlaygroundDriver)}
 DEFAULT = "unifi"
 
 __all__ = ["ACTIONS", "CAPABILITIES", "DEFAULT", "Driver", "REGISTRY", "port_status"]

@@ -291,6 +291,7 @@ that has not been discovered yet with a driver other than the default one.
 | `opnsense` | OPNsense routers (tested 25.7, 26.7) | REST API; before 26.7, SSH to assign interfaces | router |
 | `omada-eap` | TP-Link Omada access points in standalone mode (tested EAP670, fw 1.0.9) | the web interface's JSON API | access point |
 | `easysmart` | TP-Link Easy Smart switches (TL-SG1024DE, TL-SG108E, ...) | the web interface (HTTP) | switch |
+| `rtlplayground` | Realtek RTL837x switches running the [RTLPlayground](https://github.com/RTLPlayground/firmware) firmware (tested SWTG018AS, 8×2.5G + SFP+) | its JSON API and console commands (HTTP) | switch |
 
 **OPNsense.** Create an API key (System > Access > Users, a user with
 rights for Interfaces, VLANs, Firewall, Dnsmasq and Diagnostics) and put
@@ -333,6 +334,24 @@ port that is, it will not take VLAN 1 off any port that is up. The web
 protocol follows the open-source clients for these switches (TL-SG108E/
 108PE/105E); the DE models are not verified yet, and adoption fails with a
 clear message, before changing anything, if the switch's pages differ.
+
+**RTLPlayground switches** (cheap RTL8372/RTL8373 2.5G switches flashed
+with the open RTLPlayground firmware): `unicli adopt SWITCH-IP --driver
+rtlplayground` (the factory password 1234 is tried; give another with
+`-p`). Adopting imports the switch's state, so the only change is its
+password, which becomes the site's device password. UniCLI sets the
+hostname, management address and VLAN, VLANs, PVIDs, port names, enable
+and speed, isolation, LACP LAGs, one mirror, STP, LLDP, NTP and syslog;
+it reads link state, 64-bit counters, the MAC table and LLDP neighbours
+(so these switches join the topology by themselves). A change is sent as
+the firmware's own console commands, only for what differs, then written
+to the switch's startup configuration and read back, so it survives a
+reboot; if someone changes the switch by hand, UniCLI applies its
+configuration again. `unicli reboot`, `unicli upgrade` (the plain 512 KiB
+`rtlplayground-*.bin` built for the switch's board, checked before sending)
+and `unicli forget` (factory reset) work. Not supported by the firmware:
+PoE, 802.1X, ACLs, SNMP; SFP+ ports stay enabled at automatic speed.
+Lock-out guard as for Easy Smart switches, with the management VLAN.
 
 ### Physical topology
 

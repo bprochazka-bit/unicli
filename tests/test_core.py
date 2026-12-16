@@ -2083,3 +2083,287 @@ class UniFiAPTest(unittest.TestCase):
         info = ctl.api_device(self.MAC)
         self.assertEqual(info["role"], "ap")
         self.assertEqual([s["ssid"] for s in info["ssids"]], ["lab", "lab-iot"])
+
+
+class FakeRTLPSwitch:
+    """An RTLPlayground switch: 8 RJ45 ports and an empty SFP+ cage (port 9),
+    interpreting the console commands the driver sends like the firmware."""
+
+    MAC = "02:00:00:00:f8:01"
+
+    def __init__(self):
+        self.pw = "1234"
+        self.hostname = "RTLPlayground-00f801"
+        self.dhcp, self.ip = True, "10.0.0.40"
+        self.vlans = {1: ["", set(range(1, 10)), set()]}
+        self.pvid = {p: 1 for p in range(1, 10)}
+        self.ports = {p: {"name": "", "enabled": True, "adv": None} for p in range(1, 10)}
+        self.isolation = {p: set(range(0, 10)) for p in range(1, 10)}
+        self.lags = {}
+        self.mirror = None
+        self.stp = [False, "rstp", 8]
+        self.lldp, self.mgmt = False, 1
+        self.startup = "ip 192.168.10.247\ngw 192.168.10.1\nnetmask 255.255.255.0"
+        self.sent = []
+        self.l2 = [{"vlan": "001", "mac": "02:00:00:00:18:07", "type": "l", "port": 1, "lag": 0, "idx": "0001"}]
+
+    def run(self, line):
+        from unicli.drivers.rtlplayground.client import RTLPError
+        self.sent.append(line)
+        w = line.split()
+        ok = True
+        if w[0] == "hostname":
+            self.hostname = w[1]
+        elif w[0] == "passwd":
+            self.pw = w[1]
+        elif w[:2] == ["ip", "dhcp"]:
+            self.dhcp = True
+        elif w[0] == "ip":
+            self.dhcp, self.ip = False, w[1]
+        elif w[0] in ("gw", "netmask", "ingress", "ntp", "syslog", "dns"):
+            pass
+        elif w[0] == "vlan" and w[2:] == ["d"]:
+            self.vlans.pop(int(w[1]), None)
+        elif w[0] == "vlan" and w[2:] == ["mgmt"]:
+            self.mgmt = int(w[1])
+        elif w[0] == "vlan":
+            rest = w[2:]
+            name = rest.pop(0) if rest and rest[0][0].isalpha() else ""
+            u = {int(x) for x in rest if not x.endswith("t")}
+            t = {int(x[:-1]) for x in rest if x.endswith("t")}
+            self.vlans[int(w[1])] = [name, u, t]
+        elif w[0] == "pvid":
+            self.pvid[int(w[1])] = int(w[2])
+        elif w[0] == "port" and w[2] == "name":
+            self.ports[int(w[1])]["name"] = " ".join(w[3:])
+        elif w[0] == "port" and w[2] in ("auto", "on"):
+            self.ports[int(w[1])].update(enabled=True, adv=None)
+        elif w[0] == "port" and w[2] == "off":
+            self.ports[int(w[1])]["enabled"] = False
+        elif w[0] == "port" and w[2] in ("10m", "100m", "1g", "2g5", "10g"):
+            adv = {"10m": "10M", "100m": "100M", "1g": "1G", "2g5": "2.5G", "10g": "10G"}[w[2]]
+            if w[2] in ("10m", "100m"):
+                adv += "-FD" if w[3:] == ["full"] else "-HD"
+            self.ports[int(w[1])].update(enabled=True, adv=[adv])
+        elif w[0] == "isolate":
+            self.isolation[int(w[1])] = set(range(0, 10)) if w[2] == "off" else {int(x) for x in w[2:]}
+        elif w[0] == "lag" and w[2] == "d":
+            self.lags.pop(int(w[1]), None)
+        elif w[0] == "lag":
+            self.lags[int(w[1])] = {int(x) for x in w[3:]}
+        elif w[0] == "mirror":
+            self.mirror = None if w[1] == "off" else (int(w[1]), {int(x) for x in w[2:]})
+        elif w[0] == "stp":
+            if w[1] in ("on", "off"):
+                self.stp[0] = w[1] == "on"
+            elif w[1] == "version":
+                self.stp[1] = w[2]
+            elif w[1] == "prio":
+                self.stp[2] = int(w[2])
+        elif w[0] == "lldp":
+            self.lldp = w[1] == "on"
+        else:
+            ok = False
+        if not ok:
+            raise RTLPError(f"the switch rejected {line!r}: Error")
+        return "OK"
+
+    def json(self, path):
+        if path == "/information.json":
+            return {"ip_address": self.ip, "ip_gateway": "10.0.0.1", "ip_netmask": "255.255.255.0",
+                    "syslog_server": "0.0.0.0:514", "ip_source": "dhcp" if self.dhcp else "static",
+                    "mac_address": self.MAC, "hostname": self.hostname, "sw_ver": "v0.1.0-f339d33",
+                    "uptime": "0x000000a2", "hw_ver": "SWTG018AS-A V2.0", "chip_temp": "47.6 C", "sfp_slot_0": ""}
+        if path == "/ports.json":
+            all_adv = ["2.5G", "1G", "100M-FD", "100M-HD", "10M-FD", "10M-HD"]
+            return [{"port": p, "name": x["name"], "isSFP": False, "enabled": x["enabled"],
+                     "adv": x["adv"] or all_adv} if p < 9 else
+                    {"port": 9, "name": x["name"], "isSFP": True, "enabled": False}
+                    for p, x in self.ports.items()]
+        if path == "/traffic.json":
+            return [{"port": p, "link": "1000M" if p in (1, 2) else "DOWN", "txG": "0x10", "txB": "0x0",
+                     "rxG": "0x20", "rxB": "0x1"} for p in self.ports]
+        if path.startswith("/counters.json"):
+            return ["0x100", "0x200", "0x1", "0x2", "0x3", "0x4", "0x5", "0x6"] + ["0x0"] * 52
+        if path == "/vlanlist.json":
+            return {"mgmt": self.mgmt, "vlan": [{"id": v, "name": x[0]} for v, x in sorted(self.vlans.items())]}
+        if path.startswith("/vlan.json"):
+            v = self.vlans[int(path.split("=")[1])]
+            return {"untagged_members": sorted(v[1]), "tagged_members": sorted(v[2]), "name": v[0],
+                    "pvid": sorted(p for p, x in self.pvid.items() if x == int(path.split("=")[1]))}
+        if path == "/isolation.json":
+            return [{"port": p, "allow": sorted(a - {0}) + [0]} for p, a in self.isolation.items()]
+        if path == "/lag.json":
+            return {"lags": [{"lagNum": n, "type": "lacp" if n + 1 in self.lags else "static",
+                              "members": sorted(self.lags.get(n + 1, ())), "hash": "3f"} for n in range(4)]}
+        if path == "/mirror.json":
+            m = self.mirror
+            return {"enabled": bool(m), "mirrorPort": m[0] if m else 1, "mirror_rx": sorted(m[1]) if m else [],
+                    "mirror_tx": sorted(m[1]) if m else []}
+        if path == "/stp.json":
+            return {"on": self.stp[0], "type": self.stp[1], "prio": self.stp[2], "ports": []}
+        if path == "/lldp.json":
+            return {"on": self.lldp, "neighbors": [{"port": 1, "chassis": "02:00:00:00:18:07", "portId": "Port 8",
+                                                    "sysName": "USW-Lite-8-PoE", "ttl": 118}]}
+        if path == "/l2.json":
+            return self.l2
+        raise AssertionError(path)
+
+
+class FakeRTLPClient:
+    def __init__(self, sw, host, password):
+        import threading
+        self.sw, self.host, self.password = sw, host, password
+        self.cookie, self.lock = None, threading.Lock()
+
+    def login(self):
+        from unicli.drivers.rtlplayground.client import AuthError
+        if self.password != self.sw.pw:
+            raise AuthError("login refused")
+        self.cookie = "1"
+
+    def _check(self):
+        from unicli.drivers.rtlplayground.client import AuthError
+        if not self.cookie or self.password != self.sw.pw:
+            raise AuthError("not logged in")
+
+    def get(self, path):
+        self._check()
+        return self.sw.json(path)
+
+    def config(self):
+        self._check()
+        return self.sw.startup
+
+    def cmd(self, line):
+        self._check()
+        return self.sw.run(line)
+
+    def put_config(self, text):
+        self._check()
+        self.sw.startup = text.strip()
+
+
+class RTLPlaygroundTest(unittest.TestCase):
+    from unicli.errors import APIError
+
+    def setUp(self):
+        import tempfile
+        from unicli.controller import Controller
+        from unicli.drivers import base
+        from unicli.settings import Settings
+        from unicli.store import Store
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        st = Settings(state_dir=self.tmp.name, inform_host="10.0.0.1", drivers=["unifi", "rtlplayground"])
+        self.store = Store(st.db_path)
+        self.addCleanup(self.store.close)
+        orig = base.run_in_thread
+        base.run_in_thread = lambda fn, *a: fn(*a)
+        self.addCleanup(setattr, base, "run_in_thread", orig)
+        self.ctl = ctl = Controller(st, self.store)
+        self.sw = FakeRTLPSwitch()
+        self.drv = ctl.drivers["rtlplayground"]
+        self.drv.connect = lambda host, pw: FakeRTLPClient(self.sw, host, pw)
+        self.home = 1
+        ctl.port_toward_controller = lambda mac: self.home
+        self.mac = ctl.api_adopt("10.0.0.40", driver="rtlplayground")["mac"]
+
+    def dev(self):
+        return self.store.get_device(self.mac)
+
+    def test_adopt_changes_only_the_password(self):
+        site = self.ctl.device_creds()["password"]
+        self.assertEqual(self.sw.pw, site)
+        self.assertEqual(self.dev()["adopt_pass"], site)
+        self.assertEqual([x for x in self.sw.sent if not x.startswith(("ingress", "passwd"))], [])
+        self.assertTrue(self.ctl.api_device(self.mac)["in_sync"])
+        startup = self.sw.startup.split("\n")
+        self.assertIn(f"passwd {site}", startup)
+        self.assertIn("vlan 1 1 2 3 4 5 6 7 8 9", startup)
+        self.assertNotIn("port 9 off", startup)  # the empty SFP cage is not a disabled port
+        self.assertEqual(self.drv.lldp(self.dev())[0]["name"], "USW-Lite-8-PoE")
+        self.assertEqual(self.drv.fdb(self.dev())[1], {"02:00:00:00:18:07"})
+        p1 = self.drv.ports(self.dev())[0]
+        self.assertEqual((p1["up"], p1["speed"], p1["rx_bytes"], p1["tx_packets"], p1["mac_count"]),
+                         (True, 1000, 256, 15, 1))
+
+    def test_vlans_ports_and_services(self):
+        cfg = self.ctl.cfg(self.dev())
+        cfg["vlans"]["20"] = {"name": "iot net"}
+        cfg["ports"]["1"]["tagged"] = [20]
+        cfg["ports"]["3"].update(native_vlan=20, tagged="none", name="printer", speed="1000-full")
+        cfg["ports"]["4"].update(enabled=False, isolation=True)
+        cfg["ports"]["5"]["isolation"] = True
+        cfg["lags"] = {"2": {"ports": [6, 7]}}
+        cfg["mirror"] = {"source": 2, "destination": 8}
+        cfg["stp"] = {"enabled": True, "version": "rstp", "priority": 4096}
+        cfg["ntp"] = ["pool.ntp.org"]
+        self.sw.sent.clear()
+        self.ctl.api_set_config(self.mac, cfg)
+        sw = self.sw
+        self.assertEqual(sw.vlans[20], ["iot_net", {3}, {1}])
+        self.assertEqual(sw.vlans[1][1], {1, 2, 4, 5, 6, 7, 8, 9})
+        self.assertEqual((sw.pvid[3], sw.ports[3]["name"], sw.ports[3]["adv"]), (20, "printer", ["1G"]))
+        self.assertFalse(sw.ports[4]["enabled"])
+        self.assertEqual(sw.isolation[4], {0, 1, 2, 3, 6, 7, 8, 9})
+        self.assertEqual((sw.lags, sw.mirror, sw.stp), ({2: {6, 7}}, (8, {2}), [True, "rstp", 1]))
+        self.assertIn("ntp server pool.ntp.org", sw.sent)
+        for line in ("vlan 20 iot_net 3 1t", "pvid 3 20", "port 3 1g full", "port 4 off", "lag 2 lacp 6 7",
+                     "mirror 8 2", "stp prio 1", "ntp on"):
+            self.assertIn(line, sw.startup.split("\n"))
+        self.assertTrue(self.ctl.api_device(self.mac)["in_sync"])
+        # nothing is sent again when nothing changed
+        sw.sent.clear()
+        self.drv.apply(self.dev())
+        self.assertEqual([x for x in sw.sent if not x.startswith("ingress")], [])
+        # removing it all again
+        cfg["vlans"].pop("20")
+        cfg["ports"]["1"]["tagged"] = "all"
+        cfg["ports"]["3"].update(native_vlan=1, speed="auto")
+        cfg["lags"], cfg["mirror"] = {}, None
+        self.ctl.api_set_config(self.mac, cfg)
+        self.assertNotIn(20, sw.vlans)
+        self.assertEqual((sw.lags, sw.mirror, sw.ports[3]["adv"]), ({}, None, None))
+
+    def test_lockout_guard_and_limits(self):
+        cfg = self.ctl.cfg(self.dev())
+        bad = json.loads(json.dumps(cfg))
+        bad["vlans"]["20"] = {"name": "iot"}
+        bad["ports"]["1"].update(native_vlan=20, tagged="none")
+        with self.assertRaisesRegex(self.APIError, "leads to the controller"):
+            self.ctl.api_set_config(self.mac, bad)
+        bad = json.loads(json.dumps(cfg))
+        bad["ports"]["1"]["enabled"] = False
+        with self.assertRaisesRegex(self.APIError, "cannot be disabled"):
+            self.ctl.api_set_config(self.mac, bad)
+        self.home = None  # uplink unknown: ports that are up keep their management VLAN
+        bad = json.loads(json.dumps(cfg))
+        bad["vlans"]["20"] = {"name": "iot"}
+        bad["ports"]["2"].update(native_vlan=20, tagged="none")
+        with self.assertRaisesRegex(self.APIError, "port 2 is up"):
+            self.ctl.api_set_config(self.mac, bad)
+        bad["ports"]["2"].update(native_vlan=1)
+        bad["ports"]["4"].update(native_vlan=20)  # port 4 is down: fine
+        self.ctl.api_set_config(self.mac, bad)
+        for change, msg in ((lambda c: c["ports"]["9"].update(enabled=False), "SFP"),
+                            (lambda c: c.update(stp={"enabled": True, "priority": 1000}), "4096"),
+                            (lambda c: c.update(ntp=["a", "b"]), "one NTP"),
+                            (lambda c: c["ports"]["2"].update(dot1x="auto"), "802.1X")):
+            c = self.ctl.cfg(self.dev())
+            change(c)
+            with self.assertRaisesRegex(self.APIError, msg):
+                self.ctl.api_set_config(self.mac, c)
+
+    def test_drift_and_password_recovery(self):
+        self.sw.run("vlan 30 3")  # by hand on the switch
+        self.drv._job(self.mac, False)  # poll: notices, marks for re-applying
+        self.assertIsNone(self.dev()["cfgversion"])
+        self.drv._job(self.mac, True)
+        self.assertNotIn(30, self.sw.vlans)
+        self.assertTrue(self.ctl.api_device(self.mac)["in_sync"])
+        # the password reset by hand to the factory one: UniCLI logs in with it and sets the site's again
+        self.sw.pw = "1234"
+        self.store.upsert_device(self.mac, cfgversion=None)
+        self.drv._job(self.mac, True)
+        self.assertEqual(self.sw.pw, self.ctl.device_creds()["password"])
