@@ -259,6 +259,37 @@ def radio_caps(negotiation_body: dict) -> dict[int, dict]:
     return {int(r.get("radioId", i)): r for i, r in enumerate(negotiation_body.get("radioCap") or [])}
 
 
+SSID_KEYS = ("ssid_2G", "ssid_5G", "ssid_5G2", "ssid_6G")
+CLOCK_KEYS = ("timeSetting", "dst", "userAccount")   # not configuration changes (see check_clock)
+ADD, DELETE, EDIT = 1, 2, 3                         # SsidC.operation
+
+
+def increment(old: dict, new: dict) -> dict | None:
+    """The incremental SET that takes an AP from configuration old to new, as
+    TP-Link's controller sends changes: changed keys whole, except SSID
+    lists, which carry only the entries that changed, each with its
+    operation (deletes first, so the AP's SSID limit holds). {} for no
+    change; None when it cannot be said this way (a key gone)."""
+    out: dict = {}
+    for k in sorted(set(old) | set(new)):
+        if k in CLOCK_KEYS or old.get(k) == new.get(k):
+            continue
+        if k not in new:
+            return None
+        if k in SSID_KEYS and k in old:
+            o = {e["id"]: e for e in old[k].get("ssid") or []}
+            n = {e["id"]: e for e in new[k].get("ssid") or []}
+            ch = ([{**o[i], "operation": DELETE} for i in sorted(set(o) - set(n))]
+                  + [{**n[i], "operation": EDIT} for i in sorted(set(o) & set(n)) if o[i] != n[i]]
+                  + [{**n[i], "operation": ADD} for i in sorted(set(n) - set(o))])
+            rest = {x: y for x, y in new[k].items() if x != "ssid"}
+            if ch or rest != {x: y for x, y in old[k].items() if x != "ssid"}:
+                out[k] = {**rest, "ssid": ch}
+        else:
+            out[k] = new[k]
+    return out
+
+
 def no_dfs_channels(negotiation_body: dict, radio_id: int) -> list[int]:
     """The frequencies (MHz) of a radio that need no radar detection, from the
     channel list the AP reported (a nonzero dFlag marks a DFS channel)."""

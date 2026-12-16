@@ -3036,6 +3036,17 @@ class OmadaControllerModeTest(unittest.TestCase):
             self.ctl.api_omada_radio(self.mac, "2g", dfs=False)
         self.assertEqual(ctlconfig.no_dfs_channels({}, 1), [])
 
+    def test_increment(self):
+        from unicli.drivers.omada_eap.ctlconfig import increment
+        o = {"ssid_2G": {"radioId": 0, "ssid": [{"id": 1, "n": "a"}, {"id": 2, "n": "b"}]}, "x": 1, "dst": 1}
+        n = {"ssid_2G": {"radioId": 0, "ssid": [{"id": 1, "n": "a2"}, {"id": 3, "n": "c"}]}, "x": 1, "dst": 2}
+        self.assertEqual(increment(o, n), {"ssid_2G": {"radioId": 0, "ssid": [
+            {"id": 2, "n": "b", "operation": 2}, {"id": 1, "n": "a2", "operation": 3},
+            {"id": 3, "n": "c", "operation": 1}]}})
+        self.assertEqual(increment(o, {**o, "dst": 5}), {})          # the clock is no change
+        self.assertIsNone(increment(o, {"ssid_2G": o["ssid_2G"]}))  # a key gone: not incremental
+        self.assertEqual(increment(o, {**o, "x": 2}), {"x": 2})
+
     def test_untagged_clients_are_not_vlan1(self):
         from unicli.drivers.omada_eap.controlled import Controlled
         raw = {"ecsp": {"clients": [{"mac": "02-00-00-00-FA-03", "vlan": 0}, {"mac": "02-00-00-00-FA-04", "vlan": 20}]}}
@@ -3203,21 +3214,39 @@ class OmadaControllerModeTest(unittest.TestCase):
                                                          "tx_power": "28dBm"}])
         self.assertEqual(self.drv.caps(dev), frozenset({"locate", "reboot", "upgrade"}))
         self.assertEqual([self.ctl.api_network_status()[v]["devices"][0]["state"] for v in ("0", "20")], ["ok", "ok"])
-        # a changed site network: UniCLI drops the connection; the AP comes back
-        # with a rebuild request and gets the whole configuration (login included)
+        # a changed site network: only what changed, as an incremental SET (the
+        # new SSID with operation 1 on both bands), the AP's version one on
         import threading
         from unicli.drivers.omada_eap import ecsp
         t = threading.Thread(target=self.ctl.api_network_set, args=(20,),
                              kwargs={"ssids": [{"name": "corp2", "security": "wpa2", "passphrase": "p" * 10}]})
         t.start()
+        inc = ap.recv()
+        self.assertEqual((inc["header"]["type"], inc["body"]["configVersionInc"], sorted(inc["body"])),
+                         (4096, 1, ["configVersionInc", "sequenceId", "ssid_2G", "ssid_5G"]))
+        self.assertEqual([(e["ssidName"], e["id"], e["operation"]) for e in inc["body"]["ssid_2G"]["ssid"]],
+                         [("corp2", 3, 1)])
+        self.assertEqual(inc["body"]["ssid_5G"]["radioId"], 1)
+        self.answer(ap, inc)
+        t.join(20)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(self.wait(in_sync))
+        self.assertEqual(self.store.get_setting(f"eap_applied:{self.mac}")["version"], 2)
+        # a change the AP refuses: UniCLI drops the connection; the AP comes back
+        # with a rebuild request and gets the whole configuration (login included)
+        t = threading.Thread(target=self.ctl.api_network_set, args=(20,),
+                             kwargs={"ssids": [{"name": "corp3", "security": "wpa2", "passphrase": "p" * 10}]})
+        t.start()
+        self.answer(ap, ap.recv(), errcode=100)
         with self.assertRaises((OSError, ConnectionError, ecsp.ECSPError)):
             ap.recv()
         ap = self.verified_channel(pw)
-        ap.send({"header": self.H(36864, seq=5), "body": {"configVersion": 1}})
+        ap.send({"header": self.H(36864, seq=5), "body": {"configVersion": 2}})
         again = ap.recv()
         self.assertEqual((again["header"]["type"], again["body"]["configVersion"], again["body"]["reset"]),
-                         (40960, 2, 0))
-        self.assertEqual(sorted(s["ssidName"] for s in again["body"]["ssid_2G"]["ssid"]), ["corp", "corp2", "home"])
+                         (40960, 3, 0))
+        self.assertEqual(sorted(s["ssidName"] for s in again["body"]["ssid_2G"]["ssid"]),
+                         ["corp", "corp2", "corp3", "home"])
         self.assertEqual(again["body"]["userAccount"]["curPassword"], hashlib.md5(b"admin").hexdigest().upper())
         ap.send({"header": self.H(86016, seq=5), "body": {"errcode": 0}})
         t.join(20)
@@ -3238,7 +3267,7 @@ class OmadaControllerModeTest(unittest.TestCase):
         t.join(10)
         self.assertEqual(sess.dst, upd["body"]["dst"])
         self.assertFalse(self.drv.controlled.check_clock(sess))
-        self.assertEqual(self.store.get_setting(f"eap_applied:{self.mac}")["version"], 3)
+        self.assertEqual(self.store.get_setting(f"eap_applied:{self.mac}")["version"], 4)
         # locate: the led key, one version on; the timer turns it off again
         dev = self.store.get_device(self.mac)
         t = threading.Thread(target=self.drv.expand, args=(dev, {"action": "locate", "on": True}))
@@ -3248,7 +3277,7 @@ class OmadaControllerModeTest(unittest.TestCase):
         self.answer(ap, loc)
         t.join(10)
         self.assertIn(self.mac, self.drv.controlled._locate)
-        self.assertEqual(self.store.get_setting(f"eap_applied:{self.mac}")["version"], 4)
+        self.assertEqual(self.store.get_setting(f"eap_applied:{self.mac}")["version"], 5)
         self.assertEqual(self.store.events(1, self.mac)[0]["kind"], "command")
         # upgrade: the AP is given a link and downloads the image over HTTPS itself
         import os
@@ -3278,12 +3307,40 @@ class OmadaControllerModeTest(unittest.TestCase):
             urllib.request.urlopen(link.rsplit("/", 2)[0] + "/0/0", context=nov, timeout=5)
         ap.send({"header": self.H(73728, seq=up["header"]["seq"]),
                  "body": {"errcode": 0, "estimateUpgradeTime": 120, "estimateRebootTime": 90}})
-        t.join(10)
-        self.assertIn("about 4 minutes", out[0])
+        # its verdict: refused -> the command fails with the reason
         ap.send({"header": self.H(77824, seq=99), "body": {"needReply": True, "content": {
             "errcode": 50002, "stage": "DOWNVAL", "reboot": False}}})
         self.assertEqual(ap.recv()["header"]["type"], 81920)
+        t.join(10)
+        self.assertEqual(out, [])
         self.assertTrue(self.wait(lambda: "already runs this firmware" in self.store.events(1, self.mac)[0]["message"]))
+        from unicli.errors import APIError
+        with self.assertRaises(APIError) as cm:
+            t2 = None
+            self.drv.controlled.UPGRADE_VERDICT_WAIT = 5
+            def answer_refused():
+                up2 = ap.recv()
+                ap.send({"header": self.H(73728, seq=up2["header"]["seq"]), "body": {"errcode": 0}})
+                ap.send({"header": self.H(77824, seq=100), "body": {"needReply": False, "content": {
+                    "errcode": 50002, "stage": "DOWNVAL"}}})
+            t2 = threading.Thread(target=answer_refused)
+            t2.start()
+            self.drv.controlled.command(dev, {"action": "upgrade", "url": "http://10.0.0.1:8080/firmware/EAP670v1.bin"})
+        t2.join(10)
+        self.assertIn("already runs this firmware", str(cm.exception))
+        # accepted and validated: the command says so
+        def answer_ok():
+            up3 = ap.recv()
+            ap.send({"header": self.H(73728, seq=up3["header"]["seq"]), "body": {"errcode": 0, "estimateUpgradeTime": 120,
+                                                                                 "estimateRebootTime": 90}})
+            ap.send({"header": self.H(77824, seq=101), "body": {"needReply": False, "content": {
+                "errcode": 0, "stage": "DOWNVAL"}}})
+        t3 = threading.Thread(target=answer_ok)
+        t3.start()
+        msg = self.drv.controlled.command(dev, {"action": "upgrade", "url": "http://10.0.0.1:8080/firmware/EAP670v1.bin"})
+        t3.join(10)
+        self.assertIn("downloaded and validated", msg)
+        self.assertIn("about 4 minutes", msg)
         # back to standalone: the AP is told to reset
         self.ctl.api_omada_mode(self.mac, "standalone")
         self.assertEqual(ap.recv()["header"]["type"], 16384)

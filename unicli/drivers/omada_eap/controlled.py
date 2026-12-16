@@ -16,6 +16,7 @@ the access points accept only a chain signed by TP-Link's CA.
 
 from __future__ import annotations
 
+import queue
 import re
 import logging
 import os
@@ -77,6 +78,8 @@ class Controlled:
         self.ctl, self.store, self.s = drv.ctl, drv.store, drv.s
         self.server: ctlserver.ECSPServer | None = None
         self._applied: dict[str, str] = {}    # mac -> digest of the configuration the AP runs
+        self._upgrades: dict[str, queue.Queue] = {}   # mac -> upgrade progress for a waiting command
+        self._applied_cfg: dict[str, dict] = {}   # mac -> that configuration (for incremental changes)
         self._locate: dict[str, threading.Timer] = {}   # mac -> the timer that ends locating
         self.fw: fwserver.FirmwareServer | None = None
         self._lock = threading.Lock()
@@ -173,6 +176,7 @@ class Controlled:
         return {"mac": mac, "band": band, "dfs": opts.get("dfs", True)}
 
     # -- commands ------------------------------------------------------------------
+    UPGRADE_VERDICT_WAIT = 90   # within `unicli`'s default 120 s
     LOCATE_SECONDS = 600   # TP-Link's controller shows an AP as locating for 10 minutes
     UPGRADE_ERRORS = {-1: "the download failed", -2: "the image did not validate",
                       50002: "it already runs this firmware", 314: "writing the firmware failed"}
@@ -196,10 +200,23 @@ class Controlled:
             if a == "upgrade":
                 data, name = self.drv._image(cmd)
                 link = self.fw.offer(data, sess.local_ip)
-                r = sess.upgrade(link)
-                est = sum(int(r.get(k) or 0) for k in ("estimateUpgradeTime", "estimateRebootTime"))
-                return (f"firmware {name} ({len(data) >> 20} MB) offered; the access point downloads it, writes "
-                        f"it and reboots" + (f" (about {est // 60 + 1} minutes)" if est else " (3-5 minutes)"))
+                q = self._upgrades[sess.mac] = queue.Queue()
+                try:
+                    r = sess.upgrade(link)
+                    est = sum(int(r.get(k) or 0) for k in ("estimateUpgradeTime", "estimateRebootTime"))
+                    # its first verdict (downloaded and validated, or refused) comes within seconds
+                    try:
+                        content = q.get(timeout=self.UPGRADE_VERDICT_WAIT)
+                    except queue.Empty:
+                        content = None
+                finally:
+                    self._upgrades.pop(sess.mac, None)
+                if content is not None and content.get("errcode") not in (0, 1, None):
+                    raise APIError(self._upgrade_text(content))
+                return (f"firmware {name} ({len(data) >> 20} MB) "
+                        + ("downloaded and validated by the access point" if content is not None else "offered")
+                        + "; it writes it and reboots"
+                        + (f" (about {est // 60 + 1} minutes)" if est else " (3-5 minutes)"))
         except ecsp.ECSPError as e:
             raise APIError(str(e)) from None
         raise APIError(f"controller mode: no {a}")
@@ -230,14 +247,19 @@ class Controlled:
         a = self.store.get_setting(APPLIED_KEY.format(sess.mac)) or {}
         self.store.set_setting(APPLIED_KEY.format(sess.mac), {**a, "version": sess.config_version})
 
-    def _on_upgrade(self, sess: ctlserver.Session, content: dict) -> None:
+    def _upgrade_text(self, content: dict) -> str:
         code, stage = content.get("errcode"), content.get("stage")
         if code not in (0, 1, None):
-            text = f"firmware upgrade failed: {self.UPGRADE_ERRORS.get(code, f'error {code}')} (stage {stage})"
-        elif str(stage) in ("UPGRADE", "4"):
-            text = "firmware written" + (", rebooting" if content.get("reboot") else "")
-        else:
-            text = f"firmware upgrade: {'downloaded and validated' if str(stage) in ('DOWNVAL', '3') else stage}"
+            return f"firmware upgrade failed: {self.UPGRADE_ERRORS.get(code, f'error {code}')} (stage {stage})"
+        if str(stage) in ("UPGRADE", "4"):
+            return "firmware written" + (", rebooting" if content.get("reboot") else "")
+        return f"firmware upgrade: {'downloaded and validated' if str(stage) in ('DOWNVAL', '3') else stage}"
+
+    def _on_upgrade(self, sess: ctlserver.Session, content: dict) -> None:
+        text = self._upgrade_text(content)
+        q = self._upgrades.get(sess.mac)
+        if q is not None:
+            q.put(content)
         log.info("%s: %s", sess.mac, text)
         with self.ctl.lock:
             self.store.event(sess.mac, "upgrade", text)
@@ -289,6 +311,7 @@ class Controlled:
                 if sess.unchanged:   # the AP runs what it was last given, daylight saving included
                     sess.dst = (self.store.get_setting(APPLIED_KEY.format(sess.mac)) or {}).get("dst")
                     self._applied[sess.mac] = digest(sess.pending)
+                    self._applied_cfg[sess.mac] = sess.pending
                 else:
                     self._record(sess, sess.pending)
                 self.store.upsert_device(sess.mac, cfgversion=self.drv.desired_version(dev),
@@ -306,6 +329,7 @@ class Controlled:
         """What the AP now runs: its version, the fingerprint and DST block of cfg."""
         sess.dst = cfg.get("dst")
         self._applied[sess.mac] = digest(cfg)
+        self._applied_cfg[sess.mac] = cfg
         self.store.set_setting(APPLIED_KEY.format(sess.mac),
                                {"version": sess.config_version, "digest": digest(cfg), "dst": sess.dst})
 
@@ -346,6 +370,7 @@ class Controlled:
 
     def _on_close(self, sess: ctlserver.Session) -> None:
         self._applied.pop(sess.mac, None)
+        self._applied_cfg.pop(sess.mac, None)
 
     RESYNC_TIMEOUT = 150   # reconnect (~5 s) + the AP applying it all (~30 s) + slack
 
@@ -367,6 +392,20 @@ class Controlled:
         want = digest(cfg)
         if self._applied.get(mac) == want:   # the clock alone is no change
             return
+        old = self._applied_cfg.get(mac)
+        inc = ctlconfig.increment(old, cfg) if old else None
+        if inc:
+            # as TP-Link's controller: only what changed, the AP's version one on
+            try:
+                sess.set(inc, timeout=ctlserver.REBUILD_TIMEOUT)
+            except ecsp.ECSPError as e:
+                log.warning("%s: incremental change refused (%s); resynchronising through a reconnect", mac, e)
+            else:
+                a = self.store.get_setting(APPLIED_KEY.format(mac)) or {}
+                self._applied[mac], self._applied_cfg[mac] = want, cfg
+                self.store.set_setting(APPLIED_KEY.format(mac), {**a, "version": sess.config_version, "digest": want})
+                log.info("%s: changed %s", mac, ", ".join(sorted(inc)))
+                return
         log.info("%s: configuration changed; resynchronising through a reconnect", mac)
         sess.close()
         deadline = time.time() + self.RESYNC_TIMEOUT
