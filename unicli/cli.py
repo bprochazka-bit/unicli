@@ -1060,6 +1060,59 @@ def cmd_dhcp(app: App):
         if any(n["warnings"] for n in r["networks"].values()):
             app.rc = app.rc or EXIT_UNCONFIRMED
         return
+    if a.action == "leases":
+        if len(args) > 1:
+            sys.exit("usage: unicli dhcp leases [VLAN|untagged]")
+        r = app.be.call("dhcp_leases", network=args[0] if args else None)
+        if app.out(r):
+            return
+        now = time.time()
+
+        def left(le):
+            if not le["active"]:
+                return "expired"
+            if not le["expire"]:
+                return "never"
+            return "ended" if le["expire"] <= now else fmt_dur(le["expire"] - now)
+        table([["untagged" if le.get("vid") == "0" else (le.get("vid") or "-"), le["ip"], le["mac"] or "-",
+                le["hostname"] or "-", le["device"] or "-", le["where"] or "-", left(le),
+                "fixed" if le["fixed"] else "", f"{le['server']} {le['backend']}"] for le in r],
+              ["VLAN", "IP", "MAC", "HOSTNAME", "UNICLI DEVICE", "WHERE", "EXPIRES IN", "", "SERVER"])
+        print(f"{len(r)} lease(s)", file=sys.stderr)
+        return
+    if a.action == "log":
+        if len(args) > 1:
+            sys.exit("usage: unicli dhcp log [MAC|IP|TEXT] [--follow] [--limit N]")
+        q = args[0] if args else None
+        evs = app.be.call("dhcp_log", query=q, limit=a.limit)
+        if app.out(evs):
+            return
+
+        def show(e):
+            t = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e["ts"])) if e.get("ts") else str(e.get("when"))
+            net = ("untagged" if e.get("vid") == "0" else f"vlan {e['vid']}") if e.get("vid") else (e.get("interface") or "")
+            print(f"{t}  {e['event']:<8} {e.get('ip') or '-':<15} {e.get('mac') or '-':<17} "
+                  f"{e.get('hostname') or '':<20} {net:<9} {e['server']} {e['backend']}"
+                  + (f"  {e['detail']}" if e.get("detail") else ""), flush=True)
+        seen = set()
+        for e in evs:
+            seen.add((e.get("ts"), e["event"], e.get("ip"), e.get("mac"), e["backend"]))
+            show(e)
+        if not a.follow:
+            return
+        last = max((e.get("ts") or 0 for e in evs), default=time.time() - 60)
+        try:
+            while True:
+                time.sleep(3)
+                for e in app.be.call("dhcp_log", query=q, limit=100, since=last - 1):
+                    k = (e.get("ts"), e["event"], e.get("ip"), e.get("mac"), e["backend"])
+                    if k in seen:
+                        continue
+                    seen.add(k)
+                    show(e)
+                    last = max(last, e.get("ts") or 0)
+        except KeyboardInterrupt:
+            return
     if a.action == "takeover":
         if len(args) != 1:
             sys.exit("usage: unicli dhcp takeover VLAN|untagged [--router ROUTER] [--yes]")
@@ -1574,10 +1627,13 @@ def build_parser() -> argparse.ArgumentParser:
     add("login", cmd_login, "show a device's own login, as UniCLI keeps it")
     p = add("serve", cmd_serve, "which site networks an access point broadcasts (new ones: none)")
     p.add_argument("networks", nargs="?", help="'all', 'none' or VLAN ids, e.g. 0,20 (0 or 'untagged': untagged)")
-    p = add("dhcp", cmd_dhcp, "DHCP servers of the site networks (status, takeover, reserve, unreserve)", dev=False)
-    p.add_argument("action", nargs="?", default="status", choices=("status", "takeover", "reserve", "unreserve"))
-    p.add_argument("args", nargs="*", help="takeover: VLAN|untagged; reserve: VLAN MAC IP [NAME]; "
-                   "unreserve: VLAN MAC")
+    p = add("dhcp", cmd_dhcp, "DHCP servers of the site networks (status, leases, log, takeover, reserve, unreserve)", dev=False)
+    p.add_argument("action", nargs="?", default="status",
+                   choices=("status", "leases", "log", "takeover", "reserve", "unreserve"))
+    p.add_argument("args", nargs="*", help="leases: [VLAN|untagged]; log: [MAC|IP|TEXT]; takeover: VLAN|untagged; "
+                   "reserve: VLAN MAC IP [NAME]; unreserve: VLAN MAC")
+    p.add_argument("--follow", "-f", action="store_true", help="log: keep printing new activity")
+    p.add_argument("--limit", type=int, default=200, help="log: at most this many events (default 200)")
     p.add_argument("--router", help="takeover: the router (when several serve the network)")
     p.add_argument("--yes", action="store_true", help="takeover: do it (without: show what would change)")
     p = add("mesh", cmd_mesh, "UniFi wireless mesh (status, on, off, pin AP PARENT|auto, adopt MAC [PARENT])", dev=False)

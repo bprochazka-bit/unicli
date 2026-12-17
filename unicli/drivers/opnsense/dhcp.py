@@ -26,6 +26,7 @@ client still holds from the previous server is not offered again.
 from __future__ import annotations
 
 import ipaddress
+import re
 
 from .client import OPNsenseError
 
@@ -371,3 +372,81 @@ def _kea_general(api, kea: dict, want: dict, state: dict, gone: dict, nets: dict
                                                             "interfaces": ",".join(sorted(new_sel))}}})
         return True
     return False
+
+
+# ----------------------------------------------------------------------
+# leases and activity (read on demand, not polled)
+# ----------------------------------------------------------------------
+LEASES = {"dnsmasq": "dnsmasq/leases/search", "kea": "kea/leases4/search"}
+LOGS = {"dnsmasq": "diagnostics/log/core/dnsmasq", "kea": "diagnostics/log/core/kea"}
+
+_IP = r"\d{1,3}(?:\.\d{1,3}){3}"
+_MAC = r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}"
+_DM_LINE = re.compile(r"^(?:\d+\s+)?DHCP([A-Z]+)\(([^)]*)\)\s*(.*)$")
+_KEA_EVENTS = {"DHCP4_LEASE_OFFER": "offer", "DHCP4_LEASE_ADVERT": "offer", "DHCP4_LEASE_ALLOC": "ack",
+               "DHCP4_LEASE_REUSE": "ack", "DHCP4_INIT_REBOOT": "request", "DHCP4_RELEASE": "release",
+               "DHCP4_RELEASE_DELETED": "release", "DHCP4_RELEASE_EXPIRED": "release",
+               "DHCP4_DECLINE_LEASE": "decline", "DHCP4_PACKET_NAK_0001": "nak", "DHCP4_PACKET_NAK_0002": "nak",
+               "DHCP4_PACKET_NAK_0003": "nak", "DHCP4_PACKET_NAK_0004": "nak", "DHCP4_NO_LEASE_INIT_REBOOT": "nak",
+               "DHCP4_LEASE_ALLOC_FAIL": "no lease", "DHCP4_PACKET_DROP_0001": "dropped"}
+
+
+def lease_rows(backend: str, rows: list[dict]) -> list[dict]:
+    """leases/search rows (dnsmasq or Kea: same fields) -> IPv4 leases."""
+    out = []
+    for r in rows:
+        ip = str(r.get("address") or "")
+        if not re.fullmatch(_IP, ip):
+            continue
+        try:
+            exp = int(float(r.get("expire") or 0)) or None
+        except (TypeError, ValueError):
+            exp = None
+        state = str(r.get("state", "0"))
+        out.append({"backend": backend, "ip": ip, "mac": str(r.get("hwaddr") or "").lower() or None,
+                    "hostname": "" if r.get("hostname") in (None, "*") else r["hostname"], "expire": exp, "interface": r.get("if_name") or None,
+                    "fixed": r.get("lease_type") == "static" or bool(r.get("is_reserved") not in (None, "", "[]", [])),
+                    "active": state in ("0", ""), "client_id": r.get("client_id") or ""})
+    return out
+
+
+def parse_log(backend: str, row: dict) -> dict | None:
+    """One log row (diagnostics/log/core/...) -> a DHCP event, or None.
+    {event (discover, offer, request, ack, nak, release, decline, inform,
+    ...), ip, mac, hostname, interface, detail, when (the router's text)}"""
+    line = str(row.get("line") or "").strip()
+    ev = {"backend": backend, "when": row.get("timestamp"), "ip": None, "mac": None, "hostname": "",
+          "interface": None, "detail": ""}
+    if backend == "dnsmasq":
+        if not str(row.get("process_name") or "").startswith("dnsmasq-dhcp"):
+            return None
+        m = _DM_LINE.match(line)
+        if not m:
+            return None
+        ev["event"], ev["interface"] = m.group(1).lower(), m.group(2) or None
+        extra = []
+        for t in m.group(3).split():
+            if ev["ip"] is None and re.fullmatch(_IP, t):
+                ev["ip"] = t
+            elif ev["mac"] is None and re.fullmatch(_MAC, t.lower()):
+                ev["mac"] = t.lower()
+            else:
+                extra.append(t)
+        if ev["event"] in ("ack", "request", "offer", "inform") and len(extra) == 1:
+            ev["hostname"] = extra[0]
+        else:
+            ev["detail"] = " ".join(extra)
+        return ev
+    if not str(row.get("process_name") or "").startswith("kea-dhcp4"):
+        return None
+    m = re.search(r"\b(DHCP4_[A-Z0-9_]+)\b", line)
+    if not m or m.group(1) not in _KEA_EVENTS:
+        return None
+    ev["event"] = _KEA_EVENTS[m.group(1)]
+    mm = re.search(rf"hwtype=\d+ ({_MAC})", line, re.I)
+    ev["mac"] = mm.group(1).lower() if mm else None
+    mm = re.search(rf"(?:lease|address) ({_IP})", line)
+    ev["ip"] = mm.group(1) if mm else None
+    mm = re.search(r"for (\d+) seconds", line)
+    ev["detail"] = f"lease {mm.group(1)} s" if mm else ""
+    return ev

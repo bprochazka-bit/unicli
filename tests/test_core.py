@@ -773,6 +773,9 @@ class FakeOPNsense:
         self.kea = {"enabled": "0", "interfaces": [], "subnets": [], "reservations": []}
         self.kea_installed = True
         self.n = 0
+        self.leases = {"dnsmasq": [], "kea": []}
+        self.logs = {"dnsmasq": [], "kea": []}
+        self.clock = None   # "Thu Dec 17 11:54:59 UTC 2026"
 
     def bridge_fdb(self):
         return self.fdb
@@ -795,6 +798,16 @@ class FakeOPNsense:
             return {"rows": [dict(r) for r in self.ranges]}
         if path == "dnsmasq/settings/searchHost":
             return {"rows": [dict(h) for h in self.hosts]}
+        if path == "dnsmasq/leases/search":
+            return {"rows": [dict(r) for r in self.leases["dnsmasq"]]}
+        if path == "kea/leases4/search" and self.kea_installed:
+            return {"rows": [dict(r) for r in self.leases["kea"]]}
+        if path.startswith("diagnostics/log/core/"):
+            q = (data or {}).get("searchPhrase", "")
+            rows = [r for r in self.logs[path.split("/")[-1]] if q.lower() in r["line"].lower()]
+            return {"rows": rows[::-1][:int((data or {}).get("rowCount", 100))], "total": len(rows)}
+        if path == "diagnostics/system/systemTime" and self.clock:
+            return {"datetime": self.clock}
         if path == "dnsmasq/service/status":
             return {"status": "running"}
         if path.startswith("kea/") and not self.kea_installed:
@@ -1083,6 +1096,68 @@ class SiteNetworkTest(unittest.TestCase):
         ctl.api_set(self.fw, "dhcp_server", "dnsmasq")
         self.assertEqual(len(opn.ranges), 1)
         self.assertIsNone(self.store.get_device(self.fw)["provision_error"])
+
+    def test_dhcp_leases_and_log(self):
+        """Leases from dnsmasq and Kea with network, UniCLI device and where
+        it is; log lines of both servers parsed into one timeline (router
+        clock in UTC), filtered by MAC."""
+        import datetime
+        ctl, opn = self.ctl, self.opn
+        opn.lan_bridge = True
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
+        ctl.api_network_set("untagged", "lan")
+        ctl.api_network_set(20, "iot", subnet="10.20.0.1/24")
+        vif = next(k for k, v in opn.assigned.items() if v["ipaddr"] == "10.20.0.1")
+        vdev = opn.assigned[vif]["device"]
+        opn.leases["dnsmasq"] = [
+            {"address": "192.168.1.137", "hwaddr": "02:00:00:00:FA:11", "hostname": "laptop", "expire": "1797578325",
+             "if_name": "lan", "lease_type": "dynamic", "is_reserved": ""},
+            {"address": "fd00::5", "hwaddr": "02:00:00:00:fa:12", "if_name": "lan"},           # IPv6: left out
+            {"address": "10.20.0.150", "hwaddr": "02:00:00:00:fa:13", "hostname": "", "expire": "1797578325",
+             "if_name": vif, "lease_type": "static", "is_reserved": "['hwaddr']"}]
+        opn.leases["kea"] = [{"address": "192.168.1.101", "hwaddr": "02:00:00:00:fa:14", "expire": 1797578325,
+                              "hostname": "", "if_name": "lan", "lease_type": "dynamic", "is_reserved": [], "state": 0}]
+        self.store.upsert_device("02:00:00:00:fa:11", name="kitchen-laptop")
+        import time as _t
+        self.store.execute("INSERT INTO clients(mac, device, port, vlan, ip, first_seen, last_seen) VALUES (?,?,?,?,?,?,?)",
+                           ("02:00:00:00:fa:11", self.SW, 3, 0, None, _t.time(), _t.time()))
+        ctl.drivers["opnsense"]._run(self.fw, False)
+        le = ctl.api_dhcp_leases()
+        self.assertEqual([(x["vid"], x["ip"], x["mac"], x["backend"], x["fixed"]) for x in le],
+                         [("0", "192.168.1.101", "02:00:00:00:fa:14", "kea", False),
+                          ("0", "192.168.1.137", "02:00:00:00:fa:11", "dnsmasq", False),
+                          ("20", "10.20.0.150", "02:00:00:00:fa:13", "dnsmasq", True)])
+        self.assertEqual((le[1]["device"], le[1]["where"], le[1]["expire"]),
+                         ("kitchen-laptop", f"{self.store.get_device(self.SW)['name'] or self.SW} port 3", 1797578325))
+        self.assertEqual([x["ip"] for x in ctl.api_dhcp_leases("20")], ["10.20.0.150"])
+        # the log: router clock is UTC, local logs 5 h behind (EST)
+        opn.clock = "Thu Dec 17 11:54:59 UTC 2026"
+        opn.logs["dnsmasq"] = [
+            {"timestamp": "2026-12-17T11:47:07", "process_name": "dnsmasq-dhcp", "line": "DHCPDISCOVER(bridge0) 02:00:00:00:fa:11"},
+            {"timestamp": "2026-12-17T11:47:08", "process_name": "dnsmasq-dhcp",
+             "line": "DHCPACK(bridge0) 192.168.1.137 02:00:00:00:fa:11 laptop"},
+            {"timestamp": "2026-12-17T11:47:09", "process_name": "dnsmasq-dhcp",
+             "line": f"DHCPNAK({vdev}) 10.20.0.9 02:00:00:00:fa:13 wrong network"},
+            {"timestamp": "2026-12-17T11:47:10", "process_name": "dnsmasq", "line": "DHCP read /etc/hosts"}]
+        opn.logs["kea"] = [
+            {"timestamp": "2026-12-17T11:36:22", "process_name": "kea-dhcp4",
+             "line": "INFO  [kea-dhcp4.leases.0x4c] DHCP4_LEASE_ALLOC [hwtype=1 02:00:00:00:fa:14], cid=[no info], "
+                     "tid=0x1: lease 192.168.1.101 has been allocated for 4000 seconds"},
+            {"timestamp": "2026-12-17T11:36:32", "process_name": "kea-dhcp4",
+             "line": "INFO  [kea-dhcp4.hooks.0x4c] HOOKS_LIBRARY_CLOSED DHCP hooks library closed"}]
+        ev = ctl.api_dhcp_log()
+        self.assertEqual([(e["event"], e["ip"], e["mac"], e["vid"], e["backend"]) for e in ev],
+                         [("ack", "192.168.1.101", "02:00:00:00:fa:14", None, "kea"),   # untagged: no subnet here
+                          ("discover", None, "02:00:00:00:fa:11", "0", "dnsmasq"),
+                          ("ack", "192.168.1.137", "02:00:00:00:fa:11", "0", "dnsmasq"),
+                          ("nak", "10.20.0.9", "02:00:00:00:fa:13", "20", "dnsmasq")])
+        want = datetime.datetime(2026, 12, 17, 11, 47, 8, tzinfo=datetime.timezone.utc).timestamp()
+        off = round((datetime.datetime(2026, 12, 17, 11, 54, 59) - datetime.datetime.now(datetime.timezone.utc)
+                     .replace(tzinfo=None)).total_seconds() / 900) * 900
+        self.assertEqual(ev[2]["ts"], want - off)
+        self.assertEqual((ev[2]["hostname"], ev[3]["detail"], ev[0]["detail"]), ("laptop", "wrong network", "lease 4000 s"))
+        self.assertEqual([e["event"] for e in ctl.api_dhcp_log("02-00-00-00-FA-11")], ["discover", "ack"])
+        self.assertEqual(ctl.api_dhcp_log(since=ev[2]["ts"])[0]["event"], "nak")
 
     def test_dhcp_takeover(self):
         """The router's own range and fixed addresses on the LAN become

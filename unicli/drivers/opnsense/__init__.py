@@ -108,6 +108,7 @@ class OPNsenseDriver(PushDriver):
         super().__init__(ctl)
         self._api: dict[str, OPNsense] = {}
         self._fdb_fail: dict[str, float] = {}  # host -> when reading the bridge tables last failed
+        self._clock: dict[str, tuple[float, float]] = {}  # mac -> (router clock offset, when measured)
 
     def api(self, host: str) -> OPNsense:
         a = self._api.get(host)
@@ -343,6 +344,71 @@ class OPNsenseDriver(PushDriver):
                         "router_subnet": next((str(a.get("ipaddr")) for a in addr.get(sc["interface"], [])), None),
                         "reservations": [r for r in res if r["backend"] == sc["backend"]]})
         return out
+
+    def _backends(self, dev: dict) -> list[str]:
+        """dnsmasq, and Kea where the router has it."""
+        return ["dnsmasq"] + (["kea"] if (self.raw(dev).get("dhcp") or {}).get("kea") is not None else [])
+
+    def dhcp_leases(self, dev: dict) -> list[dict]:
+        api = self.api(dev["ip"])
+        raw = self.raw(dev)
+        vid_of = self._vid_of(raw, self.ctl.cfg(dev).get("trunk") or "")
+        out = []
+        for b in self._backends(dev):
+            try:
+                rows = api.rows(dhcp.LEASES[b])
+            except OPNsenseError as e:
+                raise APIError(f"{dev['name'] or dev['mac']}: {b} leases: {e}") from None
+            out += [{**r, "vid": vid_of.get(r["interface"])} for r in dhcp.lease_rows(b, rows)]
+        return out
+
+    def _clock_offset(self, dev: dict, api) -> float:
+        """Seconds the router's local time (its log timestamps) is ahead of UTC."""
+        c = self._clock.get(dev["mac"])
+        if c and time.time() - c[1] < 600:
+            return c[0]
+        import datetime
+        txt = str(api.call("diagnostics/system/systemTime").get("datetime") or "")
+        parts = txt.split()
+        try:  # "Thu Dec 17 11:54:59 UTC 2026": the zone name may be anything
+            local = datetime.datetime.strptime(" ".join(parts[:4] + parts[-1:]), "%a %b %d %H:%M:%S %Y")
+            utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+            off = round((local - utc).total_seconds() / 900) * 900
+        except ValueError:
+            off = 0
+        self._clock[dev["mac"]] = (off, time.time())
+        return off
+
+    def dhcp_log(self, dev: dict, query: str = "", limit: int = 200) -> list[dict]:
+        import datetime
+        api = self.api(dev["ip"])
+        raw = self.raw(dev)
+        off = self._clock_offset(dev, api)
+        tags = {v["vlanif"]: str(v["tag"]) for v in raw.get("vlans", [])
+                if v.get("if") == (self.ctl.cfg(dev).get("trunk") or "") and v.get("vlanif")}
+        vid_of = self._vid_of(raw, self.ctl.cfg(dev).get("trunk") or "")
+        dev_vid = {r["device"]: vid_of[r["identifier"]] for r in raw.get("interfaces", [])
+                   if r.get("identifier") in vid_of and r.get("device")}
+        out = []
+        for b in self._backends(dev):
+            try:
+                j = api.call(dhcp.LOGS[b], {"current": 1, "rowCount": int(limit), "severity": "",
+                                            "searchPhrase": query or "DHCP"})
+            except OPNsenseError as e:
+                raise APIError(f"{dev['name'] or dev['mac']}: {b} log: {e}") from None
+            for r in reversed((j.get("rows") if isinstance(j, dict) else None) or []):  # newest first
+                ev = dhcp.parse_log(b, r)
+                if not ev:
+                    continue
+                try:
+                    t = datetime.datetime.fromisoformat(str(ev["when"]).replace(" ", "T")[:19])
+                    ev["ts"] = t.replace(tzinfo=datetime.timezone.utc).timestamp() - off
+                except ValueError:
+                    ev["ts"] = None
+                ifc = ev.get("interface")  # dnsmasq names the device (bridge0, vlan01)
+                ev["vid"] = dev_vid.get(ifc, tags.get(ifc)) if ifc else None
+                out.append(ev)
+        return sorted(out, key=lambda e: e["ts"] or 0)
 
     def _dhcp_state(self, dev: dict, raw: dict, vid: str, n: dict) -> tuple[str, str] | None:
         """None when the network's DHCP is as it should be, else (state, detail)."""

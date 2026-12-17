@@ -657,6 +657,16 @@ it first needs it, and disables it again only if UniCLI enabled it and no
 subnet is left. Only Kea and dnsmasq are supported. ISC DHCP is
 end-of-life.
 
+`unicli dhcp leases [VLAN|untagged]` lists every lease the routers hand
+out now, from dnsmasq and Kea alike: site network, IP, MAC, hostname,
+the UniCLI device with that MAC, where UniCLI last saw it (access point,
+or switch and port), time left, and whether it is a fixed address.
+`unicli dhcp log [MAC|IP|TEXT] [--follow] [--limit N]` shows the
+servers' recent activity (discover, offer, request, ack, nak, release,
+...) as one timeline in local time; `--follow` keeps printing new
+events. Both only read from the router; how far back the log goes
+depends on the router's log rotation.
+
 Tested on OPNsense 26.7 with the LAN: takeover on dnsmasq, then to Kea
 (offers with gateway and DNS, fixed addresses, a full lease) and back.
 

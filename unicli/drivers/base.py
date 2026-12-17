@@ -285,6 +285,16 @@ class Driver:
         uuid, backend}]}]."""
         return []
 
+    def dhcp_leases(self, dev: dict) -> list[dict]:
+        """The device's DHCP leases now: [{backend, ip, mac, hostname, expire
+        (epoch), interface, vid, fixed, active}]."""
+        return []
+
+    def dhcp_log(self, dev: dict, query: str = "", limit: int = 200) -> list[dict]:
+        """Recent DHCP activity: [{ts (epoch), event, ip, mac, hostname,
+        interface, vid, backend, detail}], oldest first."""
+        return []
+
     def wireless_uplink(self, dev: dict) -> str | None:
         """The MAC of the device this one reaches the network through over
         the air (a mesh parent), or None (wired, or not known)."""

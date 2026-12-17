@@ -858,6 +858,72 @@ class Controller:
                                          f"unicli dhcp takeover {'untagged' if vid == '0' else vid}")
         return {"networks": res, "other": other}
 
+    def _client_where(self) -> dict[str, str]:
+        """MAC -> where UniCLI last saw it: the access point, or the switch
+        and port (uplinks and routers left out; access points preferred)."""
+        best: dict[str, tuple] = {}
+        devs = {d["mac"]: d for d in self.store.devices()}
+        for r in self.api_clients(max_age=900):
+            d = devs.get(r["device"])
+            drv = self.drivers.get((d or {}).get("driver") or drivers.DEFAULT)
+            role = drv.role(d) if d and drv else None
+            if r["uplink"] or role in (None, "router"):
+                continue
+            name = d["name"] or d["mac"]
+            label = name if role == "ap" or r["port"] is None else f"{name} port {r['port']}"
+            rank = (role == "ap", r["last_seen"] or 0)
+            if r["mac"] not in best or rank > best[r["mac"]][0]:
+                best[r["mac"]] = (rank, label)
+        return {m: v[1] for m, v in best.items()}
+
+    def _dhcp_servers(self) -> list[tuple[dict, Driver]]:
+        out = []
+        for d in self.store.devices():
+            drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+            if d["state"] == "adopted" and drv and type(drv).dhcp_leases is not Driver.dhcp_leases:
+                out.append((d, drv))
+        return out
+
+    def api_dhcp_leases(self, network=None) -> list[dict]:
+        """Every DHCP lease the routers hand out now, with the site network,
+        the device UniCLI knows by that MAC and where it is connected."""
+        key = None if network in (None, "") else str(networks.parse_vid(network))
+        where = self._client_where()
+        nets = self.networks()
+        out = []
+        for d, drv in self._dhcp_servers():
+            for le in drv.dhcp_leases(d):
+                if key is not None and le.get("vid") != key:
+                    continue
+                known = self.store.get_device(le["mac"]) if le.get("mac") else None
+                out.append({**le, "server": d["name"] or d["mac"], "server_mac": d["mac"],
+                            "network": nets.get(le.get("vid") or "", {}).get("name"),
+                            "device": known["name"] if known else None,
+                            "where": where.get(le.get("mac") or "")})
+        return sorted(out, key=lambda x: (int(x["vid"]) if x.get("vid") else 9999, ipaddress.IPv4Address(x["ip"])))
+
+    def api_dhcp_log(self, query: str | None = None, limit: int = 200, since: float | None = None) -> list[dict]:
+        """Recent DHCP activity from every router's DHCP servers, oldest
+        first; query: a MAC, an IP or any text the log lines contain."""
+        q = (query or "").strip()
+        m = networks.norm_mac(q) if q else None
+        q = m or q
+        subnets = []
+        for vid, n in self.networks().items():
+            if n.get("subnet"):
+                subnets.append((ipaddress.IPv4Interface(n["subnet"]).network, vid))
+        out = []
+        for d, drv in self._dhcp_servers():
+            for ev in drv.dhcp_log(d, q, int(limit)):
+                if since is not None and (ev.get("ts") or 0) <= since:
+                    continue
+                if not ev.get("vid") and ev.get("ip"):  # Kea logs no interface: place it by address
+                    ip = ipaddress.IPv4Address(ev["ip"])
+                    ev["vid"] = next((vid for net, vid in subnets if ip in net), None)
+                out.append({**ev, "server": d["name"] or d["mac"]})
+        out.sort(key=lambda e: e.get("ts") or 0)
+        return out[-int(limit):]
+
     def api_dhcp_takeover(self, vlan, router: str | None = None, dry_run: bool = False) -> dict:
         """Bring a DHCP range a router serves on a site network, made outside
         UniCLI, under UniCLI: the network gets that range (clients keep
