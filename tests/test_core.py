@@ -4038,6 +4038,14 @@ class RTLPlaygroundTest(unittest.TestCase):
         self.assertEqual((p1["up"], p1["speed"], p1["rx_bytes"], p1["tx_packets"], p1["mac_count"]),
                          (True, 1000, 256, 15, 1))
 
+    def test_ports_in_front_panel_order(self):
+        # the Binardat 2G06-04210GSM firmware reports its ports as 5 4 3 2 1 6
+        raw = json.loads(self.dev()["last_inform"])
+        order = [5, 4, 3, 2, 1, 6, 7, 8, 9]
+        raw["ports"] = sorted(raw["ports"], key=lambda p: order.index(int(p["port"])))
+        d = dict(self.dev(), last_inform=json.dumps(raw))
+        self.assertEqual([p["port"] for p in self.drv.ports(d)], list(range(1, 10)))
+
     def test_vlans_ports_and_services(self):
         cfg = self.ctl.cfg(self.dev())
         cfg["vlans"]["20"] = {"name": "iot net"}

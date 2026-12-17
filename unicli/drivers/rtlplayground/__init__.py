@@ -352,7 +352,9 @@ class RTLPlaygroundDriver(PushDriver):
         if dev.get("desired_cfg"):
             names = {k: v.get("name") for k, v in json.loads(dev["desired_cfg"]).get("ports", {}).items()}
         out = []
-        for p in raw.get("ports", []):
+        # front-panel order: the firmware reports ports in the chip's order,
+        # which on some boards is not (Binardat 2G06-04210GSM: 5 4 3 2 1 6)
+        for p in sorted(raw.get("ports", []), key=lambda x: int(x["port"])):
             i = int(p["port"])
             t = traffic.get(i, {})
             speed = _link_speed(t.get("link", ""))

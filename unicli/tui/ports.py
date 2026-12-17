@@ -283,11 +283,17 @@ class PortsView:
             pins = " " + "▌" * inner + " " if inner > 0 else "▌" * (jw - 2)
         self.s.put(y + 2, x + 1, pins[:jw - 2], col)
         self.s.put(y + 2, x + jw - 1, "│", frame)
-        notch = max(1, (jw - 2) // 3)
-        side = (jw - 2 - notch) // 2
-        self.s.put(y + 3, x, "└" + "─" * side + "┐" + " " * (jw - 4 - 2 * side) + "┌" + "─" * side + "┘"
-                   if jw - 4 - 2 * side >= 0 else "└" + "─" * (jw - 2) + "┘", frame)
-        self.s.put(y + 4, x + side + 1, "└" + "─" * (jw - 4 - 2 * side) + "┘", frame)
+        if "SFP" in str(p.get("media") or ""):   # a cage: rectangular, no latch notch
+            self.s.put(y + 3, x, "│", frame)
+            self.s.put(y + 3, x + 1, (pins if p.get("enabled") is False else "▁" * (jw - 2))[:jw - 2], col)
+            self.s.put(y + 3, x + jw - 1, "│", frame)
+            self.s.put(y + 4, x, "└" + "─" * (jw - 2) + "┘", frame)
+        else:
+            notch = max(1, (jw - 2) // 3)
+            side = (jw - 2 - notch) // 2
+            self.s.put(y + 3, x, "└" + "─" * side + "┐" + " " * (jw - 4 - 2 * side) + "┌" + "─" * side + "┘"
+                       if jw - 4 - 2 * side >= 0 else "└" + "─" * (jw - 2) + "┘", frame)
+            self.s.put(y + 4, x + side + 1, "└" + "─" * (jw - 4 - 2 * side) + "┘", frame)
         num = str(p["port"])
         self.s.put(y + 5, x + (jw - 1 - len(num)) // 2, num, C.accent if selected else C.text)
         tag = "▲" if selected else ("U" if p.get("uplink") else
