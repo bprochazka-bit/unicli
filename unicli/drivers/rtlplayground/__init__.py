@@ -129,6 +129,17 @@ class RTLPlaygroundDriver(PushDriver):
             self._clients[dev["mac"]] = c
         return c[1]
 
+    def firmware_check(self, dev: dict, fresh: bool = False) -> dict | None:
+        return {"latest": None, "available": None, "url": None, "note": "a local build: RTLPlayground publishes no releases"}
+
+    def backup(self, dev: dict) -> list[tuple[str, bytes]]:
+        """The startup configuration (what `config put` restores)."""
+        c = self.connect(dev["ip"], dev["adopt_pass"], dev.get("authkey"))   # not the poller's session
+        try:
+            return [("startup.cfg", c.config().encode())]
+        except RTLPError as e:
+            raise APIError(f"startup configuration: {e}") from None
+
     def _passwords(self, dev: dict) -> list[str]:
         """Passwords the switch may have: the stored one, the site's (a
         password change may have been cut off half-way) and the factory one."""

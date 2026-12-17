@@ -227,9 +227,9 @@ mirror and 802.1X roles), details and connected clients for the selected
 port, and recent events.
 
 Everything the CLI can change can also be done from the TUI. It is
-organised in tabs (Tab / Shift-Tab, or F1-F11): first the whole network
-(F1-F6: Devices, Map, Clients, Networks, Templates, Events), then, after a
-`│` in the tab bar, the selected device (F7-F11: Ports, VLANs, Switch,
+organised in tabs (Tab / Shift-Tab, or F1-F12): first the whole network
+(F1-F7: Devices, Map, Clients, Networks, Templates, Events, Backups), then,
+after a `│` in the tab bar, the selected device (F8-F12: Ports, VLANs, Switch,
 Security, Stats). It opens on Devices, or on Ports with `unicli tui
 DEVICE`.
 
@@ -240,7 +240,8 @@ DEVICE`.
 | Clients | every host on the site networks, as `unicli clients` (reloaded every 15 s) | `s` / `S` sort column / reverse, `/` filter, `o` online only, `w` all / Wi-Fi / wired, `u` unmanaged only, `a` only hosts at one access point or switch (port), picked from a list (again to clear), `n` only hosts new this week, `!` only hosts with an open alert (marked `!`); Enter shows a host's details and recent changes, `h` its history, `e` sets its friendly name, `x` acknowledges its alerts; `d` reserves its address, `D` removes the reservation, `m` allows it by MAC authentication (or changes its VLAN), `M` removes that |
 | Networks | every site VLAN and each router, switch and access point's part of it | read-only; change site VLANs with `unicli site` |
 | Templates | the switch templates and what each one sets | Enter applies the template to the selected switch after showing what would change; `s` saves the selected switch as a template; `e` edits the description and name pattern; `x` deletes |
-| Events | the full event log | `a` toggles this device / all devices |
+| Events | the full event log, or the open alerts | `a` toggles this device / all devices; `!` toggles the open alerts, where `x` acknowledges one and `X` all |
+| Backups | the schedule and the backups kept, with what each holds | `b` backs up now, `u` restores a device's configuration from the selected backup (picked from a list, then confirmed), `c` sets the schedule, how many to keep, which devices and whether UniCLI's database is included |
 | Ports | front panel, port table, details, events | Enter edits the port: name, enabled, PoE, speed, isolation, 802.1X mode, and VLANs (per VLAN untagged / tagged / not a member, or "tag all"). `L` locate, `p` PoE power-cycle, `c` clear counters, `i` details on small screens |
 | VLANs | VLAN list and a VLAN × port membership grid | `a` add, Enter rename, `x` delete, `m` move management to the VLAN |
 | Switch | each setting with its current value | edit name/LEDs, management address (DHCP/static), STP, LLDP/jumbo, SNMP, syslog/NTP, LAGs, mirroring; actions: locate, re-send configuration, reboot, firmware upgrade (file or URL), show the SSH login, forget |
@@ -764,6 +765,7 @@ the other rules are off until enabled:
 | `new-host` | a host UniCLI has never seen joins and nothing makes it known: no friendly name, DHCP reservation or MAC authentication entry. Hosts seen before the rule was enabled are known. Options: `--no-random` (leave out private / random MACs), `--network VLAN\|untagged` (repeat; `all` clears) |
 | `device-offline` | a device UniCLI manages (switch, access point, router) stops reporting; clients coming and going are in the client history, not alerts |
 | `backup-failed` | a configuration backup could not save everything (see Backups) |
+| `firmware-available` | newer firmware is out for a device (see Firmware updates); while on, the service checks once a day |
 | `rogue-dhcp` | a DHCP server UniCLI does not know answers on a site network. The service runs `unicli dhcp probe` every `--interval` minutes (default 15, 5-1440) on the site networks this host has an address on; any offer from a server that isn't the network's expected one is an alert (with its MAC, vendor, the address and router it offered) |
 | `dhcp-down` | the DHCP server a site network should have doesn't answer that check |
 
@@ -800,6 +802,30 @@ In the TUI the top bar shows `! N alerts` on every tab while any are
 open; on the Events tab `!` lists them, `x` acknowledges the selected one
 and `X` all of them.
 
+#### Firmware updates
+
+```sh
+unicli firmware check            # look it up now (or: unicli firmware check DEVICE)
+unicli firmware                  # the last check
+unicli alerts enable firmware-available   # check daily and alert
+```
+
+It lists each device's running and latest firmware, and for each device
+with newer firmware the `unicli upgrade ... --url ... --sha256 ...`
+command that installs it. It installs nothing itself. Where it looks:
+
+| Devices | Source |
+|---|---|
+| UniFi | Ubiquiti's public firmware list (fw-update.ubnt.com, release channel): one request for all models, kept 6 hours |
+| OPNsense | the router's own update status (System > Firmware); the router checks its mirror itself, on its schedule or with its Check button, and UniCLI only reads the answer |
+| Omada, Easy Smart | none: TP-Link publishes no machine-readable list; see TP-Link's support page for the model |
+| RTLPlayground | none: a local build |
+
+UniCLI looks things up online only when you run `unicli firmware check`
+or the `firmware-available` rule is on, and sends nothing about the
+network (a plain GET of the public list). Tested: it found 8.8.16 for the
+lab's U6-Pros (running 6.6.73) and the USW-Lite-8-PoE up to date.
+
 #### Backups
 
 The service backs up every adopted device's configuration on a schedule
@@ -811,7 +837,12 @@ you set (by default daily at 03:30, keeping the last 14), and
   `unicli config load` takes), for every device, even an offline one;
 - what the device itself gives: the router's whole `config.xml` (the
   same file as System > Configuration > Backups), a UniFi device's
-  `system.cfg`;
+  `system.cfg`, an Easy Smart switch's `config.cfg` (what its web page's
+  Backup button saves and Restore takes), an RTLPlayground switch's
+  `startup.cfg` (its startup configuration), an Omada access point's
+  `controller-config.json` (in controller mode: the configuration UniCLI
+  sends it) or `settings.json` (standalone: device, radio and SSID
+  settings as its web interface shows them);
 
 plus `unicli-state.db.gz`, a gzipped, consistent copy of UniCLI's
 database (device keys, RADIUS users, site networks, history, settings) and

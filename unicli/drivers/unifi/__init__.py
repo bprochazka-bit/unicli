@@ -527,6 +527,18 @@ class UniFiDriver(Driver):
                 break
         return False
 
+    def firmware_check(self, dev: dict, fresh: bool = False) -> dict | None:
+        from ... import firmware
+        try:
+            f = firmware.unifi_latest(dev.get("model") or "", fresh)
+        except firmware.FirmwareError as e:
+            raise APIError(str(e)) from None
+        if not f:
+            return {"latest": None, "available": None, "url": None,
+                    "note": f"model {dev.get('model')} is not in Ubiquiti's release list"}
+        return {"latest": f["version"], "available": firmware.newer(f["version"], dev.get("version") or ""),
+                "url": f["url"], "sha256": f["sha256"], "note": f"released {f['date']}"}
+
     def backup(self, dev: dict) -> list[tuple[str, bytes]]:
         """The configuration the device runs (/tmp/system.cfg), over SSH."""
         err: Exception | None = None

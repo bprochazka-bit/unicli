@@ -276,7 +276,8 @@ class TuiTabsTest(unittest.TestCase):
         with unittest.mock.patch.object(appmod, "Screen", lambda win: None):
             t = TUI(None, be, None, m, None)
             self.assertEqual([v.name for v in t.views], ["Devices", "Map", "Clients", "Networks", "Templates",
-                                                         "Events", "Ports", "VLANs", "Switch", "Security", "Stats"])
+                                                         "Events", "Backups", "Ports", "VLANs", "Switch", "Security",
+                                                         "Stats"])
             self.assertEqual(t.view.name, "Devices")                   # the whole network first
             self.assertEqual(t.views[t.device_tabs].name, "Ports")
             m.mac = "aa:bb:cc:00:00:01"                                # the poller picked a device: still Devices
@@ -2404,6 +2405,51 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(acks[-1], {"all": True})
         v.key("!")
         self.assertFalse(v.alerts_mode)
+
+
+class FirmwareTest(unittest.TestCase):
+    def test_versions_and_unifi_list(self):
+        from unicli import firmware
+        self.assertTrue(firmware.newer("8.8.16.20189", "6.6.73.15340"))
+        self.assertFalse(firmware.newer("7.6.11.17272", "7.6.11.17272"))
+        self.assertFalse(firmware.newer("", "7.6.11"))                       # unknown is never "newer"
+        self.assertTrue(firmware.newer("26.7.12", "26.7.11p1-amd64"))
+        lst = {"_embedded": {"firmware": [{"platform": "USL8LPB", "version": "v7.6.12+17300", "sha256_checksum": "ab" * 32,
+                                           "file_size": 1, "updated": "2026-12-01T00:00:00Z",
+                                           "_links": {"data": {"href": "https://fw.example/x.bin"}}}]}}
+        calls = []
+        with unittest.mock.patch.object(firmware, "fetch_json", lambda url: calls.append(url) or lst):
+            f = firmware.unifi_latest("usl8lpb", fresh=True)
+            self.assertEqual(f["version"], "7.6.12.17300")
+            self.assertIsNone(firmware.unifi_latest("NOPE"))                   # cached: no second request
+            self.assertEqual(len(calls), 1)
+
+    def test_check_and_alert(self):
+        import tempfile
+        from unicli import controller
+        from unicli.settings import Settings
+        from unicli.store import Store
+        tmp = tempfile.mkdtemp()
+        ctl = controller.Controller(Settings(state_dir=tmp, drivers=["unifi", "easysmart"]),
+                                    Store(os.path.join(tmp, "s.db")))
+        ctl.store.upsert_device("aa:bb:cc:00:00:01", name="usw", state="adopted", driver="unifi", model="USL8LPB",
+                                version="7.6.11.17272")
+        ctl.store.upsert_device("aa:bb:cc:00:00:02", name="sw", state="adopted", driver="easysmart",
+                                model="TL-SG1024DE", version="1.0.1")
+        from unicli import firmware
+        firmware._unifi.update(at=time.time(), by_model={"USL8LPB": {"version": "7.6.12.17300", "url": "https://x/y",
+                                                                     "sha256": "cd" * 32, "size": 1,
+                                                                     "date": "2026-12-01"}})
+        ctl.api_alert_rule("firmware-available", enabled=True)
+        r = ctl.api_firmware_check()
+        by = {d["name"]: d for d in r["devices"]}
+        self.assertTrue(by["usw"]["available"])
+        self.assertEqual(by["usw"]["sha256"], "cd" * 32)
+        self.assertIsNone(by["sw"]["available"])
+        self.assertIn("TP-Link", by["sw"]["note"])
+        self.assertEqual([a["kind"] for a in ctl.api_alerts()], ["firmware-available"])
+        self.assertEqual(ctl.api_firmware_status()["devices"], r["devices"])
+        firmware._unifi.update(at=0.0, by_model={})
 
 
 class CorrelateGapTest(unittest.TestCase):

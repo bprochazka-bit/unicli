@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import socket
 import sys
@@ -2063,6 +2064,32 @@ def cmd_backup(app: App):
             print(f"last run  {time.strftime('%Y-%m-%d %H:%M', time.localtime(r['last']))} (scheduled)")
 
 
+def cmd_firmware(app: App):
+    """unicli firmware [check] [DEVICE]"""
+    a = app.a
+    if a.action == "check" or a.device:
+        app.note("looking up firmware...")
+        r = app.be.call("firmware_check", device=a.device, fresh=True)
+    else:
+        r = app.be.call("firmware_status")
+    if app.out(r):
+        return
+    if not r["time"]:
+        print("no check yet: unicli firmware check   (or enable the firmware-available alert: daily)")
+        return
+    print(f"checked {time.strftime('%Y-%m-%d %H:%M', time.localtime(r['time']))}")
+    rows = sorted(r["devices"], key=lambda x: (x["available"] is not True, not x["source"], x["name"].lower()))
+    table([[d["name"], d["model"] or "-", d["current"] or "-", d["latest"] or "-",
+            "NEWER" if d["available"] else ("up to date" if d["available"] is False else "unknown"),
+            d["note"] or ""] for d in rows], ["DEVICE", "MODEL", "RUNNING", "LATEST", "STATUS", "NOTE"])
+    ups = [d for d in rows if d["available"] and d.get("url")]
+    if ups:
+        print("\nto install (not done by this command):")
+        for d in ups:
+            print(f"  unicli upgrade {shlex.quote(d['name'])} --url {d['url']}"
+                  + (f" --sha256 {d['sha256']}" if d.get("sha256") else ""))
+
+
 def cmd_ssh_creds(app: App):
     r = app.be.call("ssh_creds", username=app.a.username, password=app.a.password)
     if app.out(r):
@@ -2358,6 +2385,10 @@ def build_parser() -> argparse.ArgumentParser:
                    "DHCP checks (5-1440, default 15)")
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
                    "instead of JSON")
+    p = add("firmware", cmd_firmware, "is newer firmware out? (looks it up online; installs nothing)", dev=False)
+    p.add_argument("action", nargs="?", default="show", choices=("show", "check"),
+                   help="show: the last check; check: look it up now")
+    p.add_argument("device", nargs="?", help="check: only this device")
     p = add("backup", cmd_backup, "configuration backups: now, on a schedule, list, show, restore", dev=False)
     p.add_argument("action", nargs="?", default="list", choices=("list", "now", "show", "restore", "config"))
     p.add_argument("rest", nargs="*", help="now: devices (default: as configured); show: BACKUP (default latest); "

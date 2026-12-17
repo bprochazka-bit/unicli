@@ -12,13 +12,14 @@ from .common import C, Screen, init_colors
 from .forms import TAB, BTAB, Message
 from .model import Model, Poller
 from .ports import PortsView
+from .backups import BackupsView
 from .clients import ClientsView, TopologyView
 from .templates import TemplatesView
 from .views import DevicesView, EventsView, SecurityView, SiteView, StatsView, SwitchView, VlansView
 
 MIN_W, MIN_H = 80, 24
-GLOBAL_HELP = [("Tab / Shift-Tab", "next / previous tab"), ("F1-F11", "jump to a tab: F1-F6 the whole "
-               "network (Devices Map Clients Networks Templates Events), F7-F11 the selected device (Ports "
+GLOBAL_HELP = [("Tab / Shift-Tab", "next / previous tab"), ("F1-F12", "jump to a tab: F1-F7 the whole "
+               "network (Devices Map Clients Networks Templates Events Backups), F8-F12 the selected device (Ports "
                "VLANs Switch Security Stats)"),
                ("[ ]", "previous / next device"),
                ("! N alerts", "top bar: open alerts; the Events tab lists them (!) and acknowledges (x)"), ("r", "refresh now"), ("?", "this help"),
@@ -34,9 +35,9 @@ class TUI:
         self.overlay = None
         # the whole network first, then the selected device (a │ between them in the tab bar)
         self.views = [DevicesView(self), TopologyView(self), ClientsView(self), SiteView(self),
-                      TemplatesView(self), EventsView(self),
+                      TemplatesView(self), EventsView(self), BackupsView(self),
                       PortsView(self), VlansView(self), SwitchView(self), SecurityView(self), StatsView(self)]
-        self.device_tabs = 6          # index of the first per-device tab
+        self.device_tabs = 7          # index of the first per-device tab
         try:
             self.roles = {d["name"]: d["role"] for d in be.call("drivers")}
         except Exception:  # noqa: BLE001 - older service

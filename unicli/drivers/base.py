@@ -239,6 +239,12 @@ class Driver:
         """Ask the device to catch up now. Returns whether that was possible."""
         return False
 
+    def firmware_check(self, dev: dict, fresh: bool = False) -> dict | None:
+        """Is newer firmware out?  {"latest", "available" (True/False/None:
+        unknown), "url" (for unicli upgrade --url), "note"}; None: no online
+        source for this kind of device."""
+        return None
+
     def backup(self, dev: dict) -> list[tuple[str, bytes]]:
         """Files of the device's own configuration for a backup:
         [(file name, content)].  UniCLI's configuration of the device is

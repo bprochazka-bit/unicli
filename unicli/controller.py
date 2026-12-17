@@ -544,6 +544,10 @@ class Controller:
             self._backup_busy = True
             threading.Thread(target=self._backup_scheduled, name="backup", daemon=True).start()
         rules = alerts.config(self.store)["rules"]
+        if rules["firmware-available"].get("enabled") and not self._fw_busy and \
+                time.time() - (self.store.get_setting("firmware_check") or {}).get("time", 0) >= 86400:
+            self._fw_busy = True
+            threading.Thread(target=self._firmware_scheduled, name="firmware-check", daemon=True).start()
         on = [rules[k] for k in alerts.DHCP_KINDS if rules[k].get("enabled")]
         if on and not self._dhcp_watch_busy:
             every = max(5, min(int(r.get("interval") or 15) for r in on)) * 60
@@ -1202,6 +1206,54 @@ class Controller:
                     self.alert("dhcp-down", f"{x['device_name']} ({x['backend']}) did not answer DHCP on {label}",
                                mac=x.get("device"), data={"network": e["network"], "device": x["device_name"],
                                                           "backend": x["backend"]})
+
+    # -- firmware update check (unicli/firmware.py) ------------------------------
+    _fw_busy = False
+
+    def _firmware_scheduled(self) -> None:
+        try:
+            self.api_firmware_check()
+        except Exception:  # noqa: BLE001
+            log.exception("firmware check failed")
+        finally:
+            self._fw_busy = False
+
+    def api_firmware_check(self, device: str | None = None, fresh: bool = False) -> dict:
+        """Look up newer firmware for every adopted device (or one).  Nothing
+        is installed."""
+        devs = [self.resolve(device)] if device else \
+            [d for d in self.store.devices() if d["state"] == "adopted"]
+        rows = []
+        for d in devs:
+            drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+            row = {"mac": d["mac"], "name": d["name"] or d["mac"], "model": d.get("model_display") or d.get("model"),
+                   "driver": d.get("driver"), "current": d.get("version"), "latest": None, "available": None,
+                   "url": None, "note": None, "source": False}
+            try:
+                r = drv.firmware_check(d, fresh) if drv else None
+            except Exception as e:  # noqa: BLE001
+                row["note"] = f"check failed: {e}"
+                row["source"] = True
+            else:
+                if r is None:
+                    row["note"] = "no online source: check the vendor's site"
+                else:
+                    row.update(r, source=True)
+            rows.append(row)
+            if row["available"]:
+                self.alert("firmware-available", f"{row['name']} ({row['model']}): firmware {row['latest']} is out "
+                           f"(running {row['current']})", mac=d["mac"],
+                           data={"current": row["current"], "latest": row["latest"], "url": row["url"]})
+        out = {"time": time.time(), "devices": rows}
+        if not device:
+            self.store.set_setting("firmware_check", out)
+            n = sum(1 for r in rows if r["available"])
+            self.store.event(None, "firmware", f"firmware check: {n} device(s) with newer firmware")
+        return out
+
+    def api_firmware_status(self) -> dict:
+        """The last firmware check (unicli firmware check runs one)."""
+        return self.store.get_setting("firmware_check") or {"time": None, "devices": []}
 
     # -- configuration backups (unicli/backup.py) --------------------------------
     _backup_busy = False

@@ -87,6 +87,24 @@ class OmadaEAPDriver(PushDriver):
             self._clients[dev["mac"]] = c
         return c[1]
 
+    def firmware_check(self, dev: dict, fresh: bool = False) -> dict | None:
+        return {"latest": None, "available": None, "url": None, "note": "TP-Link publishes no machine-readable firmware list: see its support page for the model"}
+
+    def backup(self, dev: dict) -> list[tuple[str, bytes]]:
+        if self.controlled.is_controlled(dev):
+            sess = self.controlled.session(dev["mac"])
+            if sess is None or not sess.negotiation:
+                raise APIError("controller mode, not connected: the configuration it gets can't be rendered")
+            cfg = self.controlled.config(dev, sess.negotiation)
+            return [("controller-config.json", json.dumps(cfg, indent=2, sort_keys=True).encode())]
+        c = self.client(dev)
+        try:
+            snap = {"device": c.device(), "radios": {str(r): v for r, v in c.radios().items()},
+                    "ssids": {str(r): c.ssids(r) for r in (0, 1)}}
+        except Exception as e:  # noqa: BLE001
+            raise APIError(f"settings: {e}") from None
+        return [("settings.json", json.dumps(snap, indent=2, sort_keys=True).encode())]
+
     def stop(self) -> None:
         self.controlled.stop()
         for _, c in self._clients.values():

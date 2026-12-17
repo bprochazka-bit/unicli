@@ -120,6 +120,25 @@ class OPNsenseDriver(PushDriver):
             self._api[host] = a
         return a
 
+    def firmware_check(self, dev: dict, fresh: bool = False) -> dict | None:
+        """The router's own update status (System > Firmware): read only; the
+        router's own check (its schedule or the Check button) fills it."""
+        try:
+            r = self.api(dev["ip"]).call("core/firmware/status")
+        except OPNsenseError as e:
+            raise APIError(f"firmware status: {e}") from None
+        st, msg = r.get("status"), (r.get("status_msg") or "").strip()
+        p = r.get("product") or {}
+        chk = p.get("product_check") or {}
+        if st in ("update", "upgrade"):
+            latest = (chk.get("product_latest") if isinstance(chk, dict) else None) or p.get("product_latest")
+            return {"latest": latest or "?", "available": True, "url": None,
+                    "note": (msg or "updates available") + " (install from the router's System > Firmware)"}
+        if not chk:
+            return {"latest": None, "available": None, "url": None,
+                    "note": "the router has not checked for updates yet (System > Firmware > Check for updates)"}
+        return {"latest": p.get("product_version"), "available": False, "url": None, "note": msg or "up to date"}
+
     def backup(self, dev: dict) -> list[tuple[str, bytes]]:
         """The router's whole config.xml (System > Configuration > Backups)."""
         try:

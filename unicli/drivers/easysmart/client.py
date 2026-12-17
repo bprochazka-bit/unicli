@@ -258,6 +258,22 @@ class EasySmart:
             self.login()  # the request was not processed: a login page came back
             self._req(path, query=query, tolerate_drop=True)
 
+    def backup(self) -> bytes:
+        """The switch's configuration file (System Tools > Backup and Restore:
+        config.cfg, which its web page restores)."""
+        if not self.logged_in:
+            self.login()
+        req = urllib.request.Request(self.base + "/config_back.cgi?btnBackup=Backup",
+                                     headers={"Referer": self.base + "/"})
+        try:
+            with self.opener.open(req, timeout=max(self.timeout, 20)) as r:
+                kind, raw = r.headers.get("Content-Type", ""), r.read()
+        except (urllib.error.URLError, OSError) as e:
+            raise EasySmartError(f"config.cfg: {getattr(e, 'reason', e)}") from None
+        if "octet-stream" not in kind or len(raw) < 64:
+            raise EasySmartError("config.cfg: the switch answered with a page, not the file (session expired?)")
+        return raw
+
     # -- reads ---------------------------------------------------------------
     def sysinfo(self) -> dict:
         d = self.page("SystemInfoRpm.htm", "info_ds")["info_ds"]

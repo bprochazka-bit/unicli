@@ -66,6 +66,19 @@ class EasySmartDriver(PushDriver):
             self._clients[dev["mac"]] = c
         return c[1]
 
+    def firmware_check(self, dev: dict, fresh: bool = False) -> dict | None:
+        return {"latest": None, "available": None, "url": None, "note": "TP-Link publishes no machine-readable firmware list: see its support page for the model"}
+
+    def backup(self, dev: dict) -> list[tuple[str, bytes]]:
+        # a login of its own: the poller's session is left alone
+        c = self.connect(dev["ip"], dev["adopt_user"], dev["adopt_pass"])
+        try:
+            return [("config.cfg", c.backup())]
+        except EasySmartError as e:
+            raise APIError(str(e)) from None
+        finally:
+            c.logout()
+
     def stop(self) -> None:
         for _, c in self._clients.values():
             c.logout()
