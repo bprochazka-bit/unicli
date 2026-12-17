@@ -1142,6 +1142,12 @@ sudo unicli status                        # site_key fingerprint: must match on 
   rejects `system_cfg`, so after every push the controller checks over SSH
   that the device stored exactly what was sent. If not, it logs a
   `provision_failed` event and does not loop.
+  `mgmt_cfg` announces the controller's `capability=notif,fastapply-bg`:
+  with `fastapply-bg` the device's `mcad` runs the apply in the
+  background. Without it, `mcad` waits for `syswrapper.sh apply-config`,
+  which itself waits on `mcad` (`mca-ctrl -t clear-safe-mode`) until that
+  gives up: a change took ~65 s on a USW-Lite-8-PoE (applied after 5 s,
+  then no inform for a minute); with it, 8-11 s, and 6 s on a U6-Pro.
 * **Discovery**: devices broadcast on UDP 10001. Firmware 7.x does not
   answer discovery probes, so `discover` listens instead.
 

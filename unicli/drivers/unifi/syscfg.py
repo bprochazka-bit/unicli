@@ -221,7 +221,7 @@ def _render_acl(acl: dict) -> list[str]:
 def render_mgmt_cfg(cfg: dict | None, authkey: str, cfgversion: str, inform_url: str) -> str:
     led = True if cfg is None else bool(cfg.get("led", True))
     return "\n".join([
-        "capability=notif",
+        "capability=notif,fastapply-bg",   # apply in the background: mcad keeps answering (else ~60 s)
         f"cfgversion={cfgversion}",
         "selfrun_guest_mode=pass",
         f"led_enabled={'true' if led else 'false'}",
