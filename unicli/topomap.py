@@ -92,11 +92,130 @@ def _height(n: dict) -> int:
     return max(BOX_H, sum(_height(c) for c in n["children"]) + GAP * (len(n["children"]) - 1))
 
 
+ISLAND_TITLE = "not connected to the router as far as UniCLI can tell:"
+READABLE = 14      # across: narrower boxes than this and the map goes down instead
+
+
 def render(topo: dict, devices: list[dict] | None = None, hosts: list[dict] | None = None,
-           width: int | None = None) -> tuple[list[str], list[tuple]]:
+           width: int | None = None, layout: str = "auto") -> tuple[list[str], list[tuple]]:
     """The map as text lines, and marks (row, col, length, kind) for colour:
-    kind is 'online', 'offline', 'box', 'line', 'mesh', 'guess' or 'title'."""
+    kind is 'online', 'offline', 'box', 'line', 'mesh', 'guess' or 'title'.
+    layout: across (left to right), down (indented, top to bottom: any
+    depth fits a narrow window), or auto: across when it fits width with
+    readable boxes."""
     roots = build(topo, devices, hosts)
+    if layout == "across" or (layout == "auto" and not width):
+        lines, marks, _ = _across(roots, width)
+    elif layout == "down":
+        lines, marks = _down(roots, width)
+    else:
+        lines, marks, narrowest = _across(roots, width)
+        if narrowest < READABLE or max(map(len, lines), default=0) > width:
+            lines, marks = _down(roots, width)
+    unplaced = topo.get("unplaced") or []
+    if unplaced:
+        lines.append("")
+        lines.append("not placed yet: " + ", ".join(f"{n['name']} ({n['role']})" for n in unplaced))
+        marks.append((len(lines) - 1, 0, 15, "title"))
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines, marks
+
+
+def _box_lines(n: dict, w: int, top: str = "") -> list[str]:
+    dot = {True: "● ", False: "○ "}.get(n["online"], "")
+
+    def fit(s, k):
+        return s if len(s) <= k else s[:k - 1] + "…"
+    border = "─" * (w + 2)
+    if top:
+        t = f" {fit(top, w - 1)} "
+        border = "─" + t + "─" * (w + 1 - len(t))
+    return (["┌" + border + "┐"] + ["│ " + fit(x, w).ljust(w) + " │" for x in
+                                     (dot + n["name"], n["role"], n["ip"], n["info"])]
+            + ["└" + "─" * (w + 2) + "┘"])
+
+
+INDENT = 5
+
+
+def _down(roots: list[dict], width: int | None) -> tuple[list[str], list[tuple]]:
+    """Top to bottom: each child box indented under its parent, joined by
+    a line from the parent's bottom edge; the ports of the link are on the
+    child's top edge ("igc0 → p10")."""
+    deepest = max((d for r in roots for d in _depths(r, 0)), default=0)
+    need = max([NAME_MIN] + [max(len(n["name"]) + 2, len(n["role"]), len(n["ip"]), len(n["info"]),
+                                 len(_edge(n)) + 2) for r in roots for n in _walk(r)])
+    w = min(NAME_MAX + 4, need)
+    if width:
+        w = max(NAME_MIN, min(w, width - deepest * INDENT - 4))
+    out: list[str] = []
+    marks: list[tuple] = []
+
+    def put(y, x, text):
+        while len(out) <= y:
+            out.append("")
+        ln = out[y].ljust(x + len(text))
+        out[y] = ln[:x] + text + ln[x + len(text):]
+
+    def draw(n, d, y) -> int:
+        """Draws n and its subtree from row y; returns the next free row."""
+        x = d * INDENT
+        for i, ln in enumerate(_box_lines(n, w, _edge(n) if d else "")):
+            put(y + i, x, ln)
+        state = "online" if n["online"] else ("offline" if n["online"] is False else "box")
+        dot = 2 if n["online"] is not None else 0
+        marks.append((y + 1, x + 2, min(len(n["name"]) + dot, w), state))
+        if d and _edge(n):
+            marks.append((y, x + 2, min(len(_edge(n)), w), {"mesh": "mesh", "guess": "guess"}.get(n["style"],
+                                                                                                   "line")))
+        nxt = y + BOX_H
+        if not n["children"]:
+            return nxt
+        tx = x + 2
+        put(y + BOX_H - 1, tx, "┬")
+        rows = []
+        for c in n["children"]:
+            row = nxt + 2
+            rows.append((row, c))
+            nxt = draw(c, d + 1, nxt)
+        last = rows[-1][0]
+        for r in range(y + BOX_H, last + 1):
+            put(r, tx, "│")
+            marks.append((r, tx, 1, "line"))
+        for row, c in rows:
+            hch = {"mesh": "┄", "guess": "╌"}.get(c["style"], "─")
+            put(row, tx, ("└" if row == last else "├") + hch * (x + INDENT - tx - 1))
+            put(row, x + INDENT, "┤")
+            marks.append((row, tx, x + INDENT - tx, "mesh" if c["style"] == "mesh" else
+                          ("guess" if c["style"] == "guess" else "line")))
+        return nxt
+
+    y = 0
+    for i, r in enumerate(roots):
+        if r["island"] and (i == 0 or roots[i - 1]["island"] != r["island"]):
+            put(y, 0, ISLAND_TITLE)
+            marks.append((y, 0, len(ISLAND_TITLE), "title"))
+            y += 1
+        y = draw(r, 0, y) + 1
+    return [ln.rstrip() for ln in out], marks
+
+
+def _edge(n: dict) -> str:
+    a, b = n.get("from_port") or "", n.get("to_port") or ""
+    sep = " ┄ " if n.get("style") == "mesh" else " → "
+    if n.get("style") == "mesh":
+        return f"mesh{sep}{b}" if b else "mesh"
+    return f"{a}{sep}{b}" if a and b else (a or b)
+
+
+def _depths(n, d):
+    yield d
+    for c in n["children"]:
+        yield from _depths(c, d + 1)
+
+
+def _across(roots: list[dict], width: int | None) -> tuple[list[str], list[tuple], int]:
     widths: dict[int, int] = {}
     _box_w(roots, 0, widths)
     edges = [(c.get("from_port") or "", c.get("to_port") or "") for r in roots for c in _walk(r) if c is not r]
@@ -188,22 +307,14 @@ def render(topo: dict, devices: list[dict] | None = None, hosts: list[dict] | No
 
     y = 0
     for i, r in enumerate(roots):
-        if i and r["island"] and (i == 0 or roots[i - 1]["island"] != r["island"]):
-            title = "not connected to the router as far as UniCLI can tell:"
-            put(y, 0, title)
-            marks.append((y, 0, len(title), "title"))
+        if r["island"] and (i == 0 or roots[i - 1]["island"] != r["island"]):
+            put(y, 0, ISLAND_TITLE)
+            marks.append((y, 0, len(ISLAND_TITLE), "title"))
             y += 1
         draw(r, 0, y)
         y += _height(r) + GAP
     lines = ["".join(r).rstrip() for r in rows]
-    unplaced = topo.get("unplaced") or []
-    if unplaced:
-        lines.append("")
-        lines.append("not placed yet: " + ", ".join(f"{n['name']} ({n['role']})" for n in unplaced))
-        marks.append((len(lines) - 1, 0, 15, "title"))
-    while lines and not lines[-1]:
-        lines.pop()
-    return lines, marks
+    return lines, marks, min(widths.values(), default=NAME_MAX)
 
 
 def _walk(n):

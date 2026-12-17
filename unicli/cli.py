@@ -357,7 +357,8 @@ def cmd_topology(app: App):
     if app.a.map:
         from . import topomap
         width = app.a.width or (shutil.get_terminal_size((0, 0)).columns if sys.stdout.isatty() else 0)
-        lines, _ = topomap.render(t, app.be.call("devices"), app.be.call("hosts")["hosts"], width=width or None)
+        lines, _ = topomap.render(t, app.be.call("devices"), app.be.call("hosts")["hosts"], width=width or None,
+                                  layout=app.a.layout)
         print("\n".join(lines) if lines else "no devices placed yet")
         return
     if t["links"]:
@@ -2167,6 +2168,9 @@ def build_parser() -> argparse.ArgumentParser:
             aliases=["topo"])
     p.add_argument("-m", "--map", action="store_true", help="draw a map: boxes and lines, ports, client counts")
     p.add_argument("-W", "--width", type=int, help="map: fit this many columns (default: the terminal's)")
+    p.add_argument("--layout", choices=("auto", "across", "down"), default="auto",
+                   help="map: across (left to right), down (indented, any depth fits), or auto (default: across "
+                        "when it fits the width readably)")
     p = add("link", cmd_link, "declare (or remove) a cable the controller cannot find itself", dev=False)
     p.add_argument("action", choices=["list", "add", "remove"], help="what to do")
     p.add_argument("a", nargs="?", default="", help="DEVICE:PORT (device 'controller' is this host)")

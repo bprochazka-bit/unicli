@@ -241,7 +241,7 @@ organised in tabs (Tab / Shift-Tab, or F1-F10):
 | Site | every site VLAN and each router, switch and access point's part of it | read-only; change site VLANs with `unicli site` |
 | Templates | the switch templates and what each one sets | Enter applies the template to the selected switch after showing what would change; `s` saves the selected switch as a template; `e` edits the description and name pattern; `x` deletes |
 | Clients | every host on the site networks, as `unicli clients` (reloaded every 15 s) | `s` / `S` sort column / reverse, `/` filter, `o` online only, `w` all / Wi-Fi / wired, `u` unmanaged only, `a` only hosts at one access point or switch (port), picked from a list (again to clear), `n` only hosts new this week, `!` only hosts with an open alert (marked `!`); Enter shows a host's details and recent changes, `h` its history, `e` sets its friendly name, `x` acknowledges its alerts; `d` reserves its address, `D` removes the reservation, `m` allows it by MAC authentication (or changes its VLAN), `M` removes that |
-| Map | the topology map, as `unicli topology --map` (reloaded every 30 s) | arrows / PgUp / PgDn / Home / End scroll, `f` fits the window width or shows full size, `r` reloads |
+| Map | the topology map, as `unicli topology --map` (reloaded every 30 s) | arrows / PgUp / PgDn / Home / End scroll, `t` layout (auto / across / down), `f` fits the window width or shows full size, `r` reloads |
 
 VLANs, Switch and Security are switch settings: with a router or an access
 point selected they point to the Site tab instead.
@@ -412,7 +412,19 @@ on its ports, or Wi-Fi clients). Each line carries the port at each end;
 `┄` is a wireless mesh uplink and `╌` a guessed link. The map fits the
 terminal width (`-W N` for another, e.g. when piping; boxes narrow
 first, port names are kept); groups not connected to the router and
-devices not placed yet come below. Links come from (most trusted first):
+devices not placed yet come below. When left to right would need boxes
+too narrow to read (a deep network), the map goes top to bottom instead:
+each device's box indented under its parent, with the link's ports on
+the box's top edge (`igc0 → p10`, `mesh`), so any depth fits a narrow
+window. `--layout across|down` picks one; in the TUI `t` cycles auto /
+across / down.
+
+A switch without a readable MAC table (TP-Link Easy Smart) can't show
+which of its ports this host is on: if the map leaves the controller
+apart, find the port by sending a burst (e.g. `ping -i 0.005 -c 6000`
+to the router from that interface) and watching which port's packet
+counters jump, then declare it: `unicli link add controller:enp2s0
+TL-SG1024DE:4`. Links come from (most trusted first):
 
 | From | How |
 |---|---|

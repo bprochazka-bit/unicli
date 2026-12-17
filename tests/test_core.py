@@ -2053,8 +2053,8 @@ class TopoMapTest(unittest.TestCase):
              "port": "ap-garden (port unknown)"},
             {"name": "edge", "role": "switch", "depth": 2, "via": "guess", "island": 0, "from": "core port 5",
              "port": "edge port 1"},
-            {"name": "gw", "role": "router", "depth": 1, "via": "lldp", "island": 0, "from": "core port 6",
-             "port": "gw igc2"},
+            {"name": "nas", "role": "switch", "depth": 1, "via": "lldp", "island": 0, "from": "gw igc2",
+             "port": "nas port 1"},
             {"name": "controller", "role": "controller", "depth": 0, "via": None, "island": 1, "from": None,
              "port": None},
             {"name": "lab", "role": "switch", "depth": 1, "via": "fdb", "island": 1, "from": "controller enp1s0",
@@ -2089,10 +2089,23 @@ class TopoMapTest(unittest.TestCase):
         self.assertIn("├", lines[row + 1])                   # and leaves the parent's box
         kinds = {k for *_, k in marks}
         self.assertTrue({"online", "offline", "line", "mesh", "guess", "title"} <= kinds)
-        for w, fits in ((100, 100), (80, 80), (60, 80)):   # four levels need 80 at least
+        for w in (100, 80, 60):   # too narrow for readable boxes across: the map goes down
             narrow, _ = topomap.render(self.TOPO, self.DEVS, self.HOSTS, width=w)
-            self.assertLessEqual(max(map(len, narrow)), fits)
+            self.assertLessEqual(max(map(len, narrow)), w)
             self.assertIn("p24", "\n".join(narrow))       # ports survive narrowing
+        across, _ = topomap.render(self.TOPO, self.DEVS, self.HOSTS, width=60, layout="across")
+        self.assertGreater(max(map(len, across)), 60)      # forced across: as narrow as it gets
+        down, dmarks = topomap.render(self.TOPO, self.DEVS, self.HOSTS, layout="down")
+        text = "\n".join(down)
+        self.assertIn("┌─ igc1 → p24 ", text)               # the ports on the child's top edge
+        self.assertIn("┌─ mesh ", text)
+        self.assertIn("└┄┄┤", text)                         # mesh uplink line
+        self.assertIn("└╌╌┤", text)                         # guessed link
+        row = next(i for i, ln in enumerate(down) if "● core" in ln)
+        self.assertTrue(down[row + 1].lstrip("│ ").startswith(("├──┤", "└──┤")))
+        self.assertIn(topomap.ISLAND_TITLE, text)
+        self.assertTrue(down[-1].startswith("not placed yet"))
+        self.assertTrue({"online", "offline", "line", "mesh", "guess", "title"} <= {k for *_, k in dmarks})
         self.assertEqual(topomap.render({"tree": []})[0], [])
 
     def test_tui_view(self):
@@ -2114,6 +2127,15 @@ class TopoMapTest(unittest.TestCase):
         self.assertTrue(any("not placed yet" in t for _, _, t in drawn))
         v.key("f")
         self.assertFalse(v.fit)
+        v.key("t")
+        self.assertEqual(v.layout, "across")
+        v.key("t")
+        drawn.clear()
+        v.draw(2, 40, 70)
+        rows: dict = {}
+        for y, x, t in sorted(drawn, key=lambda d: (d[0], d[1])):
+            rows[y] = rows.get(y, "").ljust(x) + t
+        self.assertTrue(any("┌─ igc1 → p24" in r for r in rows.values()))
 
 
 class CorrelateGapTest(unittest.TestCase):

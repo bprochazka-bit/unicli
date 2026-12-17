@@ -499,8 +499,9 @@ class ClientsView(ListView):
 class TopologyView:
     """The topology map (unicli topology --map), scrollable."""
     name = "Map"
-    hints = [("↑↓←→", "scroll"), ("PgUp/PgDn", "page"), ("f", "fit width"), ("r", "reload")]
+    hints = [("↑↓←→", "scroll"), ("PgUp/PgDn", "page"), ("t", "layout"), ("f", "fit width"), ("r", "reload")]
     help = [("↑↓ ←→", "scroll the map"), ("PgUp PgDn Home End", "page / top / bottom"),
+            ("t", "layout: auto (across when it fits) → across (left to right) → down (indented)"),
             ("f", "toggle: fit the map to the window width (narrower boxes) / full size"),
             ("r", "reload now (it reloads every 30 s)"),
             ("", "● online ○ offline; lines carry the port at each end; ┄ a wireless mesh uplink, "
@@ -512,6 +513,7 @@ class TopologyView:
         self.loaded_at, self.loading = 0.0, False
         self.top = self.left = 0
         self.fit = True
+        self.layout = "auto"
 
     @property
     def s(self):
@@ -545,6 +547,9 @@ class TopologyView:
             self.top = 10 ** 6
         elif ch == "f":
             self.fit, self.left = not self.fit, 0
+        elif ch == "t":
+            self.layout = {"auto": "across", "across": "down", "down": "auto"}[self.layout]
+            self.top = self.left = 0
         elif ch == "r":
             self.maybe_load(force=True)
         else:
@@ -557,7 +562,10 @@ class TopologyView:
         if not self.data:
             self.s.put(y + 1, 2, "loading…", C.dim)
             return
-        lines, marks = topomap.render(*self.data, width=w - 3 if self.fit else None)
+        lines, marks = topomap.render(*self.data, width=w - 3 if self.fit else None,
+                                      layout="auto" if self.layout == "auto" and not self.fit else self.layout)
+        if self.layout == "auto" and not self.fit:
+            lines, marks = topomap.render(*self.data, width=None, layout="across")
         if not lines:
             self.s.put(y + 1, 2, "no devices placed yet: unicli topology, unicli link add", C.dim)
             return
@@ -567,7 +575,7 @@ class TopologyView:
         self.left = max(0, min(self.left, widest - (w - 3)))
         info = f"{len(lines)} rows" + (f" · {self.top + 1}-{min(len(lines), self.top + rows)}" if len(lines) > rows
                                        else "") + (f" · column {self.left + 1}" if self.left else "")
-        self.s.put(y, 2, info + ("" if self.fit else " · full size (f: fit)"), C.dim)
+        self.s.put(y, 2, info + f" · layout {self.layout}" + ("" if self.fit else " · full size (f: fit)"), C.dim)
         attr = {"online": C.ok, "offline": C.err, "box": C.text, "line": C.accent, "mesh": C.warn,
                 "guess": C.dim, "title": C.warn}
         by_row: dict = {}
