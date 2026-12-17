@@ -9,7 +9,7 @@ import time
 
 from ..cli import _sort_hosts, fmt_ago
 from .common import C
-from .forms import ENTER, Confirm, Field, Form, Message, info
+from .forms import ENTER, ESC, Confirm, Field, Form, Message, info
 from .views import ListView
 
 SORTS = ["ip", "name", "mac", "vendor", "vlan", "where", "dhcp", "seen"]
@@ -43,6 +43,46 @@ def matches(h: dict, text: str) -> bool:
                                                          "network", "reserved", "mac_auth"))
 
 
+HISTORY_TEXT = {"new": "first seen", "ip": "address", "moved": "moved", "network": "network", "name": "name",
+                "online": "online", "offline": "offline"}
+
+
+def history_line(e: dict) -> str:
+    when = time.strftime("%m-%d %H:%M", time.localtime(e["ts"]))
+    detail = f"{e['old']} → {e['new']}" if e.get("old") and e.get("new") else (e.get("new") or e.get("old") or "")
+    return f"{when}  {HISTORY_TEXT.get(e['kind'], e['kind']):<10} {detail}"
+
+
+class Picker:
+    """A pick list: ↑↓ to choose, Enter to take it, Esc to cancel."""
+
+    def __init__(self, title: str, items: list[tuple], on_pick, width: int = 56):
+        self.title, self.items, self.on_pick, self.width = title, items, on_pick, width
+        self.sel, self.closed = 0, False
+
+    def key(self, ch) -> None:
+        if ch == ESC:
+            self.closed = True
+        elif ch in (curses.KEY_DOWN, "j"):
+            self.sel = min(len(self.items) - 1, self.sel + 1)
+        elif ch in (curses.KEY_UP, "k"):
+            self.sel = max(0, self.sel - 1)
+        elif ch in ENTER and self.items:
+            self.closed = True
+            self.on_pick(self.items[self.sel][0])
+
+    def draw(self, s) -> None:
+        h, _ = s.size
+        rows = max(1, min(len(self.items), h - 8))
+        y, x, bh, bw = s.popup(rows + 4, self.width, self.title)
+        top = max(0, min(self.sel - rows // 2, len(self.items) - rows))
+        for i, (_, label) in enumerate(self.items[top:top + rows]):
+            sel = top + i == self.sel
+            s.put(y + 1 + i, x + 1, (" ▸ " if sel else "   ") + label.ljust(bw - 6), C.sel if sel else C.text,
+                  maxw=bw - 2)
+        s.put(y + bh - 1, x + bw - 26, " ⏎ choose  esc cancel ", C.accent)
+
+
 class HostDetails(Message):
     """The host's details; d D m M close it and start that action."""
 
@@ -52,18 +92,22 @@ class HostDetails(Message):
 
     def key(self, ch) -> None:
         self.closed = True
-        if ch in ("d", "D", "m", "M"):
+        if ch in ("d", "D", "m", "M", "h"):
             self.view.act(ch, self.host)
 
 
 class ClientsView(ListView):
     name = "Clients"
-    hints = [("↑↓", "host"), ("⏎", "details"), ("d", "reserve"), ("m", "mac auth"), ("s", "sort"),
-             ("/", "filter")]
+    hints = [("↑↓", "host"), ("⏎", "details"), ("a", "at device"), ("/", "filter"), ("s", "sort"),
+             ("h", "history"), ("d", "reserve"), ("m", "mac auth")]
     help = [("↑↓ PgUp PgDn", "select a host"), ("Enter", "details of the host"),
             ("s / S", "next sort column / reverse the sort"), ("/", "filter by text (empty: all)"),
             ("o", "toggle: online hosts only"), ("w", "cycle: all / Wi-Fi / wired"),
             ("u", "toggle: leave out devices UniCLI manages"),
+            ("a", "only hosts connected now to one access point or switch (port): e.g. before "
+                  "decommissioning it; again to clear"),
+            ("n", "toggle: only hosts first seen in the last 7 days"),
+            ("h", "the host's history: first seen, address and place changes, online / offline"),
             ("d", "reserve the host's address on its network's DHCP server"),
             ("D", "remove the host's DHCP reservation"),
             ("m", "allow the host by MAC authentication (RADIUS MAC rule), or change its VLAN"),
@@ -78,6 +122,8 @@ class ClientsView(ListView):
         self.loading = False
         self.sort, self.reverse = 0, False
         self.filter, self.online, self.link, self.unmanaged = "", False, 0, False
+        self.at: tuple | None = None   # (device name, port or None)
+        self.new_only, self.new_macs = False, set()
 
     # -- data -----------------------------------------------------------
     def maybe_load(self, force: bool = False) -> None:
@@ -89,6 +135,10 @@ class ClientsView(ListView):
             try:
                 r = self.app.call("hosts")
                 self.hosts, self.warnings = r["hosts"], r.get("warnings") or []
+                try:
+                    self.new_macs = {x["mac"] for x in self.app.call("hosts_new", days=7)}
+                except Exception:  # noqa: BLE001 -- an older service without history
+                    self.new_macs = set()
             except Exception as e:  # noqa: BLE001
                 self.app.say(f"clients: {e}", C.err)
             finally:
@@ -104,6 +154,10 @@ class ClientsView(ListView):
             hs = [h for h in hs if h.get("link") == LINKS[self.link]]
         if self.unmanaged:
             hs = [h for h in hs if not h.get("managed")]
+        if self.at:
+            hs = [h for h in hs if h.get("at") == self.at[0] and (self.at[1] is None or h.get("port") == self.at[1])]
+        if self.new_only:
+            hs = [h for h in hs if h["mac"] in self.new_macs]
         if self.filter:
             hs = [h for h in hs if matches(h, self.filter)]
         return _sort_hosts(hs, SORTS[self.sort], self.reverse)
@@ -133,14 +187,22 @@ class ClientsView(ListView):
             self.unmanaged, self.sel = not self.unmanaged, 0
         elif ch == "/":
             self.form_filter()
+        elif ch == "a":
+            if self.at:
+                self.at, self.sel = None, 0
+                self.app.say("showing hosts anywhere", C.dim)
+            else:
+                self.pick_at()
+        elif ch == "n":
+            self.new_only, self.sel = not self.new_only, 0
         elif ch == "r":
             self.maybe_load(force=True)
             self.app.say("reloading clients…", C.dim)
         elif h is None:
-            return ch in ENTER or ch in ("d", "D", "m", "M")
+            return ch in ENTER or ch in ("d", "D", "m", "M", "h")
         elif ch in ENTER:
             self.details(h)
-        elif ch in ("d", "D", "m", "M"):
+        elif ch in ("d", "D", "m", "M", "h"):
             self.act(ch, h)
         else:
             return False
@@ -148,7 +210,51 @@ class ClientsView(ListView):
 
     def act(self, ch, h: dict) -> None:
         {"d": self.form_reserve, "D": self.confirm_unreserve, "m": self.form_mac_auth,
-         "M": self.confirm_no_mac_auth}[ch](h)
+         "M": self.confirm_no_mac_auth, "h": self.history}[ch](h)
+
+    def pick_at(self) -> None:
+        """Choose an access point or switch (then a port) the hosts are connected to now."""
+        count: dict = {}
+        ports: dict = {}
+        for h in self.hosts:
+            if h.get("at"):
+                count[h["at"]] = count.get(h["at"], 0) + 1
+                if h.get("port") is not None:
+                    ports.setdefault(h["at"], {}).setdefault(h["port"], 0)
+                    ports[h["at"]][h["port"]] += 1
+        if not count:
+            self.app.say("no host is placed on an access point or switch port yet", C.warn)
+            return
+
+        def take_port(dev, port):
+            self.at, self.sel = (dev, port), 0
+            self.app.say(f"hosts at {dev}" + (f" port {port}" if port is not None else ""), C.accent)
+
+        def took(dev):
+            ps = ports.get(dev) or {}
+            if len(ps) > 1:
+                items = [(None, f"all ports ({count[dev]} hosts)")] + [
+                    (p, f"port {p}  ({n} host{'s' if n != 1 else ''})") for p, n in sorted(ps.items())]
+                self.app.overlay = Picker(f"{dev}: which port", items, lambda p: take_port(dev, p))
+            else:
+                take_port(dev, None)
+        kind = {h["at"]: ("Wi-Fi" if h.get("link") == "wifi" else "wired") for h in self.hosts if h.get("at")}
+        items = [(d, f"{d}  ({n} host{'s' if n != 1 else ''}, {kind[d]})")
+                 for d, n in sorted(count.items(), key=lambda x: (-x[1], x[0].lower()))]
+        self.app.overlay = Picker("hosts connected to", items, took)
+
+    def history(self, h: dict) -> None:
+        try:
+            ev = self.app.call("host_history", mac=h["mac"], limit=200)
+        except Exception as e:  # noqa: BLE001
+            self.app.say(f"history: {e}", C.err)
+            return
+        rows, _ = self.s.size
+        lines = [(history_line(e), C.text) for e in ev[:max(3, rows - 8)]] or [
+            ("nothing recorded yet (changes are recorded every 2 minutes in service mode)", C.dim)]
+        if len(ev) > rows - 8:
+            lines.append((f"… {len(ev) - (rows - 8)} older: unicli clients history {h['mac']}", C.dim))
+        self.app.overlay = Message(f"history of {h.get('name') or h['mac']}", lines, width=90)
 
     def _done(self, text: str) -> None:
         self.app.say(text, C.ok)
@@ -175,7 +281,13 @@ class ClientsView(ListView):
                 ("last seen", fmt_ago(h.get("last_seen")) if h.get("last_seen") else None),
                 ("seen by", ", ".join(h.get("seen_by") or []))]
         lines = [(f"{k:<11} {v}", C.text) for k, v in rows if v not in (None, "", "-")]
-        lines += [("", 0), ("d reserve · D unreserve · m MAC auth · M remove MAC auth", C.dim)]
+        try:
+            ev = self.app.call("host_history", mac=h["mac"], limit=5)
+        except Exception:  # noqa: BLE001
+            ev = []
+        if ev:
+            lines += [("", 0), ("recent changes", C.heading)] + [(history_line(e), C.text) for e in ev]
+        lines += [("", 0), ("d reserve · D unreserve · m MAC auth · M remove MAC auth · h history", C.dim)]
         self.app.overlay = HostDetails(self, h, h.get("name") or h["mac"], lines, width=72)
 
     def form_reserve(self, h: dict) -> None:
@@ -265,6 +377,10 @@ class ClientsView(ListView):
             flt.append(LINKS[self.link])
         if self.unmanaged:
             flt.append("unmanaged")
+        if self.at:
+            flt.append(f"at {self.at[0]}" + (f" port {self.at[1]}" if self.at[1] is not None else ""))
+        if self.new_only:
+            flt.append("new this week")
         if self.filter:
             flt.append(f"/{self.filter}")
         status = "loading…" if not self.loaded_at else f"{len(rows)} of {len(self.hosts)} hosts"

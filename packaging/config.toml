@@ -12,6 +12,7 @@ interface = "enp1s0"
 inform_interval = 10
 stats_interval = 60
 stats_retention_days = 30
+history_retention_days = 365   # client history: unicli clients history / new
 
 # Group allowed to use the service's control socket ("" = root only).
 socket_group = ""

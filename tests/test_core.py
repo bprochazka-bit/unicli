@@ -359,11 +359,13 @@ class TuiEditorTest(unittest.TestCase):
         calls = []
         hosts = [
             {"mac": "02:00:00:00:fa:02", "ip": "192.168.1.20", "name": "printer", "vendor": "Acme", "vlan": "0",
-             "network": "lan", "link": "wired", "where": "sw port 3", "online": True, "managed": None,
+             "network": "lan", "link": "wired", "where": "sw port 3", "at": "sw", "port": 3, "online": True,
+             "managed": None,
              "reserved": "192.168.1.20", "mac_auth": None, "dhcp": "fixed", "last_seen": time.time(),
              "seen_by": ["sw"], "random": False, "ssid": None, "band": None, "signal": None},
             {"mac": "02:00:00:00:fa:01", "ip": "192.168.1.9", "name": "phone", "vendor": None, "vlan": "0",
-             "network": "lan", "link": "wifi", "where": "ap", "online": False, "managed": None,
+             "network": "lan", "link": "wifi", "where": "ap", "at": "ap", "port": None, "online": False,
+             "managed": None,
              "reserved": None, "mac_auth": "vlan 20", "dhcp": "dynamic", "last_seen": time.time() - 9000,
              "seen_by": ["ap"], "random": True, "ssid": "home", "band": "5g", "signal": -60}]
 
@@ -378,11 +380,14 @@ class TuiEditorTest(unittest.TestCase):
                     return {"mac": p["mac"], "ip": p["ip"], "network": "0", "name": p["name"]}
                 if method == "host_mac_auth":
                     return {"mac": p["mac"], "name": p["name"], "vlan": p["vlan"], "added": True}
+                if method == "host_history":
+                    return [{"ts": 1797500000, "kind": "moved", "old": "ap1", "new": "ap", "mac": p["mac"]}]
                 return {}
 
             def say(self, text, attr=0, sticky=False):
                 self.said = text
         app = App()
+        app.s = SimpleNamespace(size=(40, 120))
         v = ClientsView(app)
         v.hosts, v.loaded_at = hosts, time.time()
         self.assertEqual([h["name"] for h in v.rows()], ["phone", "printer"])  # by IP
@@ -421,6 +426,35 @@ class TuiEditorTest(unittest.TestCase):
         self.assertIsInstance(app.overlay, Confirm)
         app.overlay.key("y")
         self.assertEqual(acts()[-1], ("host_mac_auth_remove", {"mac": "02:00:00:00:fa:01"}))
+        # explicit "where": pick the device (most hosts first), then for a switch with several ports a port
+        import curses
+        from unicli.tui.clients import Picker
+        hosts.append({**hosts[0], "mac": "02:00:00:00:fa:03", "ip": "192.168.1.30", "name": "nas", "port": 4,
+                      "where": "sw port 4"})
+        v.sel, app.overlay = 0, None
+        v.key("a")
+        self.assertIsInstance(app.overlay, Picker)
+        self.assertEqual([x[0] for x in app.overlay.items], ["sw", "ap"])
+        app.overlay.key(10)                                                    # sw
+        self.assertEqual([x[0] for x in app.overlay.items], [None, 3, 4])      # all ports, 3, 4
+        app.overlay.key(curses.KEY_DOWN)
+        app.overlay.key(curses.KEY_DOWN)
+        app.overlay.key(10)                                                    # port 4
+        self.assertEqual([h["name"] for h in v.rows()], ["nas"])
+        v.key("a")                                                             # again: clears it
+        self.assertEqual(len(v.rows()), 3)
+        app.overlay = None
+        v.key("a")
+        app.overlay.key(curses.KEY_DOWN)
+        app.overlay.key(10)                                                    # ap: Wi-Fi, no port step
+        self.assertEqual([h["name"] for h in v.rows()], ["phone"])
+        v.key("h")
+        self.assertIn("moved", app.overlay.lines[0][0])
+        self.assertIn("ap1 → ap", app.overlay.lines[0][0])
+        v.new_macs = {"02:00:00:00:fa:03"}
+        v.key("a")
+        v.key("n")
+        self.assertEqual([h["name"] for h in v.rows()], ["nas"])
 
     def test_templates_view(self):
         from unicli.tui.forms import Confirm, Form
@@ -1356,6 +1390,48 @@ class SiteNetworkTest(unittest.TestCase):
         self.assertIsNone(lan["interface"])                          # this host is not on it
         self.assertTrue(lan["warnings"][0].startswith("untagged: this host has no address on it"))
 
+    def test_client_history(self):
+        ctl = self.ctl
+        t = time.time() - 3600
+
+        def h(mac, ip, at=None, port=None, ssid=None, vlan="0", name=None, seen=None, **kw):
+            return {"mac": mac, "ip": ip, "at": at, "port": port, "ssid": ssid, "vlan": vlan, "name": name,
+                    "where": (f"{at} port {port}" if port is not None else at), "last_seen": seen,
+                    "first_seen": kw.get("first", seen), "dhcp": kw.get("dhcp"), "managed": kw.get("managed")}
+
+        def snap(hosts, now):
+            ctl._history_at = 0
+            ctl._record_history(hosts, now)
+        a, b, c = "02:00:00:00:fa:01", "02:00:00:00:fa:02", "02:00:00:00:fa:03"
+        old = t - 20 * 86400
+        snap([h(a, "192.168.1.10", "ap1", ssid="home", seen=t, first=old),
+              h(b, "192.168.1.11", "sw", 3, seen=t, first=old),
+              h("02:00:00:00:aa:01", "192.168.1.2", "sw", 1, seen=t, managed="ap1")], t)
+        self.assertEqual(ctl.api_host_history(), [])                         # the first snapshot is a baseline
+        t += 120
+        snap([h(a, "192.168.1.20", "ap2", ssid="home", name="phone", seen=t), h(b, "192.168.1.11", "sw", 3, seen=t),
+              h(c, "192.168.1.30", "sw", 5, seen=t)], t)                       # a moved, new IP; c is new
+        ev = {(e["mac"], e["kind"]): e for e in ctl.api_host_history()}
+        self.assertEqual((ev[(a, "ip")]["old"], ev[(a, "ip")]["new"]), ("192.168.1.10", "192.168.1.20"))
+        self.assertEqual((ev[(a, "moved")]["old"], ev[(a, "moved")]["new"]), ("ap1 home", "ap2 home"))
+        self.assertEqual(ev[(c, "new")]["new"], "192.168.1.30 sw port 5")
+        self.assertNotIn((a, "name"), ev)                                     # no name before: not a change
+        self.assertEqual([x["mac"] for x in ctl.api_hosts_new(1)], [c])
+        # b goes quiet: offline only after 15 minutes, then online again
+        t += 600
+        snap([h(a, "192.168.1.20", "ap2", ssid="home", seen=t), h(b, "192.168.1.11", "sw", 3, seen=t - 600)], t)
+        self.assertNotIn((b, "offline"), {(e["mac"], e["kind"]) for e in ctl.api_host_history()})
+        t += 600
+        snap([h(a, "192.168.1.20", "ap2", ssid="home", seen=t)], t)           # b and c left the view
+        kinds = [(e["mac"], e["kind"]) for e in ctl.api_host_history(since=t)]
+        self.assertIn((b, "offline"), kinds)
+        self.assertIn((c, "offline"), kinds)
+        t += 120
+        snap([h(a, "192.168.1.20", "ap2", ssid="home", seen=t), h(b, "192.168.1.11", "sw", 4, seen=t)], t)
+        kinds = [(e["mac"], e["kind"]) for e in ctl.api_host_history(b, since=t)]
+        self.assertEqual(sorted(kinds), [(b, "moved"), (b, "online")])
+        self.assertEqual([e["kind"] for e in ctl.api_host_history(b, kinds=["moved"])], ["moved"])
+
     def test_oui_vendor(self):
         from unicli import controller
         old = controller._OUI
@@ -1367,6 +1443,8 @@ class SiteNetworkTest(unittest.TestCase):
             self.assertEqual(controller.oui_vendor("70:b3:d5:1f:00:00"), "Small Co")     # MA-M, 28 bits
             self.assertIsNone(controller.oui_vendor("70:b3:d5:ff:00:00"))               # only the registry
             self.assertIsNone(controller.oui_vendor("02:00:00:00:00:01"))
+            self.assertEqual([controller._ipv4(x) for x in ("10.0.0.1", "--", "0.0.0.0", None, " 10.0.0.2 ")],
+                             ["10.0.0.1", None, None, None, "10.0.0.2"])
         finally:
             controller._OUI = old
 

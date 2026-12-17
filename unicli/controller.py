@@ -88,6 +88,15 @@ def _oui_table() -> dict[str, str]:
     return _OUI
 
 
+def _ipv4(v) -> str | None:
+    """An IPv4 address as text, or None (devices report "--", "0.0.0.0", "" for none)."""
+    try:
+        a = ipaddress.IPv4Address(str(v).strip())
+    except ValueError:
+        return None
+    return None if a.is_unspecified else str(a)
+
+
 def oui_vendor(mac: str) -> str | None:
     """The manufacturer of a MAC address from the IEEE lists: the longest
     registered prefix; None when unknown or only "IEEE Registration
@@ -452,7 +461,7 @@ class Controller:
                 "ip=COALESCE(excluded.ip, clients.ip), last_seen=excluded.last_seen, ssid=excluded.ssid, "
                 "band=excluded.band, signal=excluded.signal, hostname=COALESCE(excluded.hostname, clients.hostname), "
                 "vendor=COALESCE(excluded.vendor, clients.vendor)",
-                (c.get("mac"), mac, c.get("port"), c.get("vlan"), c.get("ip"), now, now, c.get("ssid"),
+                (c.get("mac"), mac, c.get("port"), c.get("vlan"), _ipv4(c.get("ip")), now, now, c.get("ssid"),
                  c.get("band"), c.get("signal"), c.get("hostname"), c.get("vendor")))
         if now - (dev.get("last_stats") or 0) < self.s.stats_interval:
             return
@@ -522,7 +531,13 @@ class Controller:
                 self._enforce_paths(self.networks())
             except Exception:
                 log.exception("VLAN path check failed")
-        self.store.prune(self.s.stats_retention_days)
+        if time.time() - max(self._history_at, self._history_try) > self.HISTORY_EVERY:
+            self._history_try = time.time()
+            try:
+                self.api_hosts(max_age=30 * 86400)   # records the client history
+            except Exception:
+                log.exception("client history snapshot failed")
+        self.store.prune(self.s.stats_retention_days, self.s.history_retention_days)
 
     # ------------------------------------------------------------------
     # physical topology (unicli/topology.py)
@@ -1722,7 +1737,8 @@ class Controller:
             r["uplink"] = r["port"] in uplinks.get(r["device"], set())
         return rows
 
-    HOST_FIELDS = ("mac", "ip", "name", "vendor", "vlan", "network", "link", "where", "ssid", "band", "signal",
+    HOST_FIELDS = ("mac", "ip", "name", "vendor", "vlan", "network", "link", "where", "at", "port", "ssid", "band",
+                   "signal",
                    "dhcp", "expire", "reserved", "mac_auth", "managed", "random", "first_seen", "last_seen",
                    "online")
 
@@ -1764,17 +1780,17 @@ class Controller:
                 h["vendor"] = r["vendor"]
             if r.get("hostname"):
                 h["_wifi_name"] = r["hostname"]
-            if r["ip"] and (rl == "router" or not h["ip"]):
+            if _ipv4(r["ip"]) and (rl == "router" or not h["ip"]):
                 h["ip"] = r["ip"]   # the router's ARP is the most reliable
             if r["vlan"] is not None and (h["vlan"] is None or rl != "router"):
                 h["vlan"] = str(r["vlan"])
             if rl == "ap":
-                h.update(link="wifi", where=name, ssid=r.get("ssid"), band=r.get("band"), signal=r.get("signal"),
-                         _where_ts=r["last_seen"])
+                h.update(link="wifi", where=name, at=name, port=None, ssid=r.get("ssid"), band=r.get("band"),
+                         signal=r.get("signal"), _where_ts=r["last_seen"])
             elif rl not in (None, "router") and r["port"] is not None and r["port"] not in uplinks.get(r["device"], ()):
                 if h["link"] != "wifi" or r["last_seen"] > (h.get("_where_ts") or 0) + 300:
-                    h.update(link="wired", where=f"{name} port {r['port']}", ssid=None, band=None, signal=None,
-                             _where_ts=r["last_seen"])
+                    h.update(link="wired", where=f"{name} port {r['port']}", at=name, port=r["port"], ssid=None,
+                             band=None, signal=None, _where_ts=r["last_seen"])
         warnings = []
         if leases:
             for d, drv in self._dhcp_servers():
@@ -1827,6 +1843,11 @@ class Controller:
             if network not in (None, "") and h["vlan"] != str(networks.parse_vid(network)):
                 continue
             out.append({k: v for k, v in h.items() if not k.startswith("_")})
+        if network in (None, "") and leases and max_age >= 86400:
+            try:
+                self._record_history(out, now)
+            except Exception:  # noqa: BLE001 -- the view still works without history
+                log.exception("client history")
         return {"hosts": out, "warnings": warnings}
 
     # -- actions on one host of the clients view ---------------------------
@@ -1907,6 +1928,107 @@ class Controller:
             raise APIError(f"{mac!r} is not a MAC address")
         self.api_radius_mac_remove(m)
         return {"mac": m}
+
+    # -- client history ------------------------------------------------------
+    HISTORY_EVERY = 120       # seconds between snapshots (service mode; also on each full clients view)
+    OFFLINE_AFTER = 900       # unseen this long -> "offline" (phones doze: no flapping at 5 minutes)
+    _history_at = 0.0         # last recorded snapshot
+    _history_try = 0.0        # last attempt (a failing router must not be asked every 5 s)
+
+    def _record_history(self, hosts: list[dict], now: float) -> None:
+        """Compare the merged view with each MAC's last recorded state and
+        record what changed: new, ip, moved, network, name, online,
+        offline.  The very first snapshot is a baseline (no "new")."""
+        if now - self._history_at < 60:
+            return
+        self._history_at = now
+        with self.lock:
+            st = {r["mac"]: r for r in self.store.query("SELECT * FROM host_state")}
+            baseline = not st
+            ev = []
+
+            def add(mac, kind, old=None, new=None):
+                ev.append((now, mac, kind, None if old is None else str(old), None if new is None else str(new)))
+            seen_macs = set()
+            for h in hosts:
+                if not (h.get("last_seen") or h.get("dhcp")) or h.get("managed"):
+                    continue   # only reserved / MAC-auth entries, or UniCLI's own devices
+                m = h["mac"]
+                seen_macs.add(m)
+                last = h.get("last_seen") or (st[m]["last_seen"] if m in st else None) or now
+                online = 1 if h.get("last_seen") and now - h["last_seen"] < 300 else 0
+                where = h.get("where") if h.get("at") else None
+                cur = {"ip": h.get("ip"), "at": h.get("at"), "port": h.get("port"), "ssid": h.get("ssid"),
+                       "vlan": h.get("vlan"), "name": h.get("name")}
+                old = st.get(m)
+                if old is None:
+                    if not baseline:
+                        add(m, "new", None, " ".join(x for x in (h.get("ip"), where, h.get("name")) if x) or None)
+                    self.store.execute(
+                        "INSERT INTO host_state(mac, first_seen, last_seen, ip, at, port, ssid, vlan, name, online) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (m, h.get("first_seen") or now, last, cur["ip"], cur["at"], cur["port"], cur["ssid"],
+                         cur["vlan"], cur["name"], online))
+                    continue
+                if cur["ip"] and old["ip"] and cur["ip"] != old["ip"]:
+                    add(m, "ip", old["ip"], cur["ip"])
+                if cur["at"] and (cur["at"], cur["port"], cur["ssid"]) != (old["at"], old["port"], old["ssid"]):
+                    def place(a, p, s):
+                        return (f"{a} port {p}" if p is not None else a or "") + (f" {s}" if s else "")
+                    add(m, "moved", place(old["at"], old["port"], old["ssid"]) or None,
+                        place(cur["at"], cur["port"], cur["ssid"]))
+                if cur["vlan"] is not None and old["vlan"] is not None and cur["vlan"] != old["vlan"]:
+                    add(m, "network", old["vlan"], cur["vlan"])
+                if cur["name"] and old["name"] and cur["name"] != old["name"]:
+                    add(m, "name", old["name"], cur["name"])
+                if online and not old["online"]:
+                    add(m, "online", None, where or cur["ip"])
+                state_online = old["online"]
+                if online:
+                    state_online = 1
+                elif old["online"] and now - last > self.OFFLINE_AFTER:
+                    add(m, "offline", None, f"last seen {time.strftime('%H:%M', time.localtime(last))}")
+                    state_online = 0
+                self.store.execute(
+                    "UPDATE host_state SET last_seen=?, ip=?, at=?, port=?, ssid=?, vlan=?, name=?, online=? "
+                    "WHERE mac=?",
+                    (max(last, old["last_seen"] or 0), cur["ip"] or old["ip"], cur["at"] or old["at"],
+                     cur["port"] if cur["at"] else old["port"], cur["ssid"] if cur["at"] else old["ssid"],
+                     cur["vlan"] if cur["vlan"] is not None else old["vlan"], cur["name"] or old["name"],
+                     state_online, m))
+            for m, old in st.items():   # no longer in the view at all
+                if m not in seen_macs and old["online"] and now - (old["last_seen"] or 0) > self.OFFLINE_AFTER:
+                    add(m, "offline", None, f"last seen {time.strftime('%H:%M', time.localtime(old['last_seen']))}")
+                    self.store.execute("UPDATE host_state SET online=0 WHERE mac=?", (m,))
+            for e in ev:
+                self.store.execute("INSERT INTO host_history(ts, mac, kind, old, new) VALUES (?,?,?,?,?)", e)
+
+    def api_host_history(self, mac: str | None = None, since: float | None = None, limit: int = 500,
+                         kinds: list | None = None) -> list[dict]:
+        """Recorded changes, newest first: of one MAC, or of every host."""
+        q, args = "SELECT * FROM host_history WHERE 1=1", []
+        if mac:
+            m = networks.norm_mac(mac)
+            if not m:
+                raise APIError(f"{mac!r} is not a MAC address")
+            q += " AND mac=?"
+            args.append(m)
+        if since:
+            q += " AND ts>=?"
+            args.append(since)
+        if kinds:
+            q += f" AND kind IN ({','.join('?' * len(kinds))})"
+            args += list(kinds)
+        rows = self.store.query(q + " ORDER BY ts DESC, id DESC LIMIT ?", (*args, int(limit)))
+        names = {r["mac"]: r["name"] for r in self.store.query("SELECT mac, name FROM host_state")}
+        return [{**r, "name": names.get(r["mac"])} for r in rows]
+
+    def api_hosts_new(self, days: float = 7) -> list[dict]:
+        """Hosts UniCLI first saw in the last N days (from the history
+        state, so also hosts gone again), newest first."""
+        since = time.time() - days * 86400
+        rows = self.store.query("SELECT * FROM host_state WHERE first_seen>=? ORDER BY first_seen DESC", (since,))
+        return [{**r, "vendor": oui_vendor(r["mac"]), "online": bool(r["online"])} for r in rows]
 
     def api_discover(self, timeout: float = 4.0) -> list[dict]:
         start = time.time()

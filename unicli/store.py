@@ -65,6 +65,15 @@ CREATE TABLE IF NOT EXISTS events (
     ts REAL NOT NULL, mac TEXT, kind TEXT NOT NULL, message TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS host_state (
+    mac TEXT PRIMARY KEY, first_seen REAL, last_seen REAL, ip TEXT, at TEXT, port INTEGER, ssid TEXT,
+    vlan TEXT, name TEXT, online INTEGER
+);
+CREATE TABLE IF NOT EXISTS host_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL, mac TEXT NOT NULL, kind TEXT NOT NULL, old TEXT, new TEXT
+);
+CREATE INDEX IF NOT EXISTS host_history_idx ON host_history(mac, ts);
 """
 
 
@@ -163,9 +172,13 @@ class Store:
                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
 
     # --- maintenance ----------------------------------------------------
-    def prune(self, retention_days: int) -> None:
+    def prune(self, retention_days: int, history_days: int | None = None) -> None:
         cutoff = time.time() - retention_days * 86400
         with self.lock:
+            if history_days:
+                hcut = time.time() - history_days * 86400
+                self.db.execute("DELETE FROM host_history WHERE ts < ?", (hcut,))
+                self.db.execute("DELETE FROM host_state WHERE last_seen < ?", (hcut,))
             self.db.execute("DELETE FROM port_stats WHERE ts < ?", (cutoff,))
             self.db.execute("DELETE FROM device_stats WHERE ts < ?", (cutoff,))
             self.db.execute("DELETE FROM commands WHERE sent IS NOT NULL AND sent < ?", (cutoff,))

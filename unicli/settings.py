@@ -33,6 +33,7 @@ class Settings:
     inform_interval: int = 10       # seconds between device informs
     stats_interval: int = 60        # seconds between stored stat samples
     stats_retention_days: int = 30
+    history_retention_days: int = 365   # client history (unicli clients history)
     offline_after: int = 60         # seconds without inform => offline
     log_level: str = "info"
     # Optional shared site key (see unicli/sitekey.py). Empty: every

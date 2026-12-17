@@ -895,13 +895,57 @@ def _sort_hosts(hosts: list[dict], keys: str, reverse: bool) -> list[dict]:
     return out
 
 
-CLIENT_ACTIONS = ("reserve", "unreserve", "mac-auth", "no-mac-auth")
+CLIENT_ACTIONS = ("reserve", "unreserve", "mac-auth", "no-mac-auth", "history", "new")
+HISTORY_TEXT = {"new": "first seen", "ip": "address", "moved": "moved", "network": "network", "name": "name",
+                "online": "online", "offline": "offline"}
+
+
+def _history_detail(e: dict) -> str:
+    if e["old"] and e["new"]:
+        return f"{e['old']} → {e['new']}"
+    return e["new"] or e["old"] or ""
+
+
+def _client_history(app: App) -> None:
+    a = app.a
+    if len(a.rest) > 1:
+        sys.exit("usage: unicli clients history [MAC] [--days N]")
+    days = a.days if a.days is not None else (365 if a.rest else 1)
+    r = app.be.call("host_history", mac=a.rest[0] if a.rest else None, since=time.time() - days * 86400,
+                    limit=a.limit or 500)
+    if app.out(r):
+        return
+    if not r:
+        print(f"no recorded changes in the last {fmt_dur(days * 86400)}", file=sys.stderr)
+        return
+    table([[time.strftime("%Y-%m-%d %H:%M", time.localtime(e["ts"])), e["mac"], e["name"] or "-",
+            HISTORY_TEXT.get(e["kind"], e["kind"]), _history_detail(e)] for e in r],
+          ["TIME", "MAC", "NAME", "EVENT", "DETAIL"])
+
+
+def _clients_new(app: App) -> None:
+    days = app.a.days if app.a.days is not None else 7
+    r = app.be.call("hosts_new", days=days)
+    if app.out(r):
+        return
+    if not r:
+        print(f"no new hosts in the last {fmt_dur(days * 86400)}", file=sys.stderr)
+        return
+    table([[time.strftime("%Y-%m-%d %H:%M", time.localtime(h["first_seen"])), h["mac"], h["ip"] or "-",
+            h["name"] or "-", h["vendor"] or ("(random MAC)" if int(h["mac"][:2], 16) & 2 else "-"),
+            (f"{h['at']} port {h['port']}" if h["port"] is not None else h["at"] or "-")
+            + (f" {h['ssid']}" if h["ssid"] else ""), "yes" if h["online"] else "no"] for h in r],
+          ["FIRST SEEN", "MAC", "IP", "NAME", "VENDOR", "WHERE", "ONLINE"])
 
 
 def _client_action(app: App) -> None:
     """unicli clients reserve|unreserve|mac-auth|no-mac-auth MAC ..."""
     a = app.a
     act, args = a.device, a.rest
+    if act == "history":
+        return _client_history(app)
+    if act == "new":
+        return _clients_new(app)
     usage = {"reserve": "reserve MAC [IP] [--name NAME] [-n VLAN|untagged]", "unreserve": "unreserve MAC",
              "mac-auth": "mac-auth MAC [--vlan N|none] [--name NAME]", "no-mac-auth": "no-mac-auth MAC"}[act]
     if not args or len(args) > (2 if act == "reserve" else 1):
@@ -956,6 +1000,11 @@ def cmd_clients(app: App):
         if a.device:
             d = app.be.call("device", device=a.device)
             hosts = [h for h in hosts if (d["name"] or d["mac"]) in h["seen_by"] or h["mac"] == d["mac"]]
+        if a.at:
+            dev, _, port = a.at.partition(":")
+            d = app.be.call("device", device=dev)
+            name = d["name"] or d["mac"]
+            hosts = [h for h in hosts if h.get("at") == name and (not port or str(h.get("port")) == port)]
         if a.wifi or a.wired:
             hosts = [h for h in hosts if h["link"] == ("wifi" if a.wifi else "wired")]
         if a.online:
@@ -1817,9 +1866,15 @@ def build_parser() -> argparse.ArgumentParser:
     add("ports", cmd_ports, "port status table")
     p = add("clients", cmd_clients, "every host on the network, managed or not (one row per MAC)", dev=False)
     p.add_argument("device", nargs="?", help="only hosts this device saw (MAC, IP, name or unique prefix); "
-                   "or an action: reserve MAC [IP], unreserve MAC, mac-auth MAC, no-mac-auth MAC")
+                   "or an action: reserve MAC [IP], unreserve MAC, mac-auth MAC, no-mac-auth MAC, "
+                   "history [MAC], new")
     p.add_argument("rest", nargs="*", metavar="ARG", help="the action's MAC (and for reserve an address)")
     p.add_argument("--name", dest="host_name", help="reserve / mac-auth: a name (default: the host's)")
+    p.add_argument("--at", metavar="DEVICE[:PORT]", help="only hosts connected there now: an access point, or a "
+                   "switch (and port), e.g. before decommissioning it")
+    p.add_argument("--days", type=float, help="history: this many days back (default 1, or 365 for one MAC); "
+                   "new: first seen in the last N days (default 7)")
+    p.add_argument("--limit", type=int, help="history: at most this many events (default 500)")
     p.add_argument("--vlan", dest="host_vlan", help="mac-auth: the VLAN RADIUS assigns, or 'none' (the port's or "
                    "SSID's own; the default)")
     p.add_argument("-s", "--sort", default="ip",

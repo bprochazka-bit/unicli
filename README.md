@@ -240,7 +240,7 @@ organised in tabs (Tab / Shift-Tab, or F1-F10):
 | Events | the full event log | `a` toggles this device / all devices |
 | Site | every site VLAN and each router, switch and access point's part of it | read-only; change site VLANs with `unicli site` |
 | Templates | the switch templates and what each one sets | Enter applies the template to the selected switch after showing what would change; `s` saves the selected switch as a template; `e` edits the description and name pattern; `x` deletes |
-| Clients | every host on the site networks, as `unicli clients` (reloaded every 15 s) | `s` / `S` sort column / reverse, `/` filter, `o` online only, `w` all / Wi-Fi / wired, `u` unmanaged only; Enter shows a host's details; `d` reserves its address, `D` removes the reservation, `m` allows it by MAC authentication (or changes its VLAN), `M` removes that |
+| Clients | every host on the site networks, as `unicli clients` (reloaded every 15 s) | `s` / `S` sort column / reverse, `/` filter, `o` online only, `w` all / Wi-Fi / wired, `u` unmanaged only, `a` only hosts at one access point or switch (port), picked from a list (again to clear), `n` only hosts new this week; Enter shows a host's details and recent changes, `h` its history; `d` reserves its address, `D` removes the reservation, `m` allows it by MAC authentication (or changes its VLAN), `M` removes that |
 
 VLANs, Switch and Security are switch settings: with a router or an access
 point selected they point to the Site tab instead.
@@ -268,7 +268,7 @@ no longer works.
 ## Configuration (`/etc/unicli/config.toml`)
 
 See `packaging/config.toml`. Key settings: `inform_host`, `inform_port`,
-`interface`, `inform_interval`, `stats_interval`, `stats_retention_days`,
+`interface`, `inform_interval`, `stats_interval`, `stats_retention_days`, `history_retention_days`,
 `socket_group` (lets non-root users use the service), `site_key_file` /
 `site_adopt` (below), `drivers` (below) and `[dhcp]`.
 
@@ -669,9 +669,28 @@ unicli clients -s signal -r --wifi       #   network, where, link, signal, dhcp,
 unicli clients -n 20 --online            # one site network, hosts seen in the last 5 minutes
 unicli --json clients --unmanaged        # leave out UniCLI's own devices; JSON for scripts
 unicli clients usw                       # hosts one device saw
+unicli clients --at ap-hall              # hosts connected to it now (e.g. before decommissioning it)
+unicli clients --at usw:5                # the host(s) on one switch port
 ```
 
-Hosts without a value for a sort key come last, also with `-r`.
+Hosts without a value for a sort key come last, also with `-r`. `usw`
+lists every MAC that device saw (also through its uplink); `--at` lists
+only the hosts whose current place is that access point, switch or port.
+
+### Client history
+
+The service records how each host changes, every two minutes (and also
+whenever someone opens the full clients view): first seen, address,
+moved (access point / SSID or switch port), network (VLAN), name, online
+and offline (not seen for 15 minutes, so dozing phones don't flap). The
+first snapshot is only a baseline. History is kept for
+`history_retention_days` (365).
+
+```sh
+unicli clients history                   # every change of the last day (--days N)
+unicli clients history 02:00:00:00:fa:01 # one host's changes, the last year
+unicli clients new                       # hosts first seen in the last 7 days (--days N), also gone ones
+```
 
 Actions on one host, by MAC; UniCLI looks the rest up in the same view:
 
