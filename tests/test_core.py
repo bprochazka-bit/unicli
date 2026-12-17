@@ -2860,10 +2860,9 @@ class UniFiAPTest(unittest.TestCase):
         self.assertEqual(sorted(ended[1:]), [(self.MAC, "aa:bb:cc:00:00:02", None),
                                              (self.MAC, "aa:bb:cc:00:00:07", "6")])
         ev = [e["message"] for e in store.events(10) if e["kind"] == "radius"]
-        self.assertIn("ended the session of MAC aa:bb:cc:00:00:09 on U6-Pro port 5 "
-                      "(VLAN changed)", ev)
+        self.assertIn("ended the session of MAC aa:bb:cc:00:00:09 on U6-Pro (VLAN changed)", ev)  # an AP: no port
         self.assertIn("ended the session of bob (aa:bb:cc:00:00:02) on U6-Pro (user removed)", ev)
-        self.assertIn("could not end the session of bob (aa:bb:cc:00:00:07) on U6-Pro port 6: SSH failed", ev)
+        self.assertIn("could not end the session of bob (aa:bb:cc:00:00:07) on U6-Pro: SSH failed", ev)
         self.assertEqual(radiusd.sessions_of(store, "user", "bob"), {})
         # removing again finds nothing left to end; a device that cannot end sessions says so
         del drv.end_session
