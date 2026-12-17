@@ -332,6 +332,25 @@ class TuiEditorTest(unittest.TestCase):
             "add VLAN 20 iot", "stp.priority: 32768 → 4096", 'ports 1-3: tagged all → [20]'])
         self.assertEqual(config_changes(before, before), [])
 
+    def test_enter_on_device_does_not_hang(self):
+        # key() holds the model lock while the tab handles the key; Enter on an
+        # adopted device selects it, which takes the lock again
+        import threading
+        from types import SimpleNamespace
+        from unicli.tui import Model
+        from unicli.tui.app import TUI
+        from unicli.tui.views import DevicesView
+        ui = TUI.__new__(TUI)
+        ui.m, ui.overlay, ui.tab, ui.roles = Model(), None, 0, {}
+        ui.poller = SimpleNamespace(wake=threading.Event())
+        ui.views = [DevicesView(ui)]
+        ui.m.all_devices = [{"mac": "02:00:00:00:fa:01", "state": "adopted"}]
+        t = threading.Thread(target=ui.key, args=(10,), daemon=True)
+        t.start()
+        t.join(2)
+        self.assertFalse(t.is_alive(), "Enter on a device deadlocked the TUI")
+        self.assertEqual(ui.m.mac, "02:00:00:00:fa:01")
+
     def test_templates_view(self):
         from unicli.tui.forms import Confirm, Form
         from unicli.tui.templates import TemplatesView

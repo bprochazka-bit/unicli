@@ -12,7 +12,7 @@ from ..cli import APIError
 
 class Model:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()  # TUI key handlers hold it and may select a device
         self.all_devices: list[dict] = []   # every known device, any state
         self.devices: list[dict] = []       # adopted ones (or all, if none adopted)
         self.mac: str | None = None
