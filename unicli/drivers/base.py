@@ -278,6 +278,13 @@ class Driver:
         device has none; ports absent from the dict are unknown."""
         return None
 
+    def dhcp_scopes(self, dev: dict) -> list[dict]:
+        """DHCP scopes the device serves, UniCLI's or not: [{vid (site network
+        key or None), backend, interface, start, end, ours, active, why,
+        uuid, router_subnet, reservations: [{mac, ip, name, ours, extra,
+        uuid, backend}]}]."""
+        return []
+
     def wireless_uplink(self, dev: dict) -> str | None:
         """The MAC of the device this one reaches the network through over
         the air (a mesh parent), or None (wired, or not known)."""

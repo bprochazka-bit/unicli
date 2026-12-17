@@ -332,6 +332,8 @@ def _site_status(app: App, only: str | None = None) -> None:
         if n.get("paths"):
             table([["", "path", p["path"] or "-", p["state"], p["detail"]] for p in n["paths"]],
                   ["", "", "ROUTER → ACCESS POINT", "STATE", "DETAIL"])
+        for w in n.get("dhcp_warnings") or []:
+            print(f"  warning: {w}")
     if any(not n["converged"] for n in st.values()):
         app.rc = app.rc or EXIT_UNCONFIRMED
 
@@ -1028,6 +1030,71 @@ def _mesh_adopt(app: App):
     cmd_adopt(app)
 
 
+def cmd_dhcp(app: App):
+    a = app.a
+    args = a.args
+    if a.action == "status":
+        r = app.be.call("dhcp")
+        if app.out(r):
+            return
+        rows = []
+        for vid, n in r["networks"].items():
+            servers = n["servers"] or [None]
+            for i, sv in enumerate(servers):
+                rows.append([("untagged" if vid == "0" else vid) if i == 0 else "", n["name"] if i == 0 else "",
+                             "-" if sv is None else sv["device_name"],
+                             "-" if sv is None else sv["backend"],
+                             "-" if sv is None else f"{sv['start']}-{sv['end']}",
+                             "-" if sv is None else str(sv["fixed"]),
+                             "-" if sv is None else ("UniCLI" if sv["ours"] else "router's own"),
+                             "-" if sv is None else ("yes" if sv["active"] else "NO: " + sv["why"])])
+        table(rows, ["VLAN", "NAME", "SERVER", "BACKEND", "RANGE", "FIXED", "MADE BY", "SERVING"])
+        for vid, n in r["networks"].items():
+            for w in n["warnings"]:
+                print(f"warning: {w}")
+        if r["other"]:
+            print("\nother DHCP ranges (not on a site network):")
+            table([[s["device_name"], s["interface"], s["backend"], f"{s['start']}-{s['end']}", str(s["fixed"]),
+                    "yes" if s["active"] else "NO: " + s["why"]] for s in r["other"]],
+                  ["SERVER", "INTERFACE", "BACKEND", "RANGE", "FIXED", "SERVING"])
+        if any(n["warnings"] for n in r["networks"].values()):
+            app.rc = app.rc or EXIT_UNCONFIRMED
+        return
+    if a.action == "takeover":
+        if len(args) != 1:
+            sys.exit("usage: unicli dhcp takeover VLAN|untagged [--router ROUTER] [--yes]")
+        plan = app.be.call("dhcp_takeover", vlan=args[0], router=a.router, dry_run=True)
+        if not a.yes:
+            if app.out(plan):
+                return
+            lbl = "untagged" if plan["vlan"] == "0" else f"VLAN {plan['vlan']}"
+            print(f"{lbl}: UniCLI would take over the DHCP of {plan['router']} on {plan['interface']}:")
+            print(f"  subnet {plan['subnet']}, range {plan['range']['start']}-{plan['range']['end']} "
+                  f"(unchanged: clients keep their addresses)")
+            print(f"  served by {plan['backend_now']} now, by {plan['backend_after']} after"
+                  + (" (the router's dhcp_server setting)" if plan["backend_now"] != plan["backend_after"] else ""))
+            for r in plan["reservations"]:
+                print(f"  fixed address {r['ip']} for {r['mac']}" + (f" ({r['name']})" if r["name"] else ""))
+            for r in plan["kept"]:
+                print(f"  left alone: {r['ip']} for {r['mac']} ({r['why']}: not managed by UniCLI)")
+            print("the router's own range and these fixed addresses are replaced by UniCLI's; add --yes to do it")
+            return
+        app.be.call("dhcp_takeover", vlan=args[0], router=a.router)
+        _site_converge(app, f"DHCP of {args[0]}")
+        _site_status(app, str(0 if args[0] == "untagged" else args[0]))
+        return
+    if a.action == "reserve":
+        if len(args) not in (3, 4):
+            sys.exit("usage: unicli dhcp reserve VLAN|untagged MAC IP [NAME]")
+        app.be.call("dhcp_reserve", vlan=args[0], mac=args[1], ip=args[2], name=args[3] if len(args) == 4 else "")
+    elif a.action == "unreserve":
+        if len(args) != 2:
+            sys.exit("usage: unicli dhcp unreserve VLAN|untagged MAC")
+        app.be.call("dhcp_unreserve", vlan=args[0], mac=args[1])
+    _site_converge(app, f"DHCP of {args[0]}")
+    _site_status(app, str(0 if args[0] == "untagged" else args[0]))
+
+
 def cmd_mesh(app: App):
     if app.a.action == "adopt":
         return _mesh_adopt(app)
@@ -1507,6 +1574,12 @@ def build_parser() -> argparse.ArgumentParser:
     add("login", cmd_login, "show a device's own login, as UniCLI keeps it")
     p = add("serve", cmd_serve, "which site networks an access point broadcasts (new ones: none)")
     p.add_argument("networks", nargs="?", help="'all', 'none' or VLAN ids, e.g. 0,20 (0 or 'untagged': untagged)")
+    p = add("dhcp", cmd_dhcp, "DHCP servers of the site networks (status, takeover, reserve, unreserve)", dev=False)
+    p.add_argument("action", nargs="?", default="status", choices=("status", "takeover", "reserve", "unreserve"))
+    p.add_argument("args", nargs="*", help="takeover: VLAN|untagged; reserve: VLAN MAC IP [NAME]; "
+                   "unreserve: VLAN MAC")
+    p.add_argument("--router", help="takeover: the router (when several serve the network)")
+    p.add_argument("--yes", action="store_true", help="takeover: do it (without: show what would change)")
     p = add("mesh", cmd_mesh, "UniFi wireless mesh (status, on, off, pin AP PARENT|auto, adopt MAC [PARENT])", dev=False)
     p.add_argument("action", nargs="?", default="status", choices=("status", "on", "off", "pin", "adopt"))
     p.add_argument("args", nargs="*", help="pin: the access point and its preferred parent (or 'auto'); "

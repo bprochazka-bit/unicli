@@ -545,7 +545,7 @@ A site network is a VLAN defined once for the whole site. UniCLI gives
 every adopted device its part:
 
 * **router:** a VLAN interface on the trunk port with the router address,
-  a DHCP range (dnsmasq) and a firewall rule letting the VLAN's clients
+  a DHCP range (dnsmasq or Kea, see DHCP below) and a firewall rule letting the VLAN's clients
   out (to anywhere; tighten it in OPNsense if needed)
 * **switches:** the VLAN in their configuration; ports whose tagged
   setting is "all" (the default) carry it
@@ -579,7 +579,8 @@ whatever VLAN each switch port carries it in natively (it is not "VLAN 1").
   bridge). `--subnet` must be the address that interface already has:
   UniCLI checks it and never changes it, since that could cut the router
   off. `--dhcp` adds a UniCLI range there, and is refused while another
-  DHCP range serves that interface. No firewall rules are added.
+  DHCP range serves that interface (`unicli dhcp takeover` replaces it).
+  No firewall rules are added.
 * **switches:** not involved (status n/a)
 
 It cannot be a guest network.
@@ -623,6 +624,39 @@ image, the version it runs or an older one, then writes it and reboots
 Tested on an EAP670 from 1.0.9 through 1.1.1 and 1.3.6 to 1.3.13, the
 path TP-Link's release notes require (1.3.6 cannot be skipped and cannot
 be downgraded from); the SSID settings came through each step unchanged.
+
+#### DHCP
+
+```
+unicli dhcp                          # every site network: its DHCP servers, warnings
+unicli dhcp reserve 20 02:00:00:00:fa:01 10.20.0.20 printer   # a fixed address
+unicli dhcp unreserve 20 02:00:00:00:fa:01
+unicli dhcp takeover untagged        # show how UniCLI would take over the router's own range
+unicli dhcp takeover untagged --yes  # ... and do it
+unicli config set ROUTER dhcp_server=kea   # or dnsmasq (the default): move UniCLI's ranges
+```
+
+UniCLI reads every DHCP range on the router, in dnsmasq and in Kea, its
+own and the router's own, and maps them to the site networks. `unicli
+dhcp` (and `site status`) warns when a network has no DHCP server it
+knows of, several, or one that is configured but not running (service
+stopped or disabled, or Kea not listening on that interface).
+
+`dhcp_server` picks the router's DHCP server for UniCLI's ranges and
+fixed addresses. Changing it migrates them: UniCLI removes its own from
+the old server first, then makes them on the new one, so two servers
+never hand out the same pool. Kea gets the router address and DNS from the
+interface. UniCLI enables Kea when it first needs it, and disables it
+again only if UniCLI enabled it and no subnet is left. Leases are not
+copied; clients renew from the new server, which offers the address they
+ask for if it is free. Only Kea and dnsmasq are supported. ISC DHCP is
+end-of-life.
+
+`takeover` brings a range the router serves on a site network under
+UniCLI, keeping its pool (clients keep their addresses) and its fixed
+addresses. A fixed address with settings UniCLI does not model (a domain,
+aliases, tags, its own lease time) is left as it is on the router. DNS-only
+host entries are not touched.
 
 #### Omada controller mode (in development)
 

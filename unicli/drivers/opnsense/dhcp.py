@@ -1,0 +1,301 @@
+"""DHCP on OPNsense: dnsmasq or Kea, chosen per router (config dhcp_server).
+
+What UniCLI makes is marked: dnsmasq ranges and hosts, Kea subnets and
+reservations with the description "unicli vlan N".  Everything else is
+the router's own and is only read: every scope, ours or not, is reported
+(scopes()) so UniCLI can tell which networks have a DHCP server, and a
+UniCLI scope is refused on an interface that already has one of the
+router's own (unless a take-over names exactly those objects: they are
+then removed and replaced by UniCLI's, in one step).
+
+Switching backend removes UniCLI's scopes from the old backend first and
+then makes them on the new one, so two servers never hand out the same
+pool.  Kea is enabled when UniCLI first gives it a subnet, on the
+interfaces UniCLI serves; UniCLI turns it off again only if it turned it
+on and no subnet is left.  Kea's subnets take the router address and DNS
+from the interface (option_data_autocollect).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+
+from .client import OPNsenseError
+
+MARK = "unicli"
+BACKENDS = ("dnsmasq", "kea")
+
+
+def desc(vid) -> str:
+    return f"{MARK} vlan {vid}"
+
+
+def _ours(row: dict, key: str = "description") -> bool:
+    return str(row.get(key) or "").startswith(MARK + " ")
+
+
+def _selected(opts: dict) -> list[str]:
+    return [k for k, v in (opts or {}).items() if isinstance(v, dict) and str(v.get("selected")) == "1"]
+
+
+def _pool(s: str) -> tuple[str, str] | None:
+    """First pool of a Kea subnet: "a - b" or a CIDR."""
+    line = (s or "").replace(",", "\n").splitlines()
+    for p in line:
+        p = p.strip()
+        if "-" in p:
+            a, b = (x.strip() for x in p.split("-", 1))
+            return a, b
+        if "/" in p:
+            try:
+                n = ipaddress.IPv4Network(p, strict=False)
+            except ValueError:
+                continue
+            return str(n.network_address), str(n.broadcast_address)
+    return None
+
+
+def read(api) -> dict:
+    """Every DHCP object on the router (for the poll's raw state)."""
+    dm = api.call("dnsmasq/settings/get").get("dnsmasq", {})
+    out = {"dnsmasq": {
+        "running": api.call("dnsmasq/service/status").get("status") == "running",
+        "ranges": [{k: r.get(k) for k in ("uuid", "interface", "start_addr", "end_addr", "domain_type",
+                                          "description")}
+                   for r in api.rows("dnsmasq/settings/searchRange")
+                   if "." in str(r.get("start_addr") or "")],                 # IPv4 ranges only
+        "hosts": [{k: h.get(k) for k in ("uuid", "host", "ip", "hwaddr", "descr", "domain", "cnames", "aliases",
+                                         "client_id", "lease_time", "set_tag", "ignore")}
+                  for h in api.rows("dnsmasq/settings/searchHost")],
+        "listen": _selected(dm.get("interface")),
+    }, "kea": None}
+    try:
+        g = api.call("kea/dhcpv4/get")["dhcpv4"]["general"]
+    except (OPNsenseError, KeyError, TypeError):
+        return out  # no Kea on this router
+    out["kea"] = {
+        "enabled": str(g.get("enabled")) == "1",
+        "running": api.call("kea/service/status").get("status") == "running",
+        "interfaces": _selected(g.get("interfaces")),
+        "subnets": [{k: s.get(k) for k in ("uuid", "subnet", "pools", "interface", "description")}
+                    for s in api.rows("kea/dhcpv4/searchSubnet")],
+        "reservations": [{k: r.get(k) for k in ("uuid", "subnet", "ip_address", "hw_address", "hostname",
+                                                "description")}
+                         for r in api.rows("kea/dhcpv4/searchReservation")],
+    }
+    return out
+
+
+def scopes(d: dict) -> list[dict]:
+    """[{backend, interface, start, end, ours, active, uuid, why}] from read()."""
+    out = []
+    dm = d.get("dnsmasq") or {}
+    for r in dm.get("ranges", []):
+        out.append({"backend": "dnsmasq", "interface": r.get("interface"), "start": r.get("start_addr"),
+                    "end": r.get("end_addr"), "ours": _ours(r), "uuid": r.get("uuid"),
+                    "active": bool(dm.get("running")), "why": "" if dm.get("running") else "dnsmasq is not running"})
+    kea = d.get("kea")
+    for s in (kea or {}).get("subnets", []):
+        p = _pool(s.get("pools")) or (None, None)
+        why = ("Kea is disabled" if not kea["enabled"] else "Kea is not running" if not kea["running"]
+               else f"Kea does not listen on {s.get('interface')}" if s.get("interface")
+               and s.get("interface") not in kea["interfaces"] else "no pool" if not p[0] else "")
+        out.append({"backend": "kea", "interface": s.get("interface"), "start": p[0], "end": p[1],
+                    "subnet": s.get("subnet"), "ours": _ours(s), "uuid": s.get("uuid"), "active": not why,
+                    "why": why})
+    return out
+
+
+def host_reservations(d: dict, network: ipaddress.IPv4Network) -> list[dict]:
+    """The router's fixed addresses inside a network: [{backend, uuid, mac,
+    ip, name, ours, extra}]; extra: settings UniCLI does not model (such a
+    dnsmasq host is left alone by a take-over)."""
+    out = []
+    for h in (d.get("dnsmasq") or {}).get("hosts", []):
+        try:
+            ip = ipaddress.IPv4Address(str(h.get("ip") or "").split(",")[0].strip())
+        except ValueError:
+            continue
+        if not h.get("hwaddr") or ip not in network:
+            continue
+        extra = [k for k in ("domain", "cnames", "aliases", "client_id", "lease_time", "set_tag")
+                 if str(h.get(k) or "").strip()] + (["ignore"] if str(h.get("ignore")) == "1" else [])
+        if "," in str(h.get("hwaddr")):
+            extra.append("several MACs")
+        out.append({"backend": "dnsmasq", "uuid": h["uuid"], "mac": str(h["hwaddr"]).lower(), "ip": str(ip),
+                    "name": h.get("host") or "", "ours": _ours(h, "descr"), "extra": extra})
+    for r in ((d.get("kea") or {}).get("reservations") or []):
+        try:
+            ip = ipaddress.IPv4Address(r.get("ip_address"))
+        except ValueError:
+            continue
+        if ip in network and r.get("hw_address"):
+            out.append({"backend": "kea", "uuid": r["uuid"], "mac": str(r["hw_address"]).lower(), "ip": str(ip),
+                        "name": r.get("hostname") or "", "ours": _ours(r), "extra": []})
+    return out
+
+
+def apply(api, backend: str, want: dict, takeover: dict, state: dict) -> dict:
+    """Converge UniCLI's DHCP scopes.
+
+    want: {vid: {"interface", "network" (CIDR), "start", "end", "reservations"}}
+    for every site network that has DHCP; takeover: {vid: {"dnsmasq_ranges",
+    "dnsmasq_hosts", "kea_subnets", "kea_reservations"}} objects of the
+    router's own to replace; state: what UniCLI did to Kea's general
+    settings ({"enabled_by_us", "interfaces"}), returned updated."""
+    if backend not in BACKENDS:
+        raise OPNsenseError(f"dhcp_server must be one of {', '.join(BACKENDS)}")
+    d = read(api)
+    state = {"enabled_by_us": bool(state.get("enabled_by_us")), "interfaces": list(state.get("interfaces") or [])}
+    if backend == "kea" and d["kea"] is None:
+        raise OPNsenseError("Kea is not installed on this router (or its API is not open to UniCLI's key)")
+    # 1. the router's own scopes on the interfaces we serve: refuse, or take over
+    gone = {"dnsmasq_ranges": set(), "dnsmasq_hosts": set(), "kea_subnets": set(), "kea_reservations": set()}
+    for vid, w in want.items():
+        t = takeover.get(vid) or {}
+        for k in gone:
+            gone[k] |= set(t.get(k) or [])
+        for s in scopes(d):
+            if s["ours"] or s["interface"] != w["interface"]:
+                continue
+            key = "dnsmasq_ranges" if s["backend"] == "dnsmasq" else "kea_subnets"
+            if s["uuid"] not in gone[key]:
+                raise OPNsenseError(f"{w['interface']} already has a DHCP range UniCLI did not make "
+                                    f"({s['backend']} {s['start']}-{s['end']}); remove it, leave dhcp off on "
+                                    f"this network, or take it over: unicli dhcp takeover")
+    dm_dirty = kea_dirty = False
+    for u in gone["dnsmasq_hosts"]:
+        api.change(f"dnsmasq/settings/delHost/{u}")
+        dm_dirty = True
+    for u in gone["dnsmasq_ranges"]:
+        api.change(f"dnsmasq/settings/delRange/{u}")
+        dm_dirty = True
+    for u in gone["kea_reservations"]:
+        api.change(f"kea/dhcpv4/delReservation/{u}")
+        kea_dirty = True
+    for u in gone["kea_subnets"]:
+        api.change(f"kea/dhcpv4/delSubnet/{u}")
+        kea_dirty = True
+    # 2. the other backend: UniCLI's scopes go first (no two servers at once)
+    if backend == "kea":
+        dm_dirty |= _dnsmasq(api, d, {}, set(gone["dnsmasq_ranges"]), set(gone["dnsmasq_hosts"]))
+        if dm_dirty:
+            api.change("dnsmasq/service/reconfigure")
+            dm_dirty = False
+        kea_dirty |= _kea(api, d, want, state, gone)
+    else:
+        if d["kea"] is not None:
+            kea_dirty |= _kea(api, d, {}, state, gone)
+            if kea_dirty:
+                api.change("kea/service/reconfigure")
+                kea_dirty = False
+        dm_dirty |= _dnsmasq(api, d, want, set(gone["dnsmasq_ranges"]), set(gone["dnsmasq_hosts"]))
+    if dm_dirty:
+        api.change("dnsmasq/service/reconfigure")
+    if kea_dirty:
+        api.change("kea/service/reconfigure")
+    return state
+
+
+def _dnsmasq(api, d: dict, want: dict, gone_ranges: set, gone_hosts: set) -> bool:
+    dm, dirty = d["dnsmasq"], False
+    listen = dm["listen"]
+    ifs = sorted({w["interface"] for w in want.values()})
+    if want and listen and set(ifs) - set(listen):  # empty list: dnsmasq listens everywhere
+        api.change("dnsmasq/settings/set", {"dnsmasq": {"interface": ",".join(listen + sorted(set(ifs)
+                                                                                     - set(listen)))}})
+        dirty = True
+    ranges = [r for r in dm["ranges"] if _ours(r) and r["uuid"] not in gone_ranges]
+    for vid, w in want.items():
+        mine = [r for r in ranges if r["description"] == desc(vid)]
+        body = {"range": {"interface": w["interface"], "start_addr": w["start"], "end_addr": w["end"],
+                          "domain_type": "range", "description": desc(vid)}}
+        if not mine:
+            api.change("dnsmasq/settings/addRange", body)
+            dirty = True
+        elif (mine[0].get("interface"), mine[0].get("start_addr"), mine[0].get("end_addr")) != \
+                (w["interface"], w["start"], w["end"]):
+            api.change(f"dnsmasq/settings/setRange/{mine[0]['uuid']}", body)
+            dirty = True
+        for r in mine[1:]:
+            api.change(f"dnsmasq/settings/delRange/{r['uuid']}")
+            dirty = True
+    for r in ranges:
+        if r["description"].split()[-1] not in want:
+            api.change(f"dnsmasq/settings/delRange/{r['uuid']}")
+            dirty = True
+    hosts = [h for h in dm["hosts"] if _ours(h, "descr") and h["uuid"] not in gone_hosts]
+    have = {(h["descr"], str(h.get("hwaddr") or "").lower(), h.get("ip"), h.get("host") or ""): h for h in hosts}
+    wanted = {(desc(vid), r["mac"], r["ip"], r["name"]) for vid, w in want.items() for r in w["reservations"]}
+    for k, h in have.items():
+        if k not in wanted:
+            api.change(f"dnsmasq/settings/delHost/{h['uuid']}")
+            dirty = True
+    for k in sorted(wanted - set(have)):
+        api.change("dnsmasq/settings/addHost", {"host": {"host": k[3], "ip": k[2], "hwaddr": k[1],
+                                                          "descr": k[0]}})
+        dirty = True
+    return dirty
+
+
+def _kea(api, d: dict, want: dict, state: dict, gone: dict) -> bool:
+    kea, dirty = d["kea"], False
+    subnets = [s for s in kea["subnets"] if _ours(s) and s["uuid"] not in gone["kea_subnets"]]
+    res = [r for r in kea["reservations"] if _ours(r) and r["uuid"] not in gone["kea_reservations"]]
+    # reservations of subnets that go away or change first (they refer to the subnet)
+    keep_sub = {}
+    for s in subnets:
+        vid = s["description"].split()[-1]
+        w = want.get(vid)
+        if w and s.get("subnet") == w["network"] and s.get("interface") == w["interface"]:
+            keep_sub.setdefault(vid, s)
+    wanted_res = {(desc(vid), r["mac"], r["ip"], r["name"]) for vid, w in want.items() for r in w["reservations"]}
+    have_res = {}
+    for r in res:
+        k = (r["description"], str(r.get("hw_address") or "").lower(), r.get("ip_address"), r.get("hostname") or "")
+        vid = r["description"].split()[-1]
+        if k in wanted_res and vid in keep_sub and k not in have_res:
+            have_res[k] = r
+        else:
+            api.change(f"kea/dhcpv4/delReservation/{r['uuid']}")
+            dirty = True
+    for s in subnets:
+        vid = s["description"].split()[-1]
+        if keep_sub.get(vid) is not s:
+            api.change(f"kea/dhcpv4/delSubnet/{s['uuid']}")
+            dirty = True
+    uuid = {vid: s["uuid"] for vid, s in keep_sub.items()}
+    for vid, w in want.items():
+        body = {"subnet4": {"subnet": w["network"], "interface": w["interface"],
+                            "pools": f"{w['start']}-{w['end']}", "option_data_autocollect": "1",
+                            "description": desc(vid)}}
+        if vid not in uuid:
+            r = api.change("kea/dhcpv4/addSubnet", body)
+            uuid[vid] = r.get("uuid") or next(
+                s["uuid"] for s in api.rows("kea/dhcpv4/searchSubnet") if s.get("description") == desc(vid))
+            dirty = True
+        elif _pool(keep_sub[vid].get("pools")) != (w["start"], w["end"]):
+            api.change(f"kea/dhcpv4/setSubnet/{uuid[vid]}", body)
+            dirty = True
+    for k in sorted(wanted_res - set(have_res)):
+        vid = k[0].split()[-1]
+        api.change("kea/dhcpv4/addReservation", {"reservation": {
+            "subnet": uuid[vid], "ip_address": k[2], "hw_address": k[1], "hostname": k[3], "description": k[0]}})
+        dirty = True
+    # general: enabled, and listening on the interfaces we serve
+    ifs = {w["interface"] for w in want.values()}
+    others = {s.get("interface") for s in kea["subnets"] if not _ours(s) and s["uuid"] not in gone["kea_subnets"]}
+    sel = set(kea["interfaces"])
+    added = set(state["interfaces"])
+    new_sel = (sel - (added - ifs - others)) | ifs
+    state["interfaces"] = sorted((added & new_sel) | (ifs - sel))
+    enable = kea["enabled"]
+    if want and not kea["enabled"]:
+        enable, state["enabled_by_us"] = True, True
+    elif not want and kea["enabled"] and state["enabled_by_us"] and not others:
+        enable, state["enabled_by_us"] = False, False
+    if new_sel != sel or enable != kea["enabled"]:
+        api.change("kea/dhcpv4/set", {"dhcpv4": {"general": {"enabled": "1" if enable else "0",
+                                                            "interfaces": ",".join(sorted(new_sel))}}})
+        dirty = True
+    return dirty

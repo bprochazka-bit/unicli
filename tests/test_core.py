@@ -769,6 +769,10 @@ class FakeOPNsense:
         self.calls = []
         self.fdb = []
         self.lan_bridge = False   # igc1 (opt1) a member of bridge0 = lan 192.168.1.1/24
+        self.hosts = []
+        self.kea = {"enabled": "0", "interfaces": [], "subnets": [], "reservations": []}
+        self.kea_installed = True
+        self.n = 0
 
     def bridge_fdb(self):
         return self.fdb
@@ -789,6 +793,23 @@ class FakeOPNsense:
             return {"dnsmasq": {"interface": {k: {"selected": 1} for k in self.listen}}}
         if path == "dnsmasq/settings/searchRange":
             return {"rows": [dict(r) for r in self.ranges]}
+        if path == "dnsmasq/settings/searchHost":
+            return {"rows": [dict(h) for h in self.hosts]}
+        if path == "dnsmasq/service/status":
+            return {"status": "running"}
+        if path.startswith("kea/") and not self.kea_installed:
+            from unicli.drivers.opnsense.client import OPNsenseError
+            raise OPNsenseError(f"{path}: HTTP 404", 404)
+        if path == "kea/dhcpv4/get":
+            return {"dhcpv4": {"general": {"enabled": self.kea["enabled"], "interfaces": {
+                k: {"value": k, "selected": int(k in self.kea["interfaces"])} for k in
+                ["lan", "opt1"] + list(self.assigned)}}}}
+        if path == "kea/service/status":
+            return {"status": "running" if self.kea["enabled"] == "1" else "disabled"}
+        if path == "kea/dhcpv4/searchSubnet":
+            return {"rows": [dict(x) for x in self.kea["subnets"]]}
+        if path == "kea/dhcpv4/searchReservation":
+            return {"rows": [dict(x) for x in self.kea["reservations"]]}
         if path == "firewall/filter/searchRule":
             return {"rows": [dict(r) for r in self.rules]}
         if path == "diagnostics/system/systemInformation":
@@ -821,6 +842,34 @@ class FakeOPNsense:
             self.ranges.append({**data["range"], "uuid": f"r{len(self.ranges)}"})
         elif path.startswith("dnsmasq/settings/delRange/"):
             self.ranges = [r for r in self.ranges if r["uuid"] != path.split("/")[-1]]
+        elif path.startswith("dnsmasq/settings/setRange/"):
+            r = next(r for r in self.ranges if r["uuid"] == path.split("/")[-1])
+            r.update(data["range"])
+        elif path == "dnsmasq/settings/addHost":
+            self.n += 1
+            self.hosts.append({**data["host"], "uuid": f"h{self.n}"})
+        elif path.startswith("dnsmasq/settings/delHost/"):
+            self.hosts = [h for h in self.hosts if h["uuid"] != path.split("/")[-1]]
+        elif path == "kea/dhcpv4/set":
+            g = data["dhcpv4"]["general"]
+            self.kea["enabled"] = g["enabled"]
+            self.kea["interfaces"] = [x for x in g["interfaces"].split(",") if x]
+        elif path == "kea/dhcpv4/addSubnet":
+            self.n += 1
+            self.kea["subnets"].append({**data["subnet4"], "uuid": f"k{self.n}"})
+            return {"result": "saved", "uuid": f"k{self.n}"}
+        elif path.startswith("kea/dhcpv4/setSubnet/"):
+            next(x for x in self.kea["subnets"] if x["uuid"] == path.split("/")[-1]).update(data["subnet4"])
+        elif path.startswith("kea/dhcpv4/delSubnet/"):
+            u = path.split("/")[-1]
+            assert not any(r["subnet"] == u for r in self.kea["reservations"]), "subnet still has reservations"
+            self.kea["subnets"] = [x for x in self.kea["subnets"] if x["uuid"] != u]
+        elif path == "kea/dhcpv4/addReservation":
+            self.n += 1
+            assert any(x["uuid"] == data["reservation"]["subnet"] for x in self.kea["subnets"])
+            self.kea["reservations"].append({**data["reservation"], "uuid": f"kr{self.n}"})
+        elif path.startswith("kea/dhcpv4/delReservation/"):
+            self.kea["reservations"] = [x for x in self.kea["reservations"] if x["uuid"] != path.split("/")[-1]]
         elif path == "firewall/filter/addRule":
             self.rules.append({**data["rule"], "uuid": f"f{len(self.rules)}"})
         elif path.startswith("firewall/filter/delRule/"):
@@ -919,7 +968,7 @@ class SiteNetworkTest(unittest.TestCase):
                          [("lan", "192.168.1.100", "unicli vlan 0")])
         self.assertEqual((opn.vlans, opn.rules, opn.assigned), ([], [], {}))
         ctl.drivers["opnsense"]._run(self.fw, False)
-        self.assertEqual(self.status(0)["router"], ("ok", "lan (bridge0) 192.168.1.1/24, DHCP 192.168.1.100-192.168.1.199"))
+        self.assertEqual(self.status(0)["router"], ("ok", "lan (bridge0) 192.168.1.1/24, DHCP 192.168.1.100-192.168.1.199 (dnsmasq)"))
         # another address than the router has: refused, not changed
         ctl.api_network_set(0, subnet="192.168.5.1/24", dhcp={"start": "192.168.5.100", "end": "192.168.5.199"})
         err = self.store.get_device(self.fw)["provision_error"]
@@ -938,6 +987,135 @@ class SiteNetworkTest(unittest.TestCase):
         ctl.api_network_remove("untagged")
         self.assertEqual(ctl.cfg(self.store.get_device(self.SW))["vlans"], sw_before)
         self.assertEqual([r["uuid"] for r in opn.ranges], ["theirs"])
+
+    def test_dhcp_backends(self):
+        """dhcp_server=kea: UniCLI's subnet and fixed addresses go to Kea
+        (enabled on our interface); back to dnsmasq: Kea's are removed first,
+        Kea turned off again (UniCLI turned it on), dnsmasq's made."""
+        ctl, opn = self.ctl, self.opn
+        drv = ctl.drivers["opnsense"]
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1", "dhcp_server": "kea"})
+        ctl.api_network_set(20, "iot", subnet="10.20.0.1/24")
+        ctl.api_dhcp_reserve(20, "02-00-00-00-fa-01", "10.20.0.20", "printer")
+        self.assertEqual(opn.ranges, [])
+        (sub,) = opn.kea["subnets"]
+        ifn = sub["interface"]
+        self.assertEqual((sub["subnet"], sub["pools"], sub["option_data_autocollect"], sub["description"]),
+                         ("10.20.0.0/24", "10.20.0.100-10.20.0.199", "1", "unicli vlan 20"))
+        self.assertEqual([(r["hw_address"], r["ip_address"], r["hostname"], r["subnet"]) for r in opn.kea["reservations"]],
+                         [("02:00:00:00:fa:01", "10.20.0.20", "printer", sub["uuid"])])
+        self.assertEqual((opn.kea["enabled"], opn.kea["interfaces"]), ("1", [ifn]))
+        drv._run(self.fw, False)
+        self.assertEqual(self.status(20)["router"][0], "ok")
+        self.assertIn("(kea, 1 fixed)", self.status(20)["router"][1])
+        d = ctl.api_dhcp()["networks"]["20"]
+        self.assertEqual(([(s["backend"], s["ours"], s["active"], s["fixed"]) for s in d["servers"]], d["warnings"]),
+                         ([("kea", True, True, 1)], []))
+        # a range change is a setSubnet; the reservation stays
+        ctl.api_network_set(20, dhcp={"start": "10.20.0.50", "end": "10.20.0.60"})
+        self.assertEqual([x["pools"] for x in opn.kea["subnets"]], ["10.20.0.50-10.20.0.60"])
+        self.assertEqual(len(opn.kea["reservations"]), 1)
+        # back to dnsmasq
+        opn.calls.clear()
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1", "dhcp_server": "dnsmasq"})
+        self.assertEqual((opn.kea["subnets"], opn.kea["reservations"], opn.kea["enabled"], opn.kea["interfaces"]),
+                         ([], [], "0", []))
+        self.assertLess(opn.calls.index("reconfigure"), opn.calls.index("addRange"))   # Kea off first
+        self.assertEqual([(r["interface"], r["start_addr"], r["end_addr"]) for r in opn.ranges],
+                         [(ifn, "10.20.0.50", "10.20.0.60")])
+        self.assertEqual([(h["hwaddr"], h["ip"], h["host"], h["descr"]) for h in opn.hosts],
+                         [("02:00:00:00:fa:01", "10.20.0.20", "printer", "unicli vlan 20")])
+        ctl.api_dhcp_unreserve(20, "02:00:00:00:fa:01")
+        self.assertEqual(opn.hosts, [])
+        drv._run(self.fw, False)
+        self.assertEqual(self.status(20)["router"][0], "ok")
+        # Kea the router already ran is left on when UniCLI's subnets go
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1", "dhcp_server": "kea"})
+        opn.kea["subnets"].append({"uuid": "theirs", "subnet": "10.9.9.0/24", "pools": "10.9.9.10 - 10.9.9.20",
+                                   "interface": "lan", "description": "office"})
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1", "dhcp_server": "dnsmasq"})
+        self.assertEqual(([x["uuid"] for x in opn.kea["subnets"]], opn.kea["enabled"]), (["theirs"], "1"))
+        # no Kea on the router
+        opn.kea_installed = False
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1", "dhcp_server": "kea"})
+        self.assertIn("Kea is not installed", self.store.get_device(self.fw)["provision_error"])
+        from unicli.controller import APIError
+        with self.assertRaises(APIError):
+            ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1", "dhcp_server": "isc"})
+
+    def test_dhcp_takeover(self):
+        """The router's own range and fixed addresses on the LAN become
+        UniCLI's (same range, so clients keep their addresses); hosts with
+        settings UniCLI does not model are left alone."""
+        from unicli.controller import APIError
+        ctl, opn = self.ctl, self.opn
+        opn.lan_bridge = True
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
+        ctl.api_network_set("untagged", "lan")
+        opn.ranges.append({"uuid": "theirs", "interface": "lan", "start_addr": "192.168.1.100",
+                           "end_addr": "192.168.1.199", "domain_type": "range", "description": ""})
+        opn.hosts += [{"uuid": "h-a", "host": "nas", "ip": "192.168.1.6", "hwaddr": "02:00:00:00:fa:02", "descr": ""},
+                      {"uuid": "h-b", "host": "plug", "ip": "192.168.1.175", "hwaddr": "02:00:00:00:fa:03",
+                       "descr": "", "domain": "example.org"},
+                      {"uuid": "h-dns", "host": "web", "ip": "192.168.1.10", "hwaddr": "", "descr": ""},
+                      {"uuid": "h-out", "host": "x", "ip": "10.1.1.1", "hwaddr": "02:00:00:00:fa:04", "descr": ""}]
+        drv = ctl.drivers["opnsense"]
+        drv._run(self.fw, False)
+        d = ctl.api_dhcp()["networks"]["0"]
+        self.assertEqual([(s["backend"], s["ours"], s["active"], s["fixed"]) for s in d["servers"]],
+                         [("dnsmasq", False, True, 2)])
+        self.assertEqual(d["warnings"], [])
+        plan = ctl.api_dhcp_takeover("untagged", dry_run=True)
+        self.assertEqual((plan["subnet"], plan["range"], plan["interface"], plan["backend_after"]),
+                         ("192.168.1.1/24", {"start": "192.168.1.100", "end": "192.168.1.199"}, "lan", "dnsmasq"))
+        self.assertEqual([r["mac"] for r in plan["reservations"]], ["02:00:00:00:fa:02"])
+        self.assertEqual([(r["mac"], r["why"]) for r in plan["kept"]], [("02:00:00:00:fa:03", "domain")])
+        self.assertEqual(len(opn.ranges), 1)                       # dry run: nothing changed
+        ctl.api_dhcp_takeover("untagged")
+        n = ctl.networks()["0"]
+        self.assertEqual((n["subnet"], n["dhcp"], n["reservations"]),
+                         ("192.168.1.1/24", {"start": "192.168.1.100", "end": "192.168.1.199"},
+                          [{"mac": "02:00:00:00:fa:02", "ip": "192.168.1.6", "name": "nas"}]))
+        self.assertEqual([(r["interface"], r["start_addr"], r["description"]) for r in opn.ranges],
+                         [("lan", "192.168.1.100", "unicli vlan 0")])
+        self.assertEqual(sorted((h["uuid"] if not h["descr"] else h["descr"], h["ip"]) for h in opn.hosts),
+                         [("h-b", "192.168.1.175"), ("h-dns", "192.168.1.10"), ("h-out", "10.1.1.1"),
+                          ("unicli vlan 0", "192.168.1.6")])
+        self.assertIsNone(self.store.get_setting(f"dhcp_takeover:{self.fw}"))
+        self.assertIsNone(self.store.get_device(self.fw)["provision_error"])
+        with self.assertRaisesRegex(APIError, "no DHCP range"):
+            ctl.api_dhcp_takeover("untagged")
+        # then to Kea: the kept dnsmasq host is reported
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1", "dhcp_server": "kea"})
+        self.assertEqual([x["interface"] for x in opn.kea["subnets"]], ["lan"])
+        self.assertEqual(opn.ranges, [])
+        drv._run(self.fw, False)
+        d = ctl.api_dhcp()["networks"]["0"]
+        self.assertEqual([(s["backend"], s["ours"]) for s in d["servers"]], [("kea", True)])
+
+    def test_dhcp_warnings(self):
+        """Two servers on one network, a configured but stopped one, none."""
+        ctl, opn = self.ctl, self.opn
+        drv = ctl.drivers["opnsense"]
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
+        ctl.api_network_set(20, "iot", subnet="10.20.0.1/24")
+        ctl.api_network_set(30, "cams", subnet="10.30.0.1/24", dhcp=False)
+        ifn = next(r["interface"] for r in opn.ranges)
+        opn.kea["subnets"].append({"uuid": "theirs", "subnet": "10.20.0.0/24", "pools": "10.20.0.10-10.20.0.20",
+                                   "interface": ifn, "description": ""})
+        drv._run(self.fw, False)
+        w = ctl.api_dhcp()["networks"]
+        self.assertTrue(any("is configured but Kea is disabled" in x for x in w["20"]["warnings"]))
+        self.assertTrue(any("takeover" in x for x in w["20"]["warnings"]))
+        self.assertTrue(w["30"]["warnings"][0].startswith("no DHCP server known on VLAN 30"))
+        opn.kea.update(enabled="1", interfaces=[ifn])
+        drv._run(self.fw, False)
+        w = ctl.api_dhcp()["networks"]
+        self.assertTrue(w["20"]["warnings"][0].startswith("2 DHCP servers on VLAN 20"))
+        self.assertTrue(ctl.api_network_status()["20"]["dhcp_warnings"])
+        # UniCLI refuses to add its range next to the router's own
+        ctl.api_network_set(20, dhcp={"start": "10.20.0.100", "end": "10.20.0.150"})
+        self.assertIn("did not make", self.store.get_device(self.fw)["provision_error"])
 
     def test_untagged_on_unbridged_trunk(self):
         """Without a bridge the trunk's own interface carries untagged traffic."""

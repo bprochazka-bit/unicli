@@ -804,6 +804,141 @@ class Controller:
             raise APIError(f"{networks.label(key)} is not a site network")
         return self._set_networks({k: v for k, v in cur.items() if k != key}, f"{networks.label(key)} removed")
 
+    # ------------------------------------------------------------------
+    # DHCP: who serves each site network
+    # ------------------------------------------------------------------
+    def _dhcp_scopes(self) -> list[dict]:
+        out = []
+        for d in self.store.devices():
+            drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+            if d["state"] != "adopted" or not drv:
+                continue
+            for sc in drv.dhcp_scopes(d):
+                out.append({**sc, "device": d["mac"], "device_name": d["name"] or d["mac"],
+                            "online": self.is_online(d)})
+        return out
+
+    def api_dhcp(self) -> dict:
+        """Per site network: the DHCP servers UniCLI knows of (its own and
+        the devices' own), and warnings: none, several, or one that is
+        configured but not running.  "other": scopes on interfaces that
+        are no site network."""
+        nets = self.networks()
+        res = {vid: {"name": n["name"], "dhcp": n["dhcp"], "reservations": n.get("reservations") or [],
+                     "servers": [], "warnings": []} for vid, n in nets.items()}
+        other = []
+        for sc in self._dhcp_scopes():
+            e = {k: sc.get(k) for k in ("device", "device_name", "backend", "interface", "start", "end", "ours",
+                                        "active", "why", "online")}
+            e["fixed"] = len(sc.get("reservations") or [])
+            (res[sc["vid"]]["servers"] if sc.get("vid") in res else other).append(e)
+            if sc.get("vid") in res:
+                foreign = [r for r in sc.get("reservations") or [] if not r["ours"]]
+                if sc["ours"] and foreign:
+                    res[sc["vid"]]["warnings"].append(
+                        f"{sc['device_name']}: {len(foreign)} fixed address(es) in {sc['backend']} that UniCLI "
+                        f"does not manage (unicli dhcp reserve, or remove them on the router)")
+        for vid, r in res.items():
+            label = networks.label(vid)
+            act = [s for s in r["servers"] if s["active"]]
+            def name(s):
+                return f"{s['device_name']} ({s['backend']} {s['start']}-{s['end']}" + \
+                    ("" if s["ours"] else ", not UniCLI's") + ")"
+            if len(act) > 1:
+                r["warnings"].insert(0, f"{len(act)} DHCP servers on {label}: " + ", ".join(map(name, act)))
+            elif not act:
+                r["warnings"].insert(0, f"no DHCP server known on {label}" + (
+                    "" if r["dhcp"] else " (UniCLI knows only the routers' own); give it a range: "
+                    f"unicli site set {'untagged' if vid == '0' else vid} --dhcp on"))
+            for s in r["servers"]:
+                if not s["active"]:
+                    r["warnings"].append(f"{name(s)} is configured but {s['why']}")
+                if r["dhcp"] and not s["ours"]:
+                    r["warnings"].append(f"{name(s)} serves {label} besides UniCLI's range: "
+                                         f"unicli dhcp takeover {'untagged' if vid == '0' else vid}")
+        return {"networks": res, "other": other}
+
+    def api_dhcp_takeover(self, vlan, router: str | None = None, dry_run: bool = False) -> dict:
+        """Bring a DHCP range a router serves on a site network, made outside
+        UniCLI, under UniCLI: the network gets that range (clients keep
+        their addresses) and its fixed addresses, and the router's own
+        objects are replaced by UniCLI's in one step.  Fixed addresses with
+        settings UniCLI does not model are left as they are."""
+        key = str(networks.parse_vid(vlan))
+        nets = self.networks()
+        if key not in nets:
+            raise APIError(f"{networks.label(key)} is not a site network: add it first (unicli site add)")
+        n = nets[key]
+        rmac = self.resolve(router)["mac"] if router else None
+        found = [s for s in self._dhcp_scopes() if s.get("vid") == key and not s["ours"]
+                 and (rmac is None or s["device"] == rmac)]
+        if not found:
+            raise APIError(f"no DHCP range on {networks.label(key)} that UniCLI did not make")
+        if len(found) > 1:
+            raise APIError(f"{len(found)} DHCP ranges serve {networks.label(key)}: " + ", ".join(
+                f"{s['device_name']} {s['backend']} {s['start']}-{s['end']}" for s in found)
+                + "; remove all but one first")
+        s = found[0]
+        if not s["start"]:
+            raise APIError(f"{s['device_name']}: the {s['backend']} range on {s['interface']} has no pool")
+        subnet = n["subnet"] or s.get("router_subnet")
+        if not subnet:
+            raise APIError(f"{networks.label(key)} has no subnet, and {s['interface']} has no address")
+        have = {r["mac"]: r for r in n.get("reservations") or []}
+        take, kept = [], []
+        for r in s.get("reservations") or []:
+            if r["ours"]:
+                continue
+            if r["extra"]:
+                kept.append({**{k: r[k] for k in ("mac", "ip", "name")}, "why": ", ".join(r["extra"])})
+                continue
+            if r["mac"] in have and have[r["mac"]]["ip"] != r["ip"]:
+                raise APIError(f"{r['mac']} is reserved {have[r['mac']]['ip']} in UniCLI but {r['ip']} on the router")
+            take.append({"mac": r["mac"], "ip": r["ip"], "name": r["name"]})
+        res = list(have.values()) + [r for r in take if r["mac"] not in have]
+        new = {**n, "subnet": subnet, "dhcp": {"start": s["start"], "end": s["end"]}, "reservations": res}
+        checked = networks.validate({**nets, key: new}, self.radius_profiles())[key]
+        gone = {"dnsmasq_ranges" if s["backend"] == "dnsmasq" else "kea_subnets": [s["uuid"]],
+                "dnsmasq_hosts" if s["backend"] == "dnsmasq" else "kea_reservations":
+                    [r["uuid"] for r in s.get("reservations") or [] if not r["ours"] and not r["extra"]]}
+        plan = {"vlan": key, "router": s["device_name"], "backend_now": s["backend"],
+                "backend_after": self.cfg(self.store.get_device(s["device"])).get("dhcp_server") or "dnsmasq",
+                "interface": s["interface"], "subnet": checked["subnet"], "range": checked["dhcp"],
+                "reservations": take, "kept": kept}
+        if dry_run:
+            return plan
+        self.store.set_setting(f"dhcp_takeover:{s['device']}", {key: gone})
+        try:
+            r = self._set_networks({**nets, key: new}, f"{networks.label(key)}: DHCP taken over from "
+                                   f"{s['device_name']}")
+        except Exception:
+            self.store.set_setting(f"dhcp_takeover:{s['device']}", None)
+            raise
+        return {**r, **plan}
+
+    def api_dhcp_reserve(self, vlan, mac: str, ip: str, name: str = "") -> dict:
+        key = str(networks.parse_vid(vlan))
+        nets = self.networks()
+        if key not in nets:
+            raise APIError(f"{networks.label(key)} is not a site network")
+        m = networks.norm_mac(mac)
+        if not m:
+            raise APIError(f"{mac!r} is not a MAC address")
+        rs = [r for r in nets[key].get("reservations") or [] if r["mac"] != m]
+        rs.append({"mac": m, "ip": ip, "name": name or ""})
+        return self._set_networks({**nets, key: {**nets[key], "reservations": rs}},
+                                  f"{networks.label(key)}: {m} reserved {ip}")
+
+    def api_dhcp_unreserve(self, vlan, mac: str) -> dict:
+        key = str(networks.parse_vid(vlan))
+        nets = self.networks()
+        m = networks.norm_mac(mac)
+        rs = (nets.get(key) or {}).get("reservations") or []
+        if not m or not any(r["mac"] == m for r in rs):
+            raise APIError(f"{mac} has no reservation on {networks.label(key)}")
+        return self._set_networks({**nets, key: {**nets[key], "reservations": [r for r in rs if r["mac"] != m]}},
+                                  f"{networks.label(key)}: reservation of {m} removed")
+
     def _set_networks(self, nets: dict, what: str) -> dict:
         old = self.networks()
         nets = networks.validate(nets, self.radius_profiles())
@@ -1186,6 +1321,13 @@ class Controller:
                 if st not in ("ok", "n/a"):
                     res[vid]["converged"] = False
         if nets:
+            try:
+                dh = self.api_dhcp()["networks"]
+            except Exception as e:  # noqa: BLE001 -- status must not fail on it
+                log.warning("DHCP overview failed: %s", e)
+                dh = {}
+            for vid in res:
+                res[vid]["dhcp_warnings"] = (dh.get(vid) or {}).get("warnings", [])
             paths, _ = self._vlan_paths(nets, fresh=True)
             for vid, ps in paths.items():
                 res[vid]["paths"] = ps

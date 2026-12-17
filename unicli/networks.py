@@ -14,6 +14,8 @@ Stored as the "networks" setting::
     {"99": {"name": "test",
             "subnet": "10.99.0.1/24",            # router address/prefix; null: no router part
             "dhcp": {"start": "10.99.0.100", "end": "10.99.0.199"},   # null: no DHCP
+            "reservations": [{"mac": "02:00:00:00:00:01", "ip": "10.99.0.20",
+                              "name": "printer"}],    # fixed addresses (DHCP)
             "ssids": [{"name": "unicli-test", "passphrase": "...",
                        "bands": ["2g", "5g"], "hidden": false},
                       {"name": "unicli-corp", "security": "wpa2-enterprise",
@@ -93,13 +95,14 @@ def validate(nets: dict, profiles: dict | None = None) -> dict:
             raise APIError(f"{label(vid)}: expected an object")
         if vid == UNTAGGED and net.get("guest"):
             raise APIError("the untagged network cannot be a guest network")
-        unknown = set(net) - {"name", "subnet", "dhcp", "ssids", "guest"}
+        unknown = set(net) - {"name", "subnet", "dhcp", "ssids", "guest", "reservations"}
         if unknown:
             raise APIError(f"{label(vid)}: unknown settings {', '.join(sorted(unknown))}")
         name = str(net.get("name") or ("untagged" if vid == UNTAGGED else f"vlan{vid}"))
         if not _NAME_RE.match(name):
             raise APIError(f"{label(vid)}: name may use letters, digits, space, _ . - (max 32)")
-        n: dict = {"name": name, "subnet": None, "dhcp": None, "ssids": [], "guest": bool(net.get("guest"))}
+        n: dict = {"name": name, "subnet": None, "dhcp": None, "ssids": [], "guest": bool(net.get("guest")),
+                   "reservations": []}
         if n["guest"] and not net.get("subnet"):
             raise APIError(f"{label(vid)}: a guest network needs a subnet (the router enforces it)")
         if net.get("subnet"):
@@ -131,8 +134,11 @@ def validate(nets: dict, profiles: dict | None = None) -> dict:
                     raise APIError(f"{label(vid)}: DHCP range must be inside {iface.network} "
                                    f"and exclude the router address")
                 n["dhcp"] = {"start": str(lo), "end": str(hi)}
+            n["reservations"] = _reservations(vid, net.get("reservations") or [], iface)
         elif net.get("dhcp"):
             raise APIError(f"{label(vid)}: DHCP needs a subnet")
+        elif net.get("reservations"):
+            raise APIError(f"{label(vid)}: DHCP reservations need a subnet")
         for s in net.get("ssids") or []:
             if not isinstance(s, dict) or set(s) - SSID_KEYS:
                 raise APIError(f"{label(vid)}: an SSID is {{{', '.join(sorted(SSID_KEYS))}}}")
@@ -163,6 +169,53 @@ def validate(nets: dict, profiles: dict | None = None) -> dict:
             n["ssids"].append(e)
         out[str(vid)] = n
     return dict(sorted(out.items(), key=lambda kv: int(kv[0])))
+
+
+_MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+# DHCP host names as devices send them (underscores are common)
+_HOST_RE = re.compile(r"^[A-Za-z0-9_]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9_])?$")
+
+
+def norm_mac(m) -> str | None:
+    """A MAC address as aa:bb:cc:dd:ee:ff (from :, - or bare hex), else None."""
+    h = re.sub(r"[^0-9a-f]", "", str(m or "").lower())
+    if len(h) != 12 or len(re.sub(r"[0-9a-fA-F:.-]", "", str(m))) or not str(m).strip():
+        return None
+    return ":".join(h[i:i + 2] for i in range(0, 12, 2))
+
+
+def _reservations(vid: int, rs, iface: ipaddress.IPv4Interface) -> list[dict]:
+    """Fixed DHCP addresses: {mac, ip, name}; inside the subnet, not the
+    router address, one per MAC and per address (in or out of the range)."""
+    if not isinstance(rs, list):
+        raise APIError(f"{label(vid)}: reservations must be a list")
+    out, macs, ips = [], set(), set()
+    for r in rs:
+        if not isinstance(r, dict) or set(r) - {"mac", "ip", "name"}:
+            raise APIError(f"{label(vid)}: a reservation is {{mac, ip, name}}")
+        mac = norm_mac(r.get("mac"))
+        if not mac:
+            raise APIError(f"{label(vid)}: reservation MAC {r.get('mac')!r} is not a MAC address")
+        try:
+            ip = ipaddress.IPv4Address(r.get("ip"))
+        except ValueError:
+            raise APIError(f"{label(vid)}: reservation {mac}: {r.get('ip')!r} is not an IPv4 address") from None
+        if ip not in iface.network or ip in (iface.ip, iface.network.network_address,
+                                             iface.network.broadcast_address):
+            raise APIError(f"{label(vid)}: reservation {mac}: {ip} is not a host address in {iface.network} "
+                           f"other than the router's")
+        name = str(r.get("name") or "")
+        if name and not _HOST_RE.match(name):
+            raise APIError(f"{label(vid)}: reservation {mac}: name {name!r} must be a host name "
+                           f"(letters, digits, - _ .)")
+        if mac in macs:
+            raise APIError(f"{label(vid)}: {mac} has two reservations")
+        if ip in ips:
+            raise APIError(f"{label(vid)}: {ip} is reserved twice")
+        macs.add(mac)
+        ips.add(ip)
+        out.append({"mac": mac, "ip": str(ip), "name": name})
+    return sorted(out, key=lambda r: ipaddress.IPv4Address(r["ip"]))
 
 
 def default_dhcp(iface: ipaddress.IPv4Interface) -> dict | None:
