@@ -40,6 +40,9 @@ def _full(payload: dict) -> bool:
     return "port_table" in payload or "radio_table" in payload
 
 
+# Written by ubntconf on a full provision: read by wevent.
+PEER_INFO = "/var/run/ubnt_protocol.info"
+
 class UniFiDriver(Driver):
     name = "unifi"
     title = "UniFi"
@@ -284,6 +287,15 @@ class UniFiDriver(Driver):
                             "acct_ip": c["ip"], "acct_port": c["port"], "acct_secret": c["secret"]})
         return {**cfg, "dot1x": {**{k: v for k, v in dx.items() if k != "profile"}, "radius": servers}}
 
+    def peer_key(self) -> str:
+        """The site's key for UniFi's AP-to-AP protocol (made once)."""
+        key = self.ctl.store.get_setting("unifi_peer_key")
+        if not key:
+            import secrets
+            key = secrets.token_hex(16)
+            self.ctl.store.set_setting("unifi_peer_key", key)
+        return key
+
     def render(self, dev: dict) -> tuple[str, str, dict]:
         cfg = self.ctl.cfg(dev)
         creds = self.ctl.device_creds()
@@ -293,7 +305,8 @@ class UniFiDriver(Driver):
                 raise APIError("the access point's factory configuration is not known yet")
             cfg = apcfg.validate(cfg)
             sys_cfg = apcfg.render(cfg, base, apcfg.radios_of(self.raw(dev), base), self._ssids(dev, cfg),
-                                   creds["username"], creds["hash"], self.ctl.mesh() if cfg["mesh"] else None)
+                                   creds["username"], creds["hash"], self.ctl.mesh() if cfg["mesh"] else None,
+                                   self.peer_key())
             return sys_cfg, apcfg.cfg_version(sys_cfg, cfg), cfg
         sys_cfg = syscfg.render_system_cfg(self._dot1x_servers(dev, cfg), dev.get("baseline_cfg"),
                                            creds["username"], creds["hash"])
@@ -790,6 +803,13 @@ class UniFiDriver(Driver):
                     got = out.split()[0] if out.strip() else ""
                     if got == want:
                         result, detail = "ok", ""
+                        # A fast apply leaves wevent's AP-to-AP protocol
+                        # file as the last full provision wrote it (empty
+                        # before UniCLI sent unifi.key): fill it in as
+                        # ubntconf does; wevent respawns and reads it.
+                        s.run(f"f={PEER_INFO}; grep -q '^unifi.key=' /tmp/system.cfg && "
+                              "! grep -q '^unifi.key=' $f 2>/dev/null && "
+                              "grep -E '^unifi[.](mcip|key)=' /tmp/system.cfg | sort -r > $f")
                     else:
                         result = "rejected"
                         _, bad = s.run("tail -n 30 /var/log/messages | grep -i 'apply-config' | tail -n 1")

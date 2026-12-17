@@ -1787,6 +1787,24 @@ class UniFiAPTest(unittest.TestCase):
             with self.assertRaises(ConfigError, msg=bad):
                 apcfg.validate({"name": "ap", **bad})
 
+    def test_render_peer_key(self):
+        """unifi.key/unifi.mcip (wevent's AP-to-AP protocol) are rendered from
+        the site key, one key per site, and a bad key is refused."""
+        from unicli.devcfg import ConfigError
+        from unicli.drivers.unifi import apcfg
+        radios = apcfg.radios_of({"radio_table": self.RADIOS}, self.base)
+        cfg = apcfg.validate({"name": "ap1"})
+        get = dict(l.split("=", 1) for l in
+                   apcfg.render(cfg, self.base + "\nunifi.key=old\n", radios, [], "admin", "$6$h",
+                                peer_key="ab" * 16).splitlines())
+        self.assertEqual((get["unifi.key"], get["unifi.mcip"]), ("ab" * 16, apcfg.PEER_MCAST))
+        with self.assertRaises(ConfigError):
+            apcfg.render(cfg, self.base, radios, [], "admin", "$6$h", peer_key="xyz")
+        drv = self.ctl.drivers["unifi"]
+        k = drv.peer_key()
+        self.assertRegex(k, r"^[0-9a-f]{32}$")
+        self.assertEqual(drv.peer_key(), k)
+
     def test_render_mesh(self):
         """With the site mesh on: a hidden WPA2 backhaul (vwire, downlink) and
         an uplink station (vport) on the 5 GHz radio, the mesh keys, and the

@@ -52,12 +52,15 @@ RADIO_BAND = {"ng": "2g", "na": "5g", "6e": "6g"}
 MAX_SSIDS_PER_RADIO = 8
 POWER_RANGE = (1, 30)
 
+# Multicast group of UniFi's AP-to-AP protocol (as UniFi Network sets it).
+PEER_MCAST = "233.89.188.1"
+
 AP_KEYS = {"name", "led", "network", "ntp", "syslog", "radios", "ssids", "site_networks", "mesh", "mesh_parent"}
 
 # Factory keys rebuilt by render_ap_cfg; the rest of the factory config
 # (radio tuning per model, services) is kept.
 _REBUILT = ("mgmt.is_default", "users.", "aaa.", "wireless.", "bridge.", "vlan.", "netconf.",
-            "connectivity.", "mesh.", "ntpclient.", "syslog.remote.", "resolv.", "sshd.", "dhcpc.", "route.")
+            "connectivity.", "mesh.", "unifi.", "ntpclient.", "syslog.remote.", "resolv.", "sshd.", "dhcpc.", "route.")
 _RADIO_OWN = re.compile(r"^radio\.\d+\.(mode|devname|channel|txpower|txpower_mode|status|ieee_mode|virtual\.)")
 
 
@@ -269,7 +272,8 @@ def radios_of(raw: dict, baseline: str | None) -> list[dict]:
 
 
 def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
-           ssh_user: str, ssh_hash: str, mesh: dict | None = None) -> str:
+           ssh_user: str, ssh_hash: str, mesh: dict | None = None,
+           peer_key: str | None = None) -> str:
     """system.cfg for an access point.  ssids: every SSID to serve (site
     networks and the AP's own), validated, with "vlan"; enterprise ones
     also with "servers", their RADIUS profile ({auth, acct}).
@@ -280,7 +284,12 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
     ("vport", usage uplink) that the firmware's uplink-monitor uses when
     the Ethernet link is down: it joins another AP's backhaul with the
     mesh.* keys (UniFi's meshv3). As the factory configuration and
-    UniFi Network's own leaf configurations have it."""
+    UniFi Network's own leaf configurations have it.
+
+    peer_key: the site's key (32 hex digits) for UniFi's AP-to-AP
+    multicast protocol (unifi.key / unifi.mcip). wevent, which reports
+    roaming and mesh events, needs both: without them it exits and init
+    respawns it every second."""
     lines = []
     factory_mode = {}
     for line in baseline.splitlines():
@@ -301,6 +310,10 @@ def render(cfg: dict, baseline: str, radios: list[dict], ssids: list[dict],
         "sshd.status=enabled", "sshd.auth.passwd=enabled",
         "resolv.status=enabled", "resolv.host.1.status=enabled", f"resolv.host.1.name={cfg['name']}",
     ]
+    if peer_key:
+        if not re.fullmatch(r"[0-9a-f]{32}", peer_key):
+            raise ConfigError("the AP peer key must be 32 hex digits")
+        out += [f"unifi.key={peer_key}", f"unifi.mcip={PEER_MCAST}"]
     ntp = cfg.get("ntp") or []
     out.append(f"ntpclient.status={'enabled' if ntp else 'disabled'}")
     for i, server in enumerate(ntp, 1):
