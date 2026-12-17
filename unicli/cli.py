@@ -2064,6 +2064,14 @@ def cmd_backup(app: App):
             print(f"last run  {time.strftime('%Y-%m-%d %H:%M', time.localtime(r['last']))} (scheduled)")
 
 
+def cmd_rename(app: App):
+    r = app.be.call("rename", device=app.a.device, name=" ".join(app.a.name))
+    if app.out(r):
+        return
+    print(f"{r['old']} is now {r['name']}")
+    _apply(app, r, "rename")
+
+
 def cmd_firmware(app: App):
     """unicli firmware [check] [DEVICE]"""
     a = app.a
@@ -2385,6 +2393,8 @@ def build_parser() -> argparse.ArgumentParser:
                    "DHCP checks (5-1440, default 15)")
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
                    "instead of JSON")
+    p = add("rename", cmd_rename, "rename a device (UniFi and RTLPlayground also take it as their hostname)")
+    p.add_argument("name", nargs="+", help="the new name (spaces allowed)")
     p = add("firmware", cmd_firmware, "is newer firmware out? (looks it up online; installs nothing)", dev=False)
     p.add_argument("action", nargs="?", default="show", choices=("show", "check"),
                    help="show: the last check; check: look it up now")

@@ -690,8 +690,9 @@ class SecurityView(ListView):
 # ======================================================================
 class DevicesView(ListView):
     name = "Devices"
-    hints = [("↑↓", "device"), ("⏎", "manage / adopt"), ("s", "scan")]
+    hints = [("↑↓", "device"), ("⏎", "manage / adopt"), ("n", "rename"), ("s", "scan")]
     help = [("↑↓", "select a device"), ("Enter", "manage it (adopted) or adopt it (new)"),
+            ("n", "rename it (UniFi and RTLPlayground also take it as their hostname)"),
             ("s", "scan the network for devices (~12 s)"), ("x", "remove a non-adopted device from the list"),
             ("[ ]", "previous / next adopted device, from any tab")]
 
@@ -717,6 +718,8 @@ class DevicesView(ListView):
                 self.form_adopt(d)
         elif ch == "s":
             self.scan()
+        elif ch == "n" and d:
+            self.form_rename(d)
         elif ch in ("x", curses.KEY_DC) and d:
             if d["state"] == "adopted":
                 self.app.say("use Switch → Forget to remove an adopted device", C.warn)
@@ -726,6 +729,26 @@ class DevicesView(ListView):
         else:
             return False
         return True
+
+    def form_rename(self, d: dict) -> None:
+        if d["state"] != "adopted":
+            self.app.say("adopt it first (Enter); then it can be renamed", C.warn)
+            return
+
+        def submit(v):
+            try:
+                r = self.app.call("rename", device=d["mac"], name=v["name"].strip())
+            except Exception as e:  # noqa: BLE001
+                return str(e)
+            self.app.say(f"{r['old']} is now {r['name']}", C.ok)
+            self.app.follow(f"{r['name']}: rename", r["mac"])
+            return None
+        hostname = d.get("driver") in ("unifi", "rtlplayground")
+        self.app.overlay = Form(f"rename {d.get('name') or d['mac']}", [
+            Field("name", "name", d.get("name") or "", help="1-64 characters; unique"),
+            info("The device also takes it as its hostname." if hostname else
+                 "UniCLI's name for it; the device itself keeps its own."),
+        ], submit, width=60, submit_label="rename")
 
     def _remove(self, mac: str) -> str | None:
         try:

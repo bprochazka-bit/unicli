@@ -2510,6 +2510,30 @@ class ExpectDownTest(unittest.TestCase):
         self.assertEqual(sorted(a["kind"] for a in ctl.api_alerts()), ["device-offline", "new-host"])
 
 
+class RenameTest(unittest.TestCase):
+    def test_rename(self):
+        import tempfile
+        from unicli import controller
+        from unicli.errors import APIError
+        from unicli.settings import Settings
+        from unicli.store import Store
+        tmp = tempfile.mkdtemp()
+        ctl = controller.Controller(Settings(state_dir=tmp), Store(os.path.join(tmp, "s.db")))
+        ctl.store.upsert_device("aa:bb:cc:00:00:01", name="usw", state="adopted", driver="unifi")
+        ctl.store.upsert_device("aa:bb:cc:00:00:02", name="ap", state="adopted", driver="unifi")
+        ctl.store.upsert_device("aa:bb:cc:00:00:03", name=None, state="pending", driver="unifi")
+        sent = []
+        ctl.api_set_config = lambda mac, cfg: sent.append((mac, cfg["name"])) or {"mac": mac, "cfgversion": "x"}
+        r = ctl.api_rename("usw", "Core switch")
+        self.assertEqual((r["old"], r["name"]), ("usw", "Core switch"))
+        self.assertEqual(sent, [("aa:bb:cc:00:00:01", "Core switch")])
+        for bad in ("", "AP", "02:00:00:00:fa:01", "10.0.0.1", "x" * 65):
+            with self.assertRaises(APIError):
+                ctl.api_rename("usw", bad)                                      # empty, taken, MAC/IP-like, long
+        with self.assertRaises(APIError):
+            ctl.api_rename("aa:bb:cc:00:00:03", "new")                          # not adopted
+
+
 class RouterMacsTest(unittest.TestCase):
     def test_bridge_macs_are_the_routers(self):
         import tempfile

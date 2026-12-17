@@ -115,6 +115,7 @@ unicli acl list usw ;  unicli acl remove usw ip 2 ;  unicli acl clear usw
 
 unicli config show usw > sw.json ; $EDITOR sw.json ; unicli config load usw -f sw.json
 unicli config set usw stp.priority=4096 syslog.host='"10.77.0.1"' led=false
+unicli rename usw Core switch                # any adopted device; UniFi and RTLPlayground take it as hostname
 unicli config provision usw           # force a re-push
 
 unicli locate usw [--off] | reboot usw | power-cycle usw 2 | clear-counters usw [port]
@@ -235,7 +236,7 @@ DEVICE`.
 
 | Tab | Shows | Does |
 |---|---|---|
-| Devices | every device the controller knows, adopted or not | Enter manages an adopted device or adopts a new one (optionally with a template); `s` scans the network |
+| Devices | every device the controller knows, adopted or not | Enter manages an adopted device or adopts a new one (optionally with a template); `n` renames it; `s` scans the network |
 | Map | the topology map, as `unicli topology --map` (reloaded every 30 s) | arrows / PgUp / PgDn / Home / End scroll, `t` layout (auto / across / down), `f` fits the window width or shows full size, `r` reloads |
 | Clients | every host on the site networks, as `unicli clients` (reloaded every 15 s) | `s` / `S` sort column / reverse, `/` filter, `o` online only, `w` all / Wi-Fi / wired, `u` unmanaged only, `a` only hosts at one access point or switch (port), picked from a list (again to clear), `n` only hosts new this week, `!` only hosts with an open alert (marked `!`); Enter shows a host's details and recent changes, `h` its history, `e` sets its friendly name, `x` acknowledges its alerts; `d` reserves its address, `D` removes the reservation, `m` allows it by MAC authentication (or changes its VLAN), `M` removes that |
 | Networks | every site VLAN and each router, switch and access point's part of it | read-only; change site VLANs with `unicli site` |

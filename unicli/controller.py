@@ -3017,6 +3017,27 @@ class Controller:
     def api_get_config(self, device: str) -> dict:
         return self.cfg(self.resolve(device))
 
+    def api_rename(self, device: str, name: str) -> dict:
+        """Rename an adopted device: its name in UniCLI, and on devices that
+        take one (UniFi, RTLPlayground) its hostname."""
+        d = self.resolve(device)
+        name = (name or "").strip()
+        if not name or len(name) > 64 or not name.isprintable():
+            raise APIError("a name is 1 to 64 printable characters")
+        if re.fullmatch(r"([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}|\d+\.\d+\.\d+\.\d+", name):
+            raise APIError("a name can't look like a MAC or IP address (those find devices too)")
+        for o in self.store.devices():
+            if o["mac"] != d["mac"] and (o.get("name") or "").lower() == name.lower():
+                raise APIError(f"{o['mac']} is already called {o['name']}")
+        if d["state"] != "adopted":
+            raise APIError(f"{d['mac']} is not adopted: adopt it first")
+        old = d.get("name") or d["mac"]
+        cfg = dict(self.cfg(d))
+        cfg["name"] = name
+        r = self.api_set_config(d["mac"], cfg)
+        self.store.event(d["mac"], "config", f"renamed {old} -> {name}")
+        return {**r, "old": old, "name": name}
+
     def api_set_config(self, device: str, config: dict) -> dict:
         d = self.resolve(device)
         if d["state"] != "adopted":
