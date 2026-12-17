@@ -20,7 +20,7 @@ import subprocess
 import threading
 import time
 
-from . import alerts, devcfg, dhcpprobe, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
+from . import alerts, backup, devcfg, dhcpprobe, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
 from .drivers.base import ACTIONS, Driver, PushDriver
 from .errors import APIError
 from .settings import Settings
@@ -537,6 +537,12 @@ class Controller:
                 self._enforce_paths(self.networks())
             except Exception:
                 log.exception("VLAN path check failed")
+        bc = backup.config(self.store)
+        if bc["schedule"] != "off" and not self._backup_busy and \
+                backup.due(bc, self.store.get_setting("backup_last") or 0.0, time.time()):
+            self.store.set_setting("backup_last", time.time())
+            self._backup_busy = True
+            threading.Thread(target=self._backup_scheduled, name="backup", daemon=True).start()
         rules = alerts.config(self.store)["rules"]
         on = [rules[k] for k in alerts.DHCP_KINDS if rules[k].get("enabled")]
         if on and not self._dhcp_watch_busy:
@@ -1196,6 +1202,152 @@ class Controller:
                     self.alert("dhcp-down", f"{x['device_name']} ({x['backend']}) did not answer DHCP on {label}",
                                mac=x.get("device"), data={"network": e["network"], "device": x["device_name"],
                                                           "backend": x["backend"]})
+
+    # -- configuration backups (unicli/backup.py) --------------------------------
+    _backup_busy = False
+
+    def _backup_scheduled(self) -> None:
+        try:
+            self.api_backup_now(why="scheduled")
+        except Exception:  # noqa: BLE001
+            log.exception("scheduled backup failed")
+        finally:
+            self._backup_busy = False
+
+    def api_backup_config(self, **changes) -> dict:
+        """The backup settings; with changes, set them (dir: root only)."""
+        c = backup.config(self.store)
+        if not changes:
+            return {**c, "last": self.store.get_setting("backup_last")}
+        unknown = set(changes) - set(backup.DEFAULTS)
+        if unknown:
+            raise APIError(f"unknown backup settings: {', '.join(sorted(unknown))}")
+        if "dir" in changes and changes["dir"] != c["dir"] and not self._caller_is_root():
+            raise APIError("only root may move the backups (the service writes there as root)")
+        if "devices" in changes and changes["devices"] is not None:
+            names = []
+            for ref in changes["devices"]:
+                d = self.resolve(ref)
+                names.append(d["name"] or d["mac"])
+            changes["devices"] = names or None
+        c = backup.check({**c, **changes})
+        self.store.set_setting("backup", c)
+        self.store.event(None, "backup", "backup settings: " + ", ".join(f"{k}={v}" for k, v in changes.items()))
+        return {**c, "last": self.store.get_setting("backup_last")}
+
+    def api_backup_now(self, devices: list | None = None, why: str = "manual") -> dict:
+        """Back up now: every chosen device (UniCLI's configuration of it and
+        what the device itself gives) and UniCLI's database."""
+        c = backup.config(self.store)
+        with self.lock:
+            if self._backup_busy and why != "scheduled":
+                raise APIError("a backup is running")
+            self._backup_busy = True
+        try:
+            return self._backup_run(c, devices, why)
+        finally:
+            self._backup_busy = False
+
+    def _backup_run(self, c: dict, devices: list | None, why: str) -> dict:
+        os.makedirs(c["dir"], mode=0o700, exist_ok=True)
+        os.chmod(c["dir"], 0o700)
+        run = time.strftime("%Y%m%d-%H%M%S")
+        path = os.path.join(c["dir"], run)
+        while os.path.exists(path):   # two in one second
+            time.sleep(1)
+            run = time.strftime("%Y%m%d-%H%M%S")
+            path = os.path.join(c["dir"], run)
+        os.makedirs(path, mode=0o700)
+        want = devices if devices is not None else c["devices"]
+        pick = None
+        if want:
+            pick = {self.resolve(ref)["mac"] for ref in want}
+        man = {"id": run, "time": time.time(), "why": why, "devices": [], "state": None, "errors": []}
+        used = set()
+        for d in self.store.devices():
+            if d["state"] != "adopted" or (pick is not None and d["mac"] not in pick):
+                continue
+            name = d["name"] or d["mac"]
+            base = backup.safe_name(name)
+            while base in used:
+                base += "_"
+            used.add(base)
+            ent = {"mac": d["mac"], "name": name, "model": d.get("model"), "driver": d.get("driver"),
+                   "base": base, "files": [], "error": None}
+            try:
+                backup.write(os.path.join(path, f"{base}.unicli.json"),
+                             json.dumps(self.cfg(d), indent=2, sort_keys=True).encode())
+                ent["files"].append(f"{base}.unicli.json")
+            except Exception as e:  # noqa: BLE001
+                ent["error"] = f"UniCLI configuration: {e}"
+            drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+            if drv and self.is_online(d):
+                try:
+                    for fname, data in drv.backup(d):
+                        fn = f"{base}.{backup.safe_name(fname)}"
+                        backup.write(os.path.join(path, fn), data)
+                        ent["files"].append(fn)
+                except Exception as e:  # noqa: BLE001
+                    ent["error"] = str(e)
+            elif drv:
+                ent["error"] = "offline: only UniCLI's configuration of it was saved"
+            if ent["error"]:
+                man["errors"].append(f"{name}: {ent['error']}")
+            man["devices"].append(ent)
+        if c["state"]:
+            try:
+                backup.copy_db(self.store.path, os.path.join(path, "unicli-state.db.gz"))
+                man["state"] = "unicli-state.db.gz"
+            except Exception as e:  # noqa: BLE001
+                man["errors"].append(f"UniCLI database: {e}")
+        man["size"] = sum(os.path.getsize(os.path.join(path, f)) for f in os.listdir(path))
+        backup.write(os.path.join(path, "manifest.json"), json.dumps(man, indent=2).encode())
+        man["pruned"] = backup.prune(c)
+        man["path"] = path
+        msg = (f"backup {run} ({why}): {len(man['devices'])} device(s)"
+               + (", UniCLI database" if man["state"] else "")
+               + (f"; {len(man['errors'])} problem(s): " + "; ".join(man["errors"]) if man["errors"] else ""))
+        self.store.event(None, "backup", msg)
+        if man["errors"]:
+            self.alert("backup-failed", msg, data={"run": run, "errors": man["errors"]})
+        return man
+
+    def api_backup_list(self) -> dict:
+        c = backup.config(self.store)
+        return {"config": {**c, "last": self.store.get_setting("backup_last")}, "runs": backup.runs(c)}
+
+    def _backup_find(self, run: str | None) -> dict:
+        rs = backup.runs(backup.config(self.store))
+        if not rs:
+            raise APIError("no backups yet: unicli backup now")
+        if run in (None, "", "latest"):
+            return rs[0]
+        m = next((r for r in rs if r["id"] == run or r["id"].startswith(run)), None)
+        if not m:
+            raise APIError(f"no backup {run!r} (see unicli backup list)")
+        return m
+
+    def api_backup_show(self, run: str | None = None) -> dict:
+        m = self._backup_find(run)
+        return {**m, "path": os.path.join(backup.config(self.store)["dir"], m["id"])}
+
+    def api_backup_restore(self, device: str, run: str | None = None) -> dict:
+        """Put back UniCLI's configuration of a device from a backup (the
+        device then gets it as with unicli config load)."""
+        m = self._backup_find(run)
+        d = self.resolve(device)
+        ent = next((e for e in m.get("devices", []) if e["mac"] == d["mac"]), None)
+        if not ent:
+            raise APIError(f"backup {m['id']} has nothing of {d['name'] or d['mac']}")
+        f = next((x for x in ent["files"] if x.endswith(".unicli.json")), None)
+        if not f:
+            raise APIError(f"backup {m['id']} has no UniCLI configuration of {ent['name']}")
+        with open(os.path.join(backup.config(self.store)["dir"], m["id"], f)) as fh:
+            cfg = json.load(fh)
+        r = self.api_set_config(d["mac"], cfg)
+        self.store.event(d["mac"], "backup", f"configuration restored from backup {m['id']}")
+        others = [x for x in ent["files"] if x != f]
+        return {**r, "run": m["id"], "device": ent["name"], "other_files": others}
 
     def api_dhcp_probe(self, network=None, interface: str | None = None, timeout: float = 5.0) -> dict:
         """Ask each site network (or one, or one interface) which DHCP

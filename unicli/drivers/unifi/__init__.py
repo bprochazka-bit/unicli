@@ -527,6 +527,20 @@ class UniFiDriver(Driver):
                 break
         return False
 
+    def backup(self, dev: dict) -> list[tuple[str, bytes]]:
+        """The configuration the device runs (/tmp/system.cfg), over SSH."""
+        err: Exception | None = None
+        for u, p in self.ssh_candidates(dev):
+            try:
+                with DeviceSSH(dev["ip"], u, p, timeout=8) as s:
+                    rc, out = s.run("cat /tmp/system.cfg", timeout=20)
+                if rc == 0 and out.strip():
+                    return [("system.cfg", out.encode())]
+                err = SSHError(f"cat exited {rc}")
+            except SSHError as e:
+                err = e
+        raise APIError(f"system.cfg: {err or 'no SSH login'}")
+
     def end_session(self, dev: dict, station: str, port: str | None) -> str | None:
         """Switch: clear the authentication session (the port closes to the
         station until it logs in again).  AP: deauthenticate the station on

@@ -33,11 +33,13 @@ ALERT_KINDS = {
     "rogue-dhcp": "a DHCP server UniCLI does not know answers on a site network (checked every few minutes "
                   "with unicli dhcp probe)",
     "dhcp-down": "the DHCP server a site network should have stops answering (same check)",
+    "backup-failed": "a configuration backup (scheduled or unicli backup now) could not save everything",
 }
 DEFAULT_RULES = {"new-host": {"enabled": False, "random": True, "networks": None},
-                 "device-offline": {"enabled": False},
+                 "device-offline": {"enabled": True},    # UniCLI's own devices only, not clients
                  "rogue-dhcp": {"enabled": False, "interval": 15},
-                 "dhcp-down": {"enabled": False, "interval": 15}}
+                 "dhcp-down": {"enabled": False, "interval": 15},
+                 "backup-failed": {"enabled": False}}
 DHCP_KINDS = ("rogue-dhcp", "dhcp-down")
 NOTIFY_TYPES = ("webhook", "command")
 

@@ -120,6 +120,16 @@ class OPNsenseDriver(PushDriver):
             self._api[host] = a
         return a
 
+    def backup(self, dev: dict) -> list[tuple[str, bytes]]:
+        """The router's whole config.xml (System > Configuration > Backups)."""
+        try:
+            data = self.api(dev["ip"]).download("core/backup/download/this")
+        except OPNsenseError as e:
+            raise APIError(f"config.xml: {e}") from None
+        if b"<opnsense>" not in data[:4096]:
+            raise APIError("config.xml: the router answered something else")
+        return [("config.xml", data)]
+
     # ------------------------------------------------------------------
     # adoption and status
     # ------------------------------------------------------------------

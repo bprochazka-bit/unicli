@@ -756,12 +756,14 @@ unicli clients new                       # hosts first seen in the last 7 days (
 Rules turn what UniCLI notices into alerts; an alert stays open until it
 is acknowledged, and the same open alert (kind and MAC) is not raised
 twice. Every alert goes to the event log, the service log and `unicli
-alerts`, and to each notifier. Rules are off until enabled:
+alerts`, and to each notifier. `device-offline` is on from the start;
+the other rules are off until enabled:
 
 | Rule | Alerts when |
 |---|---|
 | `new-host` | a host UniCLI has never seen joins and nothing makes it known: no friendly name, DHCP reservation or MAC authentication entry. Hosts seen before the rule was enabled are known. Options: `--no-random` (leave out private / random MACs), `--network VLAN\|untagged` (repeat; `all` clears) |
-| `device-offline` | a device UniCLI manages stops reporting |
+| `device-offline` | a device UniCLI manages (switch, access point, router) stops reporting; clients coming and going are in the client history, not alerts |
+| `backup-failed` | a configuration backup could not save everything (see Backups) |
 | `rogue-dhcp` | a DHCP server UniCLI does not know answers on a site network. The service runs `unicli dhcp probe` every `--interval` minutes (default 15, 5-1440) on the site networks this host has an address on; any offer from a server that isn't the network's expected one is an alert (with its MAC, vendor, the address and router it offered) |
 | `dhcp-down` | the DHCP server a site network should have doesn't answer that check |
 
@@ -793,6 +795,54 @@ stdin and in `UNICLI_ALERT_JSON`, plus `UNICLI_ALERT_KIND`,
 owned by root and not writable by others, and only root may add one
 (members of `socket_group` may not). A failed delivery is logged as an
 event. Alerts are kept for `history_retention_days`.
+
+In the TUI the top bar shows `! N alerts` on every tab while any are
+open; on the Events tab `!` lists them, `x` acknowledges the selected one
+and `X` all of them.
+
+#### Backups
+
+The service backs up every adopted device's configuration on a schedule
+you set (by default daily at 03:30, keeping the last 14), and
+`unicli backup now` does it at once. Each backup is a folder
+`YYYYmmdd-HHMMSS` holding, per device:
+
+- `NAME.unicli.json`: UniCLI's configuration of the device (what
+  `unicli config load` takes), for every device, even an offline one;
+- what the device itself gives: the router's whole `config.xml` (the
+  same file as System > Configuration > Backups), a UniFi device's
+  `system.cfg`;
+
+plus `unicli-state.db.gz`, a gzipped, consistent copy of UniCLI's
+database (device keys, RADIUS users, site networks, history, settings) and
+`manifest.json`. They hold secrets: the folders are 0700 and the files
+0600, root's.
+
+```sh
+unicli backup                                 # the schedule and the backups kept
+unicli backup now [DEVICE...]                 # back up now (default: as configured)
+unicli backup show [BACKUP]                   # what one holds (default: the latest)
+unicli backup restore DEVICE [BACKUP] --yes   # put UniCLI's configuration of it back and send it
+unicli backup config --schedule daily --at 02:15 --keep 30
+unicli backup config --schedule hourly --every 6
+unicli backup config --schedule off           # only unicli backup now
+unicli backup config --devices USW-Lite-8-PoE,OPNsense   # or --devices all
+unicli backup config --state no               # leave UniCLI's database out
+unicli backup config --dir /srv/backups/unicli   # root only
+```
+
+A daily backup that the service missed by more than 6 hours (it was not
+running) waits for the next day rather than running at an odd hour. Once
+more than `--keep` backups exist, the oldest are removed. `restore`
+restores UniCLI's configuration of a device, which it then sends to the
+device as any change; the device's own files (`config.xml`,
+`system.cfg`) are for reference or a manual restore on the device. To
+restore the whole controller: stop the service, `gunzip` the database
+copy in place of `/var/lib/unicli/state.db`, start it. A backup that
+could not save everything (a device offline or unreachable) is an event
+and, with the `backup-failed` alert rule enabled, an alert. Tested: a
+backup of the lab devices and the router takes 2 s and 5 MB, nearly all
+of it the database with its client history.
 
 Actions on one host, by MAC; UniCLI looks the rest up in the same view:
 

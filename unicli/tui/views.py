@@ -953,22 +953,48 @@ class StatsView(ListView):
 # ======================================================================
 class EventsView(ListView):
     name = "Events"
-    hints = [("↑↓", "scroll"), ("a", "all devices")]
-    help = [("↑↓ PgUp PgDn", "scroll"), ("a", "toggle: this device / all devices and the controller")]
+    hints = [("↑↓", "scroll"), ("a", "all devices"), ("!", "open alerts"), ("x", "acknowledge")]
+    help = [("↑↓ PgUp PgDn", "scroll"), ("a", "toggle: this device / all devices and the controller"),
+            ("!", "toggle: the event log / the open alerts (counted in the top bar)"),
+            ("x", "alerts: acknowledge the selected alert"), ("X", "alerts: acknowledge all of them"),
+            ("", "alert rules and notifiers: unicli alerts rules")]
 
     def __init__(self, app):
         super().__init__(app)
         self.all = False
+        self.alerts_mode = False
         self.events: list[dict] = []
+        self.alerts: list[dict] = []
         self.loaded_at = 0.0
         self.loading = False
 
     def count(self) -> int:
-        return len(self.events)
+        return len(self.alerts) if self.alerts_mode else len(self.events)
+
+    def ack(self, everything: bool) -> None:
+        if not self.alerts:
+            self.app.say("no open alerts", C.dim)
+            return
+        try:
+            r = self.app.call("alert_ack", all=True) if everything else \
+                self.app.call("alert_ack", ids=[self.alerts[self.sel]["id"]])
+        except Exception as e:  # noqa: BLE001
+            self.app.say(f"acknowledge: {e}", C.err)
+            return
+        self.app.say(f"{r['acked']} alert(s) acknowledged; {r['open']} open", C.ok)
+        self.loaded_at = 0
+        self.app.refresh_alerts()
 
     def key(self, ch) -> bool:
         if self.move(ch):
             return True
+        if type(self) is EventsView:
+            if ch == "!":
+                self.alerts_mode, self.sel, self.loaded_at = not self.alerts_mode, 0, 0
+                return True
+            if self.alerts_mode and ch in ("x", "X"):
+                self.ack(ch == "X")
+                return True
         if ch == "a":
             self.all = not self.all
             self.loaded_at = 0
@@ -984,6 +1010,9 @@ class EventsView(ListView):
 
         def work():
             try:
+                if self.alerts_mode:
+                    self.alerts = self.app.call("alerts")
+                    return
                 ev = self.app.call("events", limit=500, device=None if everything or not mac else mac)
                 self.events = sorted(ev, key=lambda e: e["id"], reverse=True)
             except Exception as e:  # noqa: BLE001
@@ -995,6 +1024,8 @@ class EventsView(ListView):
 
     def draw(self, y: int, h: int, w: int) -> None:
         self.maybe_load()
+        if self.alerts_mode:
+            return self.draw_alerts(y, h, w)
         scope = "all devices and the controller" if self.all else (self.m.device.get("name") or "this device")
         self.s.put(y, 2, f"{len(self.events)} events · {scope}", C.dim)
         names = {d["mac"]: d.get("name") or d["mac"] for d in self.m.all_devices}
@@ -1006,6 +1037,27 @@ class EventsView(ListView):
             if top + i == self.sel:
                 self.s.put(ry, 0, "▸", C.accent)
             draw_event(self.s, ry, 2, w - 3, e, show_device=self.all, names=names)
+
+
+    def draw_alerts(self, y: int, h: int, w: int) -> None:
+        n = len(self.alerts)
+        self.s.put(y, 2, f"{n} open alert{'s' if n != 1 else ''} · x acknowledge · X all · ! back to events",
+                   C.warn if n else C.dim)
+        if not n:
+            self.s.put(y + 2, 4, "nothing open (rules and notifiers: unicli alerts rules)", C.dim)
+            return
+        rows = h - 2
+        self.sel = min(self.sel, n - 1)
+        top = max(0, min(self.sel - rows // 2, n - rows))
+        for i, a in enumerate(self.alerts[top:top + rows]):
+            ry = y + 2 + i
+            sel = top + i == self.sel
+            if sel:
+                self.s.put(ry, 0, "▸", C.accent)
+            x = self.s.put(ry, 2, time.strftime("%m-%d %H:%M", time.localtime(a["ts"])), C.dim)
+            x = self.s.put(ry, x + 2, f"{a['kind']:<15}", C.warn)
+            self.s.put(ry, x + 1, a["message"] + (f" [{a['label']}]" if a.get("label") else ""),
+                       C.sel if sel else C.text, maxw=max(0, w - x - 2))
 
 
 class SiteView(EventsView):

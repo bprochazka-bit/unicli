@@ -239,6 +239,12 @@ class Driver:
         """Ask the device to catch up now. Returns whether that was possible."""
         return False
 
+    def backup(self, dev: dict) -> list[tuple[str, bytes]]:
+        """Files of the device's own configuration for a backup:
+        [(file name, content)].  UniCLI's configuration of the device is
+        always saved besides; drivers add what the device itself holds."""
+        return []
+
     def end_session(self, dev: dict, station: str, port: str | None) -> str | None:
         """End a RADIUS-authorized session (802.1X / MAC authentication)
         of station on this device, so it has to log in again.  Returns

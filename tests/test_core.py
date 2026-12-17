@@ -2288,6 +2288,124 @@ class LinkProbeTest(unittest.TestCase):
             self.assertIn("does not reach", r["note"])
 
 
+class BackupTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from unicli import controller
+        from unicli.settings import Settings
+        from unicli.store import Store
+        self.tmp = tempfile.mkdtemp()
+        self.ctl = controller.Controller(Settings(state_dir=self.tmp), Store(os.path.join(self.tmp, "s.db")))
+        self.ctl.store.set_setting("backup", {"dir": os.path.join(self.tmp, "bk")})
+        for mac, name, seen in (("aa:bb:cc:00:00:01", "usw", time.time()), ("aa:bb:cc:00:00:02", "ap", None)):
+            self.ctl.store.upsert_device(mac, name=name, state="adopted", driver="unifi", last_seen=seen,
+                                         desired_cfg=json.dumps({"name": name, "led": True}))
+
+    def test_run_list_prune_restore(self):
+        from unicli import backup
+        from unicli.errors import APIError
+        ctl = self.ctl
+        drv = ctl.drivers["unifi"]
+        drv.backup = lambda dev: [("system.cfg", b"netconf.1.status=enabled\n")]
+        ctl.api_alert_rule("backup-failed", enabled=True)
+        r = ctl.api_backup_now()
+        self.assertEqual(sorted(d["name"] for d in r["devices"]), ["ap", "usw"])
+        usw = next(d for d in r["devices"] if d["name"] == "usw")
+        self.assertEqual(usw["files"], ["usw.unicli.json", "usw.system.cfg"])
+        ap = next(d for d in r["devices"] if d["name"] == "ap")
+        self.assertIn("offline", ap["error"])                                   # only UniCLI's config of it
+        self.assertEqual(r["state"], "unicli-state.db.gz")
+        st = os.stat(r["path"])
+        self.assertEqual(st.st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(os.path.join(r["path"], "usw.system.cfg")).st_mode & 0o777, 0o600)
+        import gzip
+        import sqlite3
+        plain = os.path.join(self.tmp, "restored.db")
+        with gzip.open(os.path.join(r["path"], "unicli-state.db.gz")) as f, open(plain, "wb") as out:
+            out.write(f.read())
+        db = sqlite3.connect(plain)
+        self.assertEqual(db.execute("select count(*) from devices").fetchone()[0], 2)   # a real copy
+        self.assertFalse(any(n.endswith(".tmp") for n in os.listdir(r["path"])))
+        self.assertEqual([a["kind"] for a in ctl.api_alerts()], ["backup-failed"])
+        # retention
+        ctl.api_backup_config(keep=2)
+        for _ in range(2):
+            time.sleep(1.05)
+            last = ctl.api_backup_now(devices=["usw"])
+        runs = ctl.api_backup_list()["runs"]
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[0]["id"], last["id"])
+        self.assertEqual([d["name"] for d in runs[0]["devices"]], ["usw"])
+        # restore: UniCLI's configuration comes back
+        put = []
+        ctl.api_set_config = lambda mac, cfg: put.append((mac, cfg)) or {"mac": mac, "cfgversion": "x"}
+        r = ctl.api_backup_restore("usw")
+        self.assertEqual(put, [("aa:bb:cc:00:00:01", {"name": "usw", "led": True})])
+        self.assertEqual(r["other_files"], ["usw.system.cfg"])
+        with self.assertRaises(APIError):
+            ctl.api_backup_restore("ap")                                         # not in the latest backup
+        # settings: checked; the folder only for root
+        with self.assertRaises(APIError):
+            ctl.api_backup_config(schedule="weekly")
+        with self.assertRaises(APIError):
+            ctl.api_backup_config(at="25:00")
+        with self.assertRaises(APIError):
+            ctl.api_backup_config(dir="/etc")
+        ctl.caller.uid = 1000
+        with self.assertRaises(APIError) as e:
+            ctl.api_backup_config(dir=os.path.join(self.tmp, "elsewhere"))
+        self.assertIn("only root", str(e.exception))
+        self.assertEqual(ctl.api_backup_config(schedule="hourly", every=3)["every"], 3)
+        ctl.caller.uid = None
+        self.assertEqual(backup.config(ctl.store)["schedule"], "hourly")
+
+    def test_due(self):
+        from unicli import backup
+        day = {"schedule": "daily", "at": "03:30", "every": 6}
+        t = time.mktime((2026, 12, 17, 3, 29, 0, 0, 0, -1))
+        self.assertFalse(backup.due(day, t - 86400, t))                         # 03:29: not yet
+        self.assertTrue(backup.due(day, t - 86400, t + 120))                    # 03:31: due
+        self.assertFalse(backup.due(day, t + 100, t + 120))                     # ran at 03:30: done today
+        self.assertFalse(backup.due(day, t - 86400, t + 8 * 3600))              # 11:29, hours late: tomorrow
+        hourly = {"schedule": "hourly", "at": "03:30", "every": 6}
+        self.assertTrue(backup.due(hourly, t - 6 * 3600, t))
+        self.assertFalse(backup.due(hourly, t - 5 * 3600, t))
+        self.assertFalse(backup.due({"schedule": "off", "at": "03:30", "every": 6}, 0, t))
+
+    def test_tui_alerts(self):
+        from unicli.tui.views import EventsView
+        acks = []
+
+        class App:
+            m = SimpleNamespace(mac=None, device={}, all_devices=[])
+            said = ""
+
+            def call(self, method, **p):
+                if method == "alerts":
+                    return [{"id": 7, "ts": 1797500000, "kind": "device-offline", "message": "usw stopped reporting",
+                             "mac": None}]
+                if method == "alert_ack":
+                    acks.append(p)
+                    return {"acked": 1, "open": 0}
+                return []
+
+            def say(self, text, attr=0, sticky=False):
+                self.said = text
+
+            def refresh_alerts(self):
+                pass
+        v = EventsView(App())
+        v.key("!")
+        self.assertTrue(v.alerts_mode)
+        v.alerts = App().call("alerts")
+        v.key("x")
+        self.assertEqual(acks, [{"ids": [7]}])
+        v.key("X")
+        self.assertEqual(acks[-1], {"all": True})
+        v.key("!")
+        self.assertFalse(v.alerts_mode)
+
+
 class CorrelateGapTest(unittest.TestCase):
     def test_gap_is_not_interpolated(self):
         from unicli.topology import correlate

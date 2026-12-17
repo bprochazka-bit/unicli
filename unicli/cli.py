@@ -1972,6 +1972,97 @@ def cmd_alerts(app: App):
             sys.exit(3)
 
 
+def _backup_schedule_text(c: dict) -> str:
+    if c["schedule"] == "daily":
+        return f"daily at {c['at']}"
+    if c["schedule"] == "hourly":
+        return f"every {c['every']} h"
+    return "off (only unicli backup now)"
+
+
+def cmd_backup(app: App):
+    """unicli backup [list|now|show|restore|config] ..."""
+    a = app.a
+    act, rest = a.action, a.rest
+    if act == "list":
+        r = app.be.call("backup_list")
+        if app.out(r):
+            return
+        c = r["config"]
+        print(f"schedule: {_backup_schedule_text(c)} · keep {c['keep']} · "
+              f"{'all adopted devices' if not c['devices'] else ', '.join(c['devices'])}"
+              f"{' + UniCLI database' if c['state'] else ''} · {c['dir']}")
+        if not r["runs"]:
+            print("no backups yet: unicli backup now")
+            return
+        print()
+        table([[m["id"], time.strftime("%Y-%m-%d %H:%M", time.localtime(m["time"])) if m.get("time") else "-",
+                m.get("why", "-"), len(m.get("devices", [])), "yes" if m.get("state") else "no",
+                fmt_bytes(m.get("size") or 0), "incomplete" if m.get("incomplete") else
+                (f"{len(m['errors'])} problem(s)" if m.get("errors") else "ok")] for m in r["runs"]],
+              ["BACKUP", "TIME", "WHY", "DEVICES", "DB", "SIZE", "RESULT"])
+    elif act == "now":
+        app.note("backing up...")
+        r = app.be.call("backup_now", devices=rest or None)
+        if app.out(r):
+            return
+        for d in r["devices"]:
+            print(f"  {d['name']:<28} {', '.join(f[len(d['base']) + 1:] for f in d['files']) or '-'}"
+                  + (f"   ! {d['error']}" if d["error"] else ""))
+        if r["state"]:
+            print(f"  {'UniCLI database':<28} {r['state']}")
+        print(f"backup {r['id']} in {r['path']} ({fmt_bytes(r['size'])})"
+              + (f"; removed {len(r['pruned'])} old" if r["pruned"] else ""))
+        if r["errors"]:
+            sys.exit(3)
+    elif act == "show":
+        r = app.be.call("backup_show", run=rest[0] if rest else None)
+        if app.out(r):
+            return
+        print(f"backup {r['id']} ({r.get('why', '-')}) in {r['path']}")
+        for d in r.get("devices", []):
+            print(f"  {d['name']:<28} {d['mac']}  " + "  ".join(d["files"])
+                  + (f"   ! {d['error']}" if d.get("error") else ""))
+        if r.get("state"):
+            print(f"  {'UniCLI database':<28} {r['state']}")
+    elif act == "restore":
+        if not rest or len(rest) > 2:
+            sys.exit("usage: unicli backup restore DEVICE [BACKUP]   (default: the latest backup)")
+        if not a.yes:
+            sys.exit(f"this replaces UniCLI's configuration of {rest[0]} with the one in the backup and sends it "
+                     "to the device. Add --yes to go ahead.")
+        r = app.be.call("backup_restore", device=rest[0], run=rest[1] if len(rest) > 1 else None)
+        if app.out(r):
+            return
+        print(f"{r['device']}: configuration from backup {r['run']} restored")
+        if r["other_files"]:
+            app.note("the device's own files in the backup (" + ", ".join(r["other_files"]) + ") are for reference "
+                     "or a manual restore on the device (unicli backup show " + r["run"] + ")")
+        app.deliver(r["mac"], "restore")
+    elif act == "config":
+        ch = {}
+        if a.schedule:
+            ch["schedule"] = a.schedule
+        for k in ("at", "every", "keep", "dir"):
+            if getattr(a, "b_" + k) is not None:
+                ch[k] = getattr(a, "b_" + k)
+        if a.b_devices is not None:
+            ch["devices"] = None if a.b_devices in ("all", "") else [x.strip() for x in a.b_devices.split(",")]
+        if a.state is not None:
+            ch["state"] = a.state == "yes"
+        r = app.be.call("backup_config", **ch)
+        if app.out(r):
+            return
+        print(f"schedule  {_backup_schedule_text(r)}")
+        print(f"keep      {r['keep']} backups")
+        print(f"devices   {'all adopted' if not r['devices'] else ', '.join(r['devices'])}")
+        print(f"database  {'included' if r['state'] else 'not included'} (UniCLI's state: device keys, RADIUS "
+              "users, settings)")
+        print(f"directory {r['dir']}")
+        if r.get("last"):
+            print(f"last run  {time.strftime('%Y-%m-%d %H:%M', time.localtime(r['last']))} (scheduled)")
+
+
 def cmd_ssh_creds(app: App):
     r = app.be.call("ssh_creds", username=app.a.username, password=app.a.password)
     if app.out(r):
@@ -2267,6 +2358,19 @@ def build_parser() -> argparse.ArgumentParser:
                    "DHCP checks (5-1440, default 15)")
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
                    "instead of JSON")
+    p = add("backup", cmd_backup, "configuration backups: now, on a schedule, list, show, restore", dev=False)
+    p.add_argument("action", nargs="?", default="list", choices=("list", "now", "show", "restore", "config"))
+    p.add_argument("rest", nargs="*", help="now: devices (default: as configured); show: BACKUP (default latest); "
+                   "restore: DEVICE [BACKUP]")
+    p.add_argument("--schedule", choices=("off", "daily", "hourly"), help="config: when backups run by themselves")
+    p.add_argument("--at", dest="b_at", metavar="HH:MM", help="config: daily at this local time (default 03:30)")
+    p.add_argument("--every", dest="b_every", type=int, metavar="H", help="config: hourly: every H hours (1-168)")
+    p.add_argument("--keep", dest="b_keep", type=int, metavar="N", help="config: keep the last N backups (default 14)")
+    p.add_argument("--dir", dest="b_dir", metavar="PATH", help="config: where (root only; default "
+                   "/var/lib/unicli/backups)")
+    p.add_argument("--devices", dest="b_devices", metavar="all|A,B", help="config: which devices (default all)")
+    p.add_argument("--state", choices=("yes", "no"), help="config: include UniCLI's own database (default yes)")
+    p.add_argument("--yes", action="store_true", help="restore: go ahead")
     p = add("ssh-creds", cmd_ssh_creds, "show or change the SSH login pushed to devices", dev=False)
     p.add_argument("--username")
     p.add_argument("--password")

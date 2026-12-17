@@ -20,7 +20,8 @@ MIN_W, MIN_H = 80, 24
 GLOBAL_HELP = [("Tab / Shift-Tab", "next / previous tab"), ("F1-F11", "jump to a tab: F1-F6 the whole "
                "network (Devices Map Clients Networks Templates Events), F7-F11 the selected device (Ports "
                "VLANs Switch Security Stats)"),
-               ("[ ]", "previous / next device"), ("r", "refresh now"), ("?", "this help"),
+               ("[ ]", "previous / next device"),
+               ("! N alerts", "top bar: open alerts; the Events tab lists them (!) and acknowledges (x)"), ("r", "refresh now"), ("?", "this help"),
                ("q", "quit"), ("Esc", "close a dialog")]
 
 
@@ -41,10 +42,23 @@ class TUI:
         except Exception:  # noqa: BLE001 - older service
             self.roles = {}
         self.tab = self.device_tabs if on_device else 0   # unicli tui DEVICE: start on its ports
+        self.open_alerts = 0
+        self._alerts_at = 0.0
 
     @property
     def view(self):
         return self.views[self.tab]
+
+    # -- open alerts, counted in the top bar ----------------------------
+    def refresh_alerts(self) -> None:
+        self._alerts_at = time.time()
+
+        def work():
+            try:
+                self.open_alerts = len(self.call("alerts"))
+            except Exception:  # noqa: BLE001 -- an older service: no badge
+                self.open_alerts = 0
+        threading.Thread(target=work, daemon=True).start()
 
     # -- talking to the controller --------------------------------------
     def say(self, text: str, attr: int = 0, sticky: bool = False) -> None:
@@ -210,9 +224,14 @@ class TUI:
     def draw_tabs(self, w: int) -> None:
         self.s.put(0, 0, " " * w, C.tab)
         x = self.s.put(0, 0, " ◆ UniCLI ", C.title)
+        if time.time() - self._alerts_at > 20:
+            self.refresh_alerts()
         right = f" {self.be.mode} · {time.strftime('%H:%M:%S')} "
+        badge = (f" ! {self.open_alerts} alert{'s' if self.open_alerts != 1 else ''} "
+                 if self.open_alerts else "")
+        room_right = len(right) + len(badge)
         labels = [f" {v.name} " for v in self.views]
-        room = w - x - 2
+        room = w - x - 2 - len(badge)
 
         def width(a, b):
             return sum(len(lb) + 1 for lb in labels[a:b]) + (2 if a < self.device_tabs < b else 0)
@@ -223,14 +242,19 @@ class TUI:
         if first:
             x = self.s.put(0, x + 1, "‹", C.tab)
         for i in range(first, len(labels)):
-            if x + len(labels[i]) + 1 >= w - (2 if i < len(labels) - 1 else 0):
-                self.s.put(0, min(x + 1, w - 2), "›", C.tab)
+            end = w - len(badge)   # the alert badge keeps its place
+            if x + len(labels[i]) + 1 >= end - (2 if i < len(labels) - 1 else 0):
+                self.s.put(0, min(x + 1, end - 2), "›", C.tab)
                 break
             if i == self.device_tabs and i != first:
                 x = self.s.put(0, x + 1, "│", C.tab)   # network-wide tabs │ the selected device's
             x = self.s.put(0, x + 1, labels[i], C.tab_active if i == self.tab else C.tab)
-        if x + len(right) + 2 <= w:
+        if x + room_right + 2 <= w:
             self.s.put(0, w - len(right), right, C.tab)
+            if badge:
+                self.s.put(0, w - room_right, badge, C.warn | curses.A_BOLD)
+        elif badge:   # too narrow for the clock: the alerts still show
+            self.s.put(0, w - len(badge), badge, C.warn | curses.A_BOLD)
 
     def draw_devline(self, y: int, w: int) -> None:
         d = self.m.device

@@ -140,6 +140,19 @@ class OPNsense:
         except ValueError:
             raise OPNsenseError(f"{path}: unexpected answer {raw[:80]!r}") from None
 
+    def download(self, path: str) -> bytes:
+        """A GET whose answer is a file, not JSON (e.g. core/backup/download/this)."""
+        auth = base64.b64encode(f"{self.key}:{self.secret}".encode()).decode()
+        req = urllib.request.Request(f"https://{self.host}/api/{path}", headers={"Authorization": "Basic " + auth})
+        try:
+            with urllib.request.urlopen(req, context=self.ctx, timeout=self.timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            msg = {401: "API key rejected", 403: "API user lacks the privilege for this page"}.get(e.code, "")
+            raise OPNsenseError(f"{path}: HTTP {e.code} {msg}".strip(), e.code) from None
+        except (urllib.error.URLError, OSError) as e:
+            raise OPNsenseError(f"{self.host}: {getattr(e, 'reason', e)}") from None
+
     def change(self, path: str, data: dict | None = None) -> dict:
         """A POST that must report success (OPNsense answers 200 with
         result=failed and validation messages on errors)."""
