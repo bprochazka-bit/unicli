@@ -53,6 +53,20 @@ def _uptime(s: str | None) -> int | None:
     return ((d * 24 + h) * 60 + mi) * 60 + se
 
 
+# fibre / direct-attach media types (FreeBSD ifmedia): the port is an SFP/SFP+ cage
+_SFP_MEDIA = re.compile(r"(?i)\b\d+G?base-?(SR|LR|ER|LRM|SX|LX|ZR|CX|CR|SFI|AOC|ACC)\d*\b|twinax|\bSFP|\bDA\b")
+
+
+def _port_media(r: dict) -> str:
+    """'SFP+' / 'SFP' for a cage (also an empty one: its supported media),
+    'RJ45' for copper."""
+    kinds = list(r.get("supported_media") or []) + [r.get("media") or ""]
+    if any(_SFP_MEDIA.search(k) for k in kinds):
+        fast = any(re.search(r"(?i)\b(10|25|40|100)Gbase", k) for k in kinds)
+        return "SFP+" if fast else "SFP"
+    return "RJ45"
+
+
 def _speed(media: str) -> int | None:
     m = re.search(r"(\d+)(G|base|Base)", media or "")
     if not m:
@@ -220,7 +234,7 @@ class OPNsenseDriver(PushDriver):
         elif self.raw(dev).get("bridge_fdb") is not None:
             fdb = self.raw(dev)["bridge_fdb"]
         keep = ("device", "identifier", "description", "status", "macaddr", "media", "is_physical", "ipv4",
-                "vlan_tag", "enabled")
+                "vlan_tag", "enabled", "supported_media")
         raw = {
             "system": {"name": sysinfo.get("name"), "versions": sysinfo.get("versions"),
                        "uptime": stime.get("uptime"), "loadavg": stime.get("loadavg"),
@@ -262,7 +276,7 @@ class OPNsenseDriver(PushDriver):
                                    full_duplex="full-duplex" in (r.get("media") or ""),
                                    rx_bytes=r.get("rx_bytes"), tx_bytes=r.get("tx_bytes"),
                                    rx_packets=r.get("rx_packets"), tx_packets=r.get("tx_packets"),
-                                   uplink=r.get("identifier") == "wan"))
+                                   uplink=r.get("identifier") == "wan", media=_port_media(r)))
         return out
 
     def _phys(self, dev: dict) -> list[dict]:

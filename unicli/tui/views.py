@@ -745,7 +745,8 @@ class DevicesView(ListView):
             return None
         hostname = d.get("driver") in ("unifi", "rtlplayground")
         self.app.overlay = Form(f"rename {d.get('name') or d['mac']}", [
-            Field("name", "name", d.get("name") or "", help="1-64 characters; unique"),
+            Field("name", "name", d.get("name") or "", replace=True,
+                  help="type the new name (replaces this one); Backspace edits it"),
             info("The device also takes it as its hostname." if hostname else
                  "UniCLI's name for it; the device itself keeps its own."),
         ], submit, width=60, submit_label="rename")

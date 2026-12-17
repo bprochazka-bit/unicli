@@ -29,9 +29,11 @@ class Field:
     """
 
     def __init__(self, key: str | None, label: str, value=None, kind: str = "text", options=None,
-                 help: str = "", visible: Callable[[dict], bool] | None = None, attr: int | None = None):
+                 help: str = "", visible: Callable[[dict], bool] | None = None, attr: int | None = None,
+                 replace: bool = False):
         self.key, self.label, self.value, self.kind = key, label, value, kind
         self.options, self.help, self.visible, self.attr = options, help, visible, attr
+        self.replace = replace   # text: the first key typed replaces the value shown (Backspace edits it)
 
     @property
     def editable(self) -> bool:
@@ -64,6 +66,7 @@ class Form:
             if f.kind == "info" and len(f.label) > width - 4 else [f])]
         self.title, self.fields, self.submit_fn = title, fields, submit
         self.width, self.note, self.submit_label = width, note, submit_label
+        self._typed: set = set()   # text fields typed in (see Field.replace)
         self.values = {f.key: ("" if f.value is None and f.kind in ("text", "int", "secret") else f.value)
                        for f in fields if f.key}
         for f in fields:  # text-like values are edited as strings
@@ -152,6 +155,10 @@ class Form:
                 self._changed(f.key)
         else:  # text-like
             cur = self.values.get(f.key) or ""
+            if f.replace and f.key not in self._typed and isinstance(ch, str) and ch.isprintable():
+                cur = ""   # typing over the name shown, as over a selection
+            if isinstance(ch, str) or ch in BACKSPACE:
+                self._typed.add(f.key)
             if ch in BACKSPACE:
                 self.values[f.key] = cur[:-1]
             elif ch == CTRL_U:

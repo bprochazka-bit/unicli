@@ -2510,6 +2510,23 @@ class ExpectDownTest(unittest.TestCase):
         self.assertEqual(sorted(a["kind"] for a in ctl.api_alerts()), ["device-offline", "new-host"])
 
 
+class FormReplaceTest(unittest.TestCase):
+    def test_typing_replaces_backspace_edits(self):
+        from unicli.tui.forms import BACKSPACE, Field, Form
+        f = Form("t", [Field("name", "name", "OPNsense.internal", replace=True)], lambda v: None)
+        for ch in "CoreRouter":
+            f.key(ch)
+        self.assertEqual(f.values["name"], "CoreRouter")
+        g = Form("t", [Field("name", "name", "lab-ap", replace=True)], lambda v: None)
+        g.key(next(iter(BACKSPACE)))
+        for ch in "2":
+            g.key(ch)
+        self.assertEqual(g.values["name"], "lab-a2")
+        h = Form("t", [Field("name", "name", "x")], lambda v: None)              # other fields: append as before
+        h.key("y")
+        self.assertEqual(h.values["name"], "xy")
+
+
 class RenameTest(unittest.TestCase):
     def test_rename(self):
         import tempfile
@@ -2549,6 +2566,12 @@ class RouterMacsTest(unittest.TestCase):
             {"device": "ix0", "macaddr": "02:00:00:00:fa:11", "is_physical": True},
             {"device": "bridge0", "macaddr": "02:00:00:00:fa:12", "is_physical": False},
             {"device": "lo0", "macaddr": "00:00:00:00:00:00", "is_physical": False}]}
+        from unicli.drivers.opnsense import _port_media
+        self.assertEqual(_port_media({"supported_media": ["autoselect", "10Gbase-SR"], "media": "Ethernet autoselect"}),
+                         "SFP+")                                                  # an empty cage
+        self.assertEqual(_port_media({"supported_media": ["autoselect", "2500Base-T", "1000baseT"]}), "RJ45")
+        self.assertEqual(_port_media({"media": "1000baseSX <full-duplex>"}), "SFP")
+        self.assertEqual(_port_media({"supported_media": ["10Gbase-Twinax"]}), "SFP+")
         m = drv.macs({"mac": "02:00:00:00:fa:01"})
         self.assertEqual(m, {"02:00:00:00:fa:01": None, "02:00:00:00:fa:10": 1, "02:00:00:00:fa:11": 2,
                              "02:00:00:00:fa:12": None})
