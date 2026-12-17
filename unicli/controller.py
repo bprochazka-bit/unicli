@@ -20,7 +20,7 @@ import subprocess
 import threading
 import time
 
-from . import devcfg, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
+from . import devcfg, dhcpprobe, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
 from .drivers.base import ACTIONS, Driver
 from .errors import APIError
 from .settings import Settings
@@ -48,11 +48,14 @@ def fmt_secs(t: float) -> str:
 
 _OUI: dict | None = None
 OUI_FILES = ("/usr/share/ieee-data/oui.csv", "/usr/share/hwdata/oui.txt", "/usr/share/misc/oui.txt")
+# the smaller IEEE blocks inside OUIs registered to "IEEE Registration Authority"
+OUI_BLOCK_FILES = ("/usr/share/ieee-data/mam.csv", "/usr/share/ieee-data/oui36.csv")
 
 
 def _oui_table() -> dict[str, str]:
-    """OUI (6 hex digits) -> manufacturer, from the system's IEEE list
-    (Debian: ieee-data or hwdata) if one is installed; else empty."""
+    """Hex prefix (6 digits; 7 and 9 for the MA-M / MA-S blocks) ->
+    manufacturer, from the system's IEEE lists (Debian: ieee-data or
+    hwdata) if installed; else empty."""
     global _OUI
     if _OUI is not None:
         return _OUI
@@ -74,7 +77,27 @@ def _oui_table() -> dict[str, str]:
             continue
         if _OUI:
             break
+    for f in OUI_BLOCK_FILES:
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                for row in csv.reader(fh):
+                    if len(row) >= 3 and len(row[1]) in (7, 9) and row[2].strip() != "Private":
+                        _OUI[row[1].upper()] = row[2].strip()
+        except OSError:
+            continue
     return _OUI
+
+
+def oui_vendor(mac: str) -> str | None:
+    """The manufacturer of a MAC address from the IEEE lists: the longest
+    registered prefix; None when unknown or only "IEEE Registration
+    Authority" (a block registry, not a maker)."""
+    t, h = _oui_table(), mac.replace(":", "").replace("-", "").upper()
+    for n in (9, 7, 6):
+        v = t.get(h[:n])
+        if v and v != "IEEE Registration Authority":
+            return v
+    return None
 
 
 class Controller:
@@ -918,6 +941,98 @@ class Controller:
                                          f"unicli dhcp takeover {'untagged' if vid == '0' else vid}")
         return {"networks": res, "other": other}
 
+    def api_dhcp_probe(self, network=None, interface: str | None = None, timeout: float = 5.0) -> dict:
+        """Ask each site network (or one, or one interface) which DHCP
+        servers answer: a DISCOVER from a made-up MAC on this host's
+        interface in that network; no lease is taken.  Warns about servers
+        UniCLI does not know of (a rogue or forgotten one), expected ones
+        that are silent, several answering, or none."""
+        nets = self.networks()
+        local = dhcpprobe.local_interfaces()
+        scopes = self._dhcp_scopes()
+        ips = {d["mac"]: d.get("ip") for d in self.store.devices()}
+
+        def site_of(iface):
+            for name, addr in local:
+                if name == iface:
+                    for vid, n in nets.items():
+                        try:
+                            if n.get("subnet") and addr in ipaddress.IPv4Interface(n["subnet"]).network:
+                                return vid
+                        except ValueError:
+                            continue
+            return None
+        jobs = {}  # key -> (vid or None, interface or None)
+        if interface:
+            if interface not in {n for n, _ in local} and not os.path.exists(f"/sys/class/net/{interface}"):
+                raise APIError(f"no interface {interface!r} on this host")
+            jobs[interface] = (site_of(interface), interface)
+        else:
+            want = [str(networks.parse_vid(network))] if network not in (None, "") else list(nets)
+            for vid in want:
+                if vid not in nets:
+                    raise APIError(f"{networks.label(vid)} is not a site network")
+                sub = nets[vid].get("subnet")
+                iface = None
+                if sub:
+                    net = ipaddress.IPv4Interface(sub).network
+                    iface = next((n for n, a in local if a in net), None)
+                jobs[vid] = (vid, iface)
+        results: dict = {}
+
+        def one(key, vid, iface):
+            try:
+                results[key] = dhcpprobe.probe(iface, timeout) if iface else None
+            except OSError as e:
+                results[key] = {"error": str(e)}
+        th = [threading.Thread(target=one, args=(k, v, i)) for k, (v, i) in jobs.items()]
+        for t in th:
+            t.start()
+        for t in th:
+            t.join()
+        out = {}
+        for key, (vid, iface) in jobs.items():
+            r = results.get(key)
+            label = networks.label(vid) if vid is not None else iface
+            e = {"network": vid, "name": nets[vid]["name"] if vid in nets else None, "interface": iface,
+                 "offers": [], "expected": [], "warnings": []}
+            out[key] = e
+            if vid is not None:
+                for sc in scopes:
+                    if sc.get("vid") == vid and sc.get("active"):
+                        cand = {ips.get(sc["device"])}
+                        if nets[vid].get("subnet"):
+                            cand.add(str(ipaddress.IPv4Interface(nets[vid]["subnet"]).ip))
+                        e["expected"].append({"device_name": sc["device_name"], "backend": sc["backend"],
+                                              "ips": sorted(x for x in cand if x)})
+            if r is None:
+                e["warnings"].append(f"{label}: this host has no address on it, so it cannot be probed "
+                                     f"(probe another interface with --interface)")
+                continue
+            if r.get("error"):
+                e["warnings"].append(f"{label}: probe failed: {r['error']}")
+                continue
+            e["mac"] = r["mac"]
+            known = {ip: x["device_name"] for x in e["expected"] for ip in x["ips"]}
+            for o in r["offers"]:
+                o["known"] = known.get(o["server"]) or known.get(o["from"])
+                e["offers"].append(o)
+            servers = {o["server"] or o["from"] for o in e["offers"]}
+            if not e["offers"]:
+                e["warnings"].append(f"{label}: no DHCP server answered")
+            elif len(servers) > 1:
+                e["warnings"].append(f"{label}: {len(servers)} DHCP servers answered: {', '.join(sorted(servers))}")
+            for o in e["offers"]:
+                if vid is not None and not o["known"]:
+                    e["warnings"].append(f"{label}: unknown DHCP server {o['server'] or o['from']}"
+                                         + (f" ({o['from_mac']})" if o.get("from_mac") else "")
+                                         + f" offered {o['ip']}")
+            for x in e["expected"]:
+                if not any(o["known"] == x["device_name"] for o in e["offers"]):
+                    e["warnings"].append(f"{label}: {x['device_name']} ({x['backend']}) should serve it but did "
+                                         f"not answer")
+        return out
+
     def _client_where(self) -> dict[str, str]:
         """MAC -> where UniCLI last saw it: the access point, or the switch
         and port (uplinks and routers left out; access points preferred)."""
@@ -1692,7 +1807,6 @@ class Controller:
             h["_auth_name"] = x.get("name") or None
             if h["vlan"] is None and x.get("vlan") is not None:
                 h["vlan"] = str(x["vlan"])   # the VLAN RADIUS assigns it
-        oui = _oui_table()
         out = []
         for m, h in hosts.items():
             dev = devs.get(m)
@@ -1705,7 +1819,7 @@ class Controller:
                 first = 0
             h["random"] = bool(first & 2)
             if not h["vendor"]:
-                h["vendor"] = "(random MAC)" if h["random"] else oui.get(m.replace(":", "")[:6].upper())
+                h["vendor"] = "(random MAC)" if h["random"] else oui_vendor(m)
             h["network"] = nets.get(h["vlan"] or "", {}).get("name")
             h["online"] = bool(h["last_seen"] and now - h["last_seen"] < 300)
             h["seen_by"] = sorted(set(h["seen_by"]))

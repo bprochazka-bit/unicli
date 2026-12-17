@@ -1313,6 +1313,63 @@ class SiteNetworkTest(unittest.TestCase):
         self.assertEqual([e["event"] for e in ctl.api_dhcp_log("02-00-00-00-FA-11")], ["discover", "ack"])
         self.assertEqual(ctl.api_dhcp_log(since=ev[2]["ts"])[0]["event"], "nak")
 
+    def test_dhcp_probe(self):
+        import struct
+        from unicli import dhcpprobe
+        ctl = self.ctl
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
+        ctl.api_network_set("untagged", "lan")
+        ctl.api_network_set(20, "iot", subnet="10.20.0.1/24", dhcp=True)
+        # a real OFFER packet
+        xid = b"\x01\x02\x03\x04"
+        pkt = struct.pack("!BBBB4sHH4s4s4s4s16s64s128s", 2, 1, 6, 0, xid, 0, 0, bytes(4),
+                          bytes([10, 20, 0, 150]), bytes(4), bytes(4), bytes(16), bytes(64), bytes(128))
+        pkt += dhcpprobe.COOKIE + b"\x35\x01\x02\x36\x04\x0a\x14\x00\x01\x03\x04\x0a\x14\x00\x01" \
+            b"\x06\x08\x0a\x14\x00\x01\x01\x01\x01\x01\x33\x04\x00\x00\x0e\x10\xff"
+        o = dhcpprobe.parse_offer(pkt, xid)
+        self.assertEqual(o, {"ip": "10.20.0.150", "server": "10.20.0.1", "router": "10.20.0.1",
+                             "dns": ["10.20.0.1", "1.1.1.1"], "mask": None, "lease": 3600})
+        self.assertIsNone(dhcpprobe.parse_offer(pkt, b"xxxx"))       # another transaction
+        mac = dhcpprobe.probe_mac()
+        self.assertEqual(int(mac[:2], 16) & 3, 2)                    # unicast, locally administered
+        # the probe on each site network, with the network answering as scripted
+        import ipaddress
+        answers = {"eth-lan": [], "eth-iot": [
+            {"ip": "10.20.0.150", "server": "10.20.0.1", "from": "10.20.0.1", "from_mac": "02:00:00:00:fa:01",
+             "router": "10.20.0.1", "dns": [], "mask": None, "lease": 3600},
+            {"ip": "10.20.0.77", "server": "10.20.0.9", "from": "10.20.0.9", "from_mac": "02:00:00:00:fa:09",
+             "router": "10.20.0.9", "dns": [], "mask": None, "lease": 600}]}
+        old = dhcpprobe.local_interfaces, dhcpprobe.probe
+        dhcpprobe.local_interfaces = lambda: [("eth-iot", ipaddress.IPv4Interface("10.20.0.5/24"))]
+        dhcpprobe.probe = lambda iface, timeout=5, mac=None: {"interface": iface, "mac": "02:00:00:00:00:99",
+                                                              "offers": [dict(x) for x in answers[iface]]}
+        try:
+            r = ctl.api_dhcp_probe()
+        finally:
+            dhcpprobe.local_interfaces, dhcpprobe.probe = old
+        iot, lan = r["20"], r["0"]
+        self.assertEqual(iot["interface"], "eth-iot")
+        self.assertEqual([x["known"] for x in iot["offers"]], ["fw", None])
+        self.assertIn("VLAN 20: 2 DHCP servers answered: 10.20.0.1, 10.20.0.9", iot["warnings"])
+        self.assertIn("VLAN 20: unknown DHCP server 10.20.0.9 (02:00:00:00:fa:09) offered 10.20.0.77",
+                      iot["warnings"])
+        self.assertIsNone(lan["interface"])                          # this host is not on it
+        self.assertTrue(lan["warnings"][0].startswith("untagged: this host has no address on it"))
+
+    def test_oui_vendor(self):
+        from unicli import controller
+        old = controller._OUI
+        controller._OUI = {"001122": "Acme", "70B3D5": "IEEE Registration Authority", "70B3D51": "Small Co",
+                           "70B3D5123": "Tiny Co"}
+        try:
+            self.assertEqual(controller.oui_vendor("00:11:22:33:44:55"), "Acme")
+            self.assertEqual(controller.oui_vendor("70:b3:d5:12:34:56"), "Tiny Co")      # MA-S, 36 bits
+            self.assertEqual(controller.oui_vendor("70:b3:d5:1f:00:00"), "Small Co")     # MA-M, 28 bits
+            self.assertIsNone(controller.oui_vendor("70:b3:d5:ff:00:00"))               # only the registry
+            self.assertIsNone(controller.oui_vendor("02:00:00:00:00:01"))
+        finally:
+            controller._OUI = old
+
     def test_hosts(self):
         """One row per MAC from the switch MAC tables (edge ports only), the
         access points (SSID, band, signal, name), the router's ARP (IP,

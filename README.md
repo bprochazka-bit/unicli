@@ -658,8 +658,10 @@ the router (behind a switch UniCLI does not manage) shows `via ROUTER`.
 `NAME` is the UniCLI device name, else the reservation or MAC-auth name,
 else the DHCP or Wi-Fi host name. `VENDOR` comes from the router; a
 locally administered (randomized) MAC shows `(random MAC)`; without one
-from the router, UniCLI looks the prefix up in the system's IEEE list
-if installed (Debian: `ieee-data`).
+from the router, UniCLI looks the MAC up in the system's IEEE lists if
+installed (Debian: `ieee-data`), by the longest registered prefix: the
+small MA-M (28-bit) and MA-S (36-bit) blocks name the maker where the
+OUI alone only says "IEEE Registration Authority".
 
 ```sh
 unicli clients --sort vendor,ip          # sort keys: ip (default), mac, name, vendor, vlan,
@@ -694,6 +696,8 @@ host; changing its VLAN ends its current sessions so it gets the new one.
 unicli dhcp                          # every site network: its DHCP servers, warnings
 unicli dhcp reserve 20 02:00:00:00:fa:01 10.20.0.20 printer   # a fixed address
 unicli dhcp unreserve 20 02:00:00:00:fa:01
+unicli dhcp probe                    # which DHCP servers actually answer on each site network
+unicli dhcp probe 20                 # one network; or any interface of this host: --interface enp1s0.20
 unicli dhcp takeover untagged        # show how UniCLI would take over the router's own range
 unicli dhcp takeover untagged --yes  # ... and do it
 unicli config set ROUTER dhcp_server=kea   # or dnsmasq (the default): move UniCLI's ranges
@@ -704,6 +708,17 @@ own and the router's own, and maps them to the site networks. `unicli
 dhcp` (and `site status`) warns when a network has no DHCP server it
 knows of, several, or one that is configured but not running (service
 stopped or disabled, or Kea not listening on that interface).
+
+That is what the routers are configured to do; `unicli dhcp probe` checks
+what actually answers. From this host's interface on each site network
+it sends one DHCPDISCOVER from a made-up, locally administered MAC and
+lists every offer (server, its MAC, the address, router, DNS and lease
+time) for 5 seconds (`--wait`). It never sends a REQUEST, so no lease is
+taken. It warns about a server UniCLI does not know of (a forgotten or
+rogue one), several answering, an expected one that stays silent, no
+answer at all, and networks this host has no address on (probe those
+with `--interface`, e.g. a VLAN interface). Exit status 3 with warnings.
+Tested on the home LAN (only the router answered) and the lab interfaces.
 
 `dhcp_server` picks the router's DHCP server for UniCLI's ranges and
 fixed addresses. Changing it migrates them: UniCLI removes its own from

@@ -1197,6 +1197,37 @@ def cmd_dhcp(app: App):
         if any(n["warnings"] for n in r["networks"].values()):
             app.rc = app.rc or EXIT_UNCONFIRMED
         return
+    if a.action == "probe":
+        if len(args) > 1 or (args and a.interface):
+            sys.exit("usage: unicli dhcp probe [VLAN|untagged | --interface IFACE] [--wait S]")
+        r = app.be.call("dhcp_probe", network=args[0] if args else None, interface=a.interface,
+                        timeout=a.wait)
+        if app.out(r):
+            return
+        rows = []
+        for e in r.values():
+            net = ("untagged" if e["network"] == "0" else e["network"]) if e["network"] is not None else "-"
+            for i, o in enumerate(e["offers"] or [None]):
+                first = i == 0
+                rows.append([net if first else "", (e["interface"] or "-") if first else "",
+                             "-" if o is None else (o["server"] or o["from"]),
+                             "-" if o is None else (o.get("from_mac") or "?"),
+                             "-" if o is None else o["ip"],
+                             "-" if o is None else (o["router"] or "-"),
+                             "-" if o is None else ",".join(o["dns"]) or "-",
+                             "-" if o is None or o["lease"] is None else
+                             o["lease"] if isinstance(o["lease"], str) else fmt_dur(o["lease"]),
+                             "-" if o is None else (o["known"] or ("UNKNOWN" if e["network"] is not None else "-"))])
+        table(rows, ["NETWORK", "INTERFACE", "SERVER", "SERVER MAC", "OFFERED", "ROUTER", "DNS", "LEASE",
+                     "EXPECTED"])
+        warnings = [w for e in r.values() for w in e["warnings"]]
+        for w in warnings:
+            print(f"warning: {w}")
+        if warnings:
+            app.rc = EXIT_UNCONFIRMED
+        sys.stdout.flush()
+        app.note("(each probe used a made-up MAC and took no lease)")
+        return
     if a.action == "leases":
         if len(args) > 1:
             sys.exit("usage: unicli dhcp leases [VLAN|untagged]")
@@ -1821,14 +1852,17 @@ def build_parser() -> argparse.ArgumentParser:
     add("login", cmd_login, "show a device's own login, as UniCLI keeps it")
     p = add("serve", cmd_serve, "which site networks an access point broadcasts (new ones: none)")
     p.add_argument("networks", nargs="?", help="'all', 'none' or VLAN ids, e.g. 0,20 (0 or 'untagged': untagged)")
-    p = add("dhcp", cmd_dhcp, "DHCP servers of the site networks (status, leases, log, takeover, reserve, unreserve)", dev=False)
+    p = add("dhcp", cmd_dhcp, "DHCP servers of the site networks (status, leases, log, probe, takeover, reserve, unreserve)", dev=False)
     p.add_argument("action", nargs="?", default="status",
-                   choices=("status", "leases", "log", "takeover", "reserve", "unreserve"))
-    p.add_argument("args", nargs="*", help="leases: [VLAN|untagged]; log: [MAC|IP|TEXT]; takeover: VLAN|untagged; "
+                   choices=("status", "leases", "log", "probe", "takeover", "reserve", "unreserve"))
+    p.add_argument("args", nargs="*", help="leases: [VLAN|untagged]; log: [MAC|IP|TEXT]; probe: [VLAN|untagged]; "
+                   "takeover: VLAN|untagged; "
                    "reserve: VLAN MAC IP [NAME]; unreserve: VLAN MAC")
     p.add_argument("--follow", "-f", action="store_true", help="log: keep printing new activity")
     p.add_argument("--limit", type=int, default=200, help="log: at most this many events (default 200)")
     p.add_argument("--router", help="takeover: the router (when several serve the network)")
+    p.add_argument("--interface", "-i", help="probe: ask on this interface of this host (any network)")
+    p.add_argument("--wait", type=float, default=5.0, help="probe: seconds to collect answers (default 5)")
     p.add_argument("--yes", action="store_true", help="takeover: do it (without: show what would change)")
     p = add("mesh", cmd_mesh, "UniFi wireless mesh (status, on, off, pin AP PARENT|auto, adopt MAC [PARENT])", dev=False)
     p.add_argument("action", nargs="?", default="status", choices=("status", "on", "off", "pin", "adopt"))
