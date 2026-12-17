@@ -386,7 +386,9 @@ class PushDriver(Driver):
                     with ctl.lock:
                         if dev.get("provision_error") != msg:
                             store.event(mac, "provision_failed", msg)
-                        store.upsert_device(mac, provision_error=msg)
+                        # a failed apply may have changed part of the device: its
+                        # state is unknown, so any configuration is applied next
+                        store.upsert_device(mac, provision_error=msg, cfgversion=None)
                 else:
                     with ctl.lock:
                         store.upsert_device(mac, cfgversion=want, provisioned_at=time.time(), provision_error=None)

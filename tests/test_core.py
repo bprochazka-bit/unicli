@@ -830,6 +830,8 @@ class FakeOPNsense:
 
     def change(self, path, data=None):
         self.calls.append(path.split("/")[-1] if "/del" not in path else path.split("/")[-2])
+        if path.endswith("/service/reconfigure"):
+            self.calls.append("applied " + path.split("/")[0])
         if path == "interfaces/vlan_settings/addItem":
             v = data["vlan"]
             self.vlans.append({"uuid": f"v{v['tag']}", "if": v["if"], "tag": v["tag"], "descr": v["descr"],
@@ -850,11 +852,17 @@ class FakeOPNsense:
             self.hosts.append({**data["host"], "uuid": f"h{self.n}"})
         elif path.startswith("dnsmasq/settings/delHost/"):
             self.hosts = [h for h in self.hosts if h["uuid"] != path.split("/")[-1]]
+        elif path.startswith("kea/dhcpv4/") and self.kea.get("reject"):
+            from unicli.drivers.opnsense.client import OPNsenseError
+            raise OPNsenseError(f"{path}: validation failed")
         elif path == "kea/dhcpv4/set":
             g = data["dhcpv4"]["general"]
             self.kea["enabled"] = g["enabled"]
             self.kea["interfaces"] = [x for x in g["interfaces"].split(",") if x]
         elif path == "kea/dhcpv4/addSubnet":
+            if data["subnet4"].get("interface"):   # as OPNsense 26.7: needs a match code then
+                from unicli.drivers.opnsense.client import OPNsenseError
+                raise OPNsenseError("subnet4.match_code: Match code is required")
             self.n += 1
             self.kea["subnets"].append({**data["subnet4"], "uuid": f"k{self.n}"})
             return {"result": "saved", "uuid": f"k{self.n}"}
@@ -994,12 +1002,14 @@ class SiteNetworkTest(unittest.TestCase):
         Kea turned off again (UniCLI turned it on), dnsmasq's made."""
         ctl, opn = self.ctl, self.opn
         drv = ctl.drivers["opnsense"]
-        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1", "dhcp_server": "kea"})
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})   # stored before dhcp_server existed
+        ctl.api_set(self.fw, "dhcp_server", "kea")
         ctl.api_network_set(20, "iot", subnet="10.20.0.1/24")
         ctl.api_dhcp_reserve(20, "02-00-00-00-fa-01", "10.20.0.20", "printer")
         self.assertEqual(opn.ranges, [])
         (sub,) = opn.kea["subnets"]
-        ifn = sub["interface"]
+        ifn = next(k for k, v in opn.assigned.items() if v["ipaddr"] == "10.20.0.1")
+        self.assertNotIn("interface", sub)
         self.assertEqual((sub["subnet"], sub["pools"], sub["option_data_autocollect"], sub["description"]),
                          ("10.20.0.0/24", "10.20.0.100-10.20.0.199", "1", "unicli vlan 20"))
         self.assertEqual([(r["hw_address"], r["ip_address"], r["hostname"], r["subnet"]) for r in opn.kea["reservations"]],
@@ -1020,7 +1030,9 @@ class SiteNetworkTest(unittest.TestCase):
         ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1", "dhcp_server": "dnsmasq"})
         self.assertEqual((opn.kea["subnets"], opn.kea["reservations"], opn.kea["enabled"], opn.kea["interfaces"]),
                          ([], [], "0", []))
-        self.assertLess(opn.calls.index("reconfigure"), opn.calls.index("addRange"))   # Kea off first
+        # dnsmasq's range saved first, then Kea applied (off), then dnsmasq
+        self.assertEqual([c for c in opn.calls if c.startswith("applied")], ["applied kea", "applied dnsmasq"])
+        self.assertLess(opn.calls.index("addRange"), opn.calls.index("applied kea"))
         self.assertEqual([(r["interface"], r["start_addr"], r["end_addr"]) for r in opn.ranges],
                          [(ifn, "10.20.0.50", "10.20.0.60")])
         self.assertEqual([(h["hwaddr"], h["ip"], h["host"], h["descr"]) for h in opn.hosts],
@@ -1042,6 +1054,23 @@ class SiteNetworkTest(unittest.TestCase):
         from unicli.controller import APIError
         with self.assertRaises(APIError):
             ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1", "dhcp_server": "isc"})
+
+    def test_dhcp_switch_refused(self):
+        """Kea refusing UniCLI's subnet leaves dnsmasq serving; switching
+        back after the failure applies again (the state was unknown)."""
+        ctl, opn = self.ctl, self.opn
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
+        ctl.api_network_set(20, "iot", subnet="10.20.0.1/24")
+        self.assertEqual(len(opn.ranges), 1)
+        opn.kea["reject"] = True
+        ctl.api_set(self.fw, "dhcp_server", "kea")
+        self.assertIn("validation failed", self.store.get_device(self.fw)["provision_error"])
+        self.assertEqual(len(opn.ranges), 1)                   # dnsmasq untouched
+        self.assertNotIn("reconfigure", opn.calls[-3:])
+        opn.ranges.clear()                                     # as if part of it had been changed
+        ctl.api_set(self.fw, "dhcp_server", "dnsmasq")
+        self.assertEqual(len(opn.ranges), 1)
+        self.assertIsNone(self.store.get_device(self.fw)["provision_error"])
 
     def test_dhcp_takeover(self):
         """The router's own range and fixed addresses on the LAN become
@@ -1087,7 +1116,8 @@ class SiteNetworkTest(unittest.TestCase):
             ctl.api_dhcp_takeover("untagged")
         # then to Kea: the kept dnsmasq host is reported
         ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1", "dhcp_server": "kea"})
-        self.assertEqual([x["interface"] for x in opn.kea["subnets"]], ["lan"])
+        self.assertEqual([x["subnet"] for x in opn.kea["subnets"]], ["192.168.1.0/24"])
+        self.assertEqual(opn.kea["interfaces"], ["lan"])
         self.assertEqual(opn.ranges, [])
         drv._run(self.fw, False)
         d = ctl.api_dhcp()["networks"]["0"]

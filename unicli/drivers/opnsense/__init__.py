@@ -330,7 +330,7 @@ class OPNsenseDriver(PushDriver):
         vid_of = self._vid_of(raw, self.ctl.cfg(dev).get("trunk") or "")
         addr = {r["identifier"]: r.get("ipv4") or [] for r in raw.get("interfaces", []) if r.get("identifier")}
         out = []
-        for sc in dhcp.scopes(d):
+        for sc in dhcp.scopes(d, dhcp.iface_nets(raw.get("interfaces", []))):
             net = None
             for a in addr.get(sc["interface"], []):
                 try:
@@ -348,7 +348,8 @@ class OPNsenseDriver(PushDriver):
         """None when the network's DHCP is as it should be, else (state, detail)."""
         backend = self.backend(dev)
         mine = self._our_uuids(raw, backend, vid)
-        s = next((x for x in dhcp.scopes(raw.get("dhcp") or {}) if x["backend"] == backend and x["uuid"] in mine),
+        s = next((x for x in dhcp.scopes(raw.get("dhcp") or {}, dhcp.iface_nets(raw.get("interfaces", [])))
+                  if x["backend"] == backend and x["uuid"] in mine),
                  None)
         if not s or (s["start"], s["end"]) != (n["dhcp"]["start"], n["dhcp"]["end"]):
             return "pending", f"DHCP range missing or different ({backend})"

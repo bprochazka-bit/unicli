@@ -1831,8 +1831,12 @@ class Controller:
         """Set a top-level or dotted config key, e.g. stp.priority=4096."""
         d = self.resolve(device)
         cfg = self.cfg(d)
-        cur = cfg
         parts = key.split(".")
+        if len(parts) == 1 and parts[0] not in cfg:  # a key newer than the stored configuration
+            default = self.driver_for(d).default_config(d)
+            if parts[0] in default:
+                cfg[parts[0]] = default[parts[0]]
+        cur = cfg
         for part in parts[:-1]:
             if not isinstance(cur.get(part), dict):
                 raise APIError(f"no such setting: {key}")
