@@ -406,7 +406,9 @@ def lease_rows(backend: str, rows: list[dict]) -> list[dict]:
         out.append({"backend": backend, "ip": ip, "mac": str(r.get("hwaddr") or "").lower() or None,
                     "hostname": "" if r.get("hostname") in (None, "*") else r["hostname"], "expire": exp, "interface": r.get("if_name") or None,
                     "fixed": r.get("lease_type") == "static" or bool(r.get("is_reserved") not in (None, "", "[]", [])),
-                    "active": state in ("0", ""), "client_id": r.get("client_id") or ""})
+                    "active": state in ("0", ""), "client_id": r.get("client_id") or "",
+                    "vendor": None if str(r.get("mac_info") or "").startswith("IEEE Registration")
+                    else (r.get("mac_info") or None)})
     return out
 
 

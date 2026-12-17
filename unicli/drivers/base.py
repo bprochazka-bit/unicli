@@ -240,7 +240,9 @@ class Driver:
         return False
 
     def clients(self, dev: dict, ports: list[dict]) -> list[dict]:
-        """Learned clients: dicts with mac, port, vlan, ip."""
+        """Learned clients: dicts with mac, port, vlan, ip; access points
+        add ssid, band (2g, 5g, 6g), signal (dBm) and hostname where they
+        know them; vendor: the manufacturer, where the device names it."""
         return [{**c, "port": p["port"]} for p in ports for c in p["macs"]]
 
     # -- site networks (unicli/networks.py) --------------------------------

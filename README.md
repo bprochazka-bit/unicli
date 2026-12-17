@@ -85,7 +85,8 @@ unicli adopt -t workgroup MAC MAC ... # several at once, with a template (see Sw
 unicli devices
 unicli show usw                       # MAC, IP, name or unique prefix
 unicli ports usw
-unicli clients [usw] [--all]          # MACs learned on (non-uplink) ports
+unicli clients                        # every host on the network, one row per MAC (see Clients)
+unicli clients --sightings [usw]      # the raw list: which device saw which MAC on which port
 
 unicli port usw 5 --name printer --poe off
 unicli port usw 7 --native-vlan 20 --tagged none      # access port on VLAN 20
@@ -491,7 +492,7 @@ VLAN 2 and up, cannot express):
 ```
 unicli config set ap-hall radios.5g.channel=36
 unicli show ap-hall            # radios, SSIDs and clients per SSID
-unicli clients ap-hall         # Wi-Fi clients, on their SSID's VLAN
+unicli clients ap-hall         # its Wi-Fi clients: SSID, band, signal, VLAN
 ```
 
 Management stays untagged on the AP's uplink, and tagged SSIDs ride on
@@ -624,6 +625,41 @@ image, the version it runs or an older one, then writes it and reboots
 Tested on an EAP670 from 1.0.9 through 1.1.1 and 1.3.6 to 1.3.13, the
 path TP-Link's release notes require (1.3.6 cannot be skipped and cannot
 be downgraded from); the SSID settings came through each step unchanged.
+
+#### Clients
+
+`unicli clients` lists every host on the site networks, managed by
+UniCLI or not, one row per MAC address. It merges:
+
+* the switches' MAC tables (the edge port a host is on; uplinks ignored),
+* the access points' client lists (SSID, band, signal, host name),
+* the routers' ARP tables (IP address, manufacturer; only on site
+  network interfaces, so the WAN and the router's own addresses are left
+  out),
+* the routers' DHCP leases (IP, host name, dynamic or fixed, expiry),
+* the site networks' DHCP reservations and the built-in RADIUS server's
+  MAC list (`MAC AUTH`: accepted, and the VLAN it assigns).
+
+Hosts seen in the last day are listed, plus leases, reservations and
+MAC-auth entries for hosts not seen; `--max-age` changes the day.
+`SEEN` is `now` for a host seen in the last 5 minutes. A host seen only by
+the router (behind a switch UniCLI does not manage) shows `via ROUTER`.
+`NAME` is the UniCLI device name, else the reservation or MAC-auth name,
+else the DHCP or Wi-Fi host name. `VENDOR` comes from the router; a
+locally administered (randomized) MAC shows `(random MAC)`; without one
+from the router, UniCLI looks the prefix up in the system's IEEE list
+if installed (Debian: `ieee-data`).
+
+```sh
+unicli clients --sort vendor,ip          # sort keys: ip (default), mac, name, vendor, vlan,
+unicli clients -s signal -r --wifi       #   network, where, link, signal, dhcp, seen, first, expire
+unicli clients -n 20 --online            # one site network, hosts seen in the last 5 minutes
+unicli --json clients --unmanaged        # leave out UniCLI's own devices; JSON for scripts
+unicli clients usw                       # hosts one device saw
+```
+
+Hosts without a value for a sort key come last, also with `-r`. The MACs
+it shows are what `unicli dhcp reserve` and `unicli radius mac add` take.
 
 #### DHCP
 

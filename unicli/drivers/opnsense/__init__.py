@@ -207,7 +207,7 @@ class OPNsenseDriver(PushDriver):
             "vlans": [{k: v.get(k) for k in ("uuid", "if", "tag", "vlanif", "descr")} for v in vlans],
             "dhcp": dhcp_raw,
             "rules": [{k: r.get(k) for k in ("uuid", "description", "enabled", "interface")} for r in rules],
-            "arp": [{k: a.get(k) for k in ("mac", "ip", "intf", "manufacturer")} for a in arp][:2000],
+            "arp": [{k: a.get(k) for k in ("mac", "ip", "intf", "manufacturer", "permanent")} for a in arp][:2000],
         }
         version = next((v for v in raw["system"]["versions"] or [] if v.startswith("OPNsense")), "")
         return raw, {"version": version.replace("OPNsense ", "") or None, "hostname": raw["system"]["name"]}
@@ -279,10 +279,30 @@ class OPNsenseDriver(PushDriver):
         return set(idx.values()) - bridged
 
     def clients(self, dev: dict, ports: list[dict]) -> list[dict]:
+        """The ARP table on the site networks' interfaces (with a trunk set;
+        the router's own addresses and other interfaces, such as the WAN,
+        left out).  Without a trunk: every interface, VLAN unknown unless
+        it is a VLAN interface."""
         raw = self.raw(dev)
+        trunk = self.ctl.cfg(dev).get("trunk") or ""
         tag = {v["vlanif"]: int(v["tag"]) for v in raw.get("vlans", []) if v.get("vlanif")}
-        return [{"mac": a["mac"], "ip": a.get("ip"), "port": None, "vlan": tag.get(a.get("intf"), 0)}  # 0 = untagged
-                for a in raw.get("arp", []) if a.get("mac") and a.get("intf") != "lo0"]
+        vid_of = self._vid_of(raw, trunk)
+        dev_vid = {r["device"]: int(vid_of[r["identifier"]]) for r in raw.get("interfaces", [])
+                   if r.get("identifier") in vid_of and r.get("device")}
+        out = []
+        for a in raw.get("arp", []):
+            if not a.get("mac") or a.get("intf") == "lo0" or str(a.get("permanent")).lower() in ("true", "1"):
+                continue
+            if trunk:
+                if a.get("intf") not in dev_vid:
+                    continue
+                vlan = dev_vid[a["intf"]]   # 0 = untagged
+            else:
+                vlan = tag.get(a.get("intf"))
+            vendor = a.get("manufacturer") or None
+            out.append({"mac": _mac(a["mac"]), "ip": a.get("ip"), "port": None, "vlan": vlan,
+                        "vendor": None if vendor and vendor.startswith("IEEE Registration") else vendor})
+        return out
 
     # ------------------------------------------------------------------
     # configuration

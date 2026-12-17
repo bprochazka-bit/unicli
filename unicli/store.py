@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS device_stats (
 CREATE INDEX IF NOT EXISTS device_stats_idx ON device_stats(mac, ts);
 CREATE TABLE IF NOT EXISTS clients (
     mac TEXT NOT NULL, device TEXT NOT NULL, port INTEGER, vlan INTEGER, ip TEXT,
-    first_seen REAL, last_seen REAL,
+    first_seen REAL, last_seen REAL, ssid TEXT, band TEXT, signal INTEGER, hostname TEXT, vendor TEXT,
     PRIMARY KEY (mac, device)
 );
 CREATE TABLE IF NOT EXISTS events (
@@ -82,6 +82,11 @@ class Store:
             self.db.execute("ALTER TABLE devices ADD COLUMN provision_error TEXT")
         if "driver" not in cols:
             self.db.execute("ALTER TABLE devices ADD COLUMN driver TEXT NOT NULL DEFAULT 'unifi'")
+        ccols = {r[1] for r in self.db.execute("PRAGMA table_info(clients)")}
+        for c, t in (("ssid", "TEXT"), ("band", "TEXT"), ("signal", "INTEGER"), ("hostname", "TEXT"),
+                     ("vendor", "TEXT")):
+            if c not in ccols:  # Wi-Fi details and names (older databases)
+                self.db.execute(f"ALTER TABLE clients ADD COLUMN {c} {t}")
         self.lock = threading.RLock()
 
     def close(self) -> None:

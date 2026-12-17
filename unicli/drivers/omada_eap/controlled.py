@@ -48,6 +48,12 @@ def uptime_seconds(v) -> int | None:
 
 
 BANDS = {0: "2.4 GHz", 1: "5 GHz", 2: "5 GHz (2)", 3: "6 GHz"}   # a client's "rid": the radio it is on
+BAND_KEY = {0: "2g", 1: "5g", 2: "5g", 3: "6g"}
+
+
+def _mac_like(name: str) -> bool:
+    """The EAP names a client without a host name by its MAC."""
+    return bool(re.fullmatch(r"[0-9A-Fa-f]{2}([-:][0-9A-Fa-f]{2}){5}", name.strip()))
 
 
 def digest(cfg: dict) -> str:
@@ -469,7 +475,9 @@ class Controlled:
         for c in raw["ecsp"].get("clients") or []:
             if c.get("mac"):
                 out.append({"mac": c["mac"].replace("-", ":").lower(), "ip": c.get("ip") or None, "port": None,
-                            "band": BANDS.get(c.get("rid")),
+                            "band": BAND_KEY.get(c.get("rid")), "ssid": c.get("ssid") or None,
+                            "signal": c.get("rssi") if isinstance(c.get("rssi"), int) else None,
+                            "hostname": c.get("name") if c.get("name") and _mac_like(c["name"]) is False else None,
                             "vlan": int(c.get("vlan") or 0)})   # 0 = untagged
         return out
 

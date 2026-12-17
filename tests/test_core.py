@@ -841,7 +841,7 @@ class FakeOPNsense:
                                                           "received-packets": 10, "sent-packets": 20,
                                                           "received-bytes": 1000, "sent-bytes": 2000}}}
         if path == "diagnostics/interface/getArp":
-            return []
+            return [dict(a) for a in getattr(self, "arp", [])]
         raise AssertionError(path)
 
     def rows(self, path):
@@ -1158,6 +1158,90 @@ class SiteNetworkTest(unittest.TestCase):
         self.assertEqual((ev[2]["hostname"], ev[3]["detail"], ev[0]["detail"]), ("laptop", "wrong network", "lease 4000 s"))
         self.assertEqual([e["event"] for e in ctl.api_dhcp_log("02-00-00-00-FA-11")], ["discover", "ack"])
         self.assertEqual(ctl.api_dhcp_log(since=ev[2]["ts"])[0]["event"], "nak")
+
+    def test_hosts(self):
+        """One row per MAC from the switch MAC tables (edge ports only), the
+        access points (SSID, band, signal, name), the router's ARP (IP,
+        vendor), its DHCP leases, the reservations and the RADIUS MAC list."""
+        import time as _t
+        ctl, opn, st = self.ctl, self.opn, self.store
+        opn.lan_bridge = True
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
+        ctl.api_network_set("untagged", "lan")
+        ctl.api_network_set(20, "iot", subnet="10.20.0.1/24")
+        ctl.api_dhcp_reserve(20, "02:00:00:00:fa:21", "10.20.0.21", "printer")
+        ctl.api_radius_mac_set("02:00:00:00:fa:22", name="badge-reader", vlan=20, create=True)
+        ap = "02:00:00:00:aa:01"
+        st.upsert_device(ap, name="hall-ap", state="adopted", driver="unifi", model="UAP6MP")
+        now = _t.time()
+
+        def seen(mac, dev, port=None, vlan=None, ip=None, ago=0, **kw):
+            cols = ["mac", "device", "port", "vlan", "ip", "first_seen", "last_seen", *kw]
+            st.execute(f"INSERT INTO clients({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                       (mac, dev, port, vlan, ip, now - 3600, now - ago, *kw.values()))
+        uplink = next(p["port"] for p in ctl.driver_for(st.get_device(self.SW)).ports(st.get_device(self.SW))
+                      if p["uplink"]) if any(p["uplink"] for p in ctl.driver_for(st.get_device(self.SW)).ports(
+                          st.get_device(self.SW))) else None
+        seen("02:00:00:00:fa:11", self.SW, port=3, vlan=0)                        # wired laptop
+        if uplink is not None:
+            seen("02:00:00:00:fa:11", self.SW, port=uplink, vlan=0)               # (uplink: ignored)
+        seen("02:00:00:00:fa:11", self.fw, vlan=0, ip="192.168.1.137", vendor="Acme Corp")
+        seen("06:00:00:00:fa:12", ap, vlan=20, ssid="iot-wifi", band="5g", signal=-61, hostname="phone")
+        seen("02:00:00:00:fa:13", self.SW, port=5, vlan=20, ago=7200)             # gone 2 h ago
+        opn.leases["dnsmasq"] = [
+            {"address": "192.168.1.137", "hwaddr": "02:00:00:00:fa:11", "hostname": "laptop", "expire": "1797578325",
+             "if_name": "lan", "lease_type": "dynamic"},
+            {"address": "192.168.1.150", "hwaddr": "02:00:00:00:fa:14", "hostname": "tv", "expire": "1797578325",
+             "if_name": "lan", "lease_type": "static", "is_reserved": "['hwaddr']"}]
+        # the router's ARP: the WAN and its own addresses are left out
+        vif = next(k for k, v in opn.assigned.items() if v["ipaddr"] == "10.20.0.1")
+        opn.arp = [{"mac": "02:00:00:00:fa:31", "ip": "10.20.0.31", "intf": opn.assigned[vif]["device"],
+                    "manufacturer": "IEEE Registration Authority", "permanent": False},
+                   {"mac": "02:00:00:00:fa:32", "ip": "203.0.113.1", "intf": "igc0", "permanent": False},
+                   {"mac": "02:00:00:00:fa:33", "ip": "10.20.0.1", "intf": opn.assigned[vif]["device"],
+                    "permanent": True}]
+        drv = ctl.drivers["opnsense"]
+        raw, _ = drv.poll(st.get_device(self.fw))
+        st.upsert_device(self.fw, last_inform=json.dumps(raw))
+        fw = st.get_device(self.fw)
+        self.assertEqual(drv.clients(fw, []), [{"mac": "02:00:00:00:fa:31", "ip": "10.20.0.31", "port": None,
+                                                 "vlan": 20, "vendor": None}])
+        ctl.drivers["opnsense"]._run(self.fw, False)
+        hs = {h["mac"]: h for h in ctl.api_hosts()["hosts"]}
+        lap = hs["02:00:00:00:fa:11"]
+        sw = st.get_device(self.SW)["name"] or self.SW
+        self.assertEqual((lap["ip"], lap["name"], lap["vendor"], lap["vlan"], lap["network"], lap["link"],
+                          lap["where"], lap["dhcp"], lap["online"]),
+                         ("192.168.1.137", "laptop", "Acme Corp", "0", "lan", "wired", f"{sw} port 3", "dynamic", True))
+        ph = hs["06:00:00:00:fa:12"]
+        self.assertEqual((ph["name"], ph["link"], ph["where"], ph["ssid"], ph["band"], ph["signal"], ph["random"],
+                          ph["vendor"], ph["network"]),
+                         ("phone", "wifi", "hall-ap", "iot-wifi", "5g", -61, True, "(random MAC)", "iot"))
+        self.assertEqual((hs["02:00:00:00:fa:13"]["online"], hs["02:00:00:00:fa:13"]["where"]),
+                         (False, f"{sw} port 5"))
+        self.assertEqual((hs["02:00:00:00:fa:14"]["ip"], hs["02:00:00:00:fa:14"]["dhcp"],
+                          hs["02:00:00:00:fa:14"]["last_seen"]), ("192.168.1.150", "fixed", None))
+        pr = hs["02:00:00:00:fa:21"]
+        self.assertEqual((pr["name"], pr["reserved"], pr["ip"], pr["vlan"]), ("printer", "10.20.0.21", "10.20.0.21", "20"))
+        self.assertEqual((hs["02:00:00:00:fa:22"]["mac_auth"], hs["02:00:00:00:fa:22"]["name"]),
+                         ("vlan 20", "badge-reader"))
+        seen(ap, self.SW, port=4, vlan=0)                                         # the AP itself, wired
+        self.assertEqual(next(h for h in ctl.api_hosts()["hosts"] if h["mac"] == ap)["managed"], "hall-ap")
+        self.assertEqual(sorted(h["mac"] for h in ctl.api_hosts(network=20)["hosts"]),
+                         ["02:00:00:00:fa:13", "02:00:00:00:fa:21", "02:00:00:00:fa:22", "02:00:00:00:fa:31",
+                          "06:00:00:00:fa:12"])
+        self.assertNotIn("02:00:00:00:fa:13", [h["mac"] for h in ctl.api_hosts(max_age=3600)["hosts"]])
+        # sorting: IP, hosts without one last, also reversed
+        from unicli.cli import _sort_hosts
+        rows = ctl.api_hosts()["hosts"]
+        ips = [h["ip"] for h in _sort_hosts(rows, "ip", False)]
+        import ipaddress
+        have = [i for i in ips if i]
+        self.assertEqual(have, sorted(have, key=ipaddress.IPv4Address))
+        self.assertEqual(ips, have + [None] * (len(ips) - len(have)))
+        rev = [h["ip"] for h in _sort_hosts(rows, "ip", True)]
+        self.assertEqual(rev, have[::-1] + [None] * (len(ips) - len(have)))
+        self.assertEqual([h["mac"] for h in _sort_hosts(rows, "vlan,signal", False)][0], "02:00:00:00:fa:11")
 
     def test_dhcp_takeover(self):
         """The router's own range and fixed addresses on the LAN become
@@ -2619,7 +2703,8 @@ class UniFiAPTest(unittest.TestCase):
         self.assertEqual(st["20"][0], "ok")
         self.assertEqual(st["30"][0], "pending")
         self.assertEqual(drv.clients(dev, []), [{"mac": "aa:00:00:00:00:01", "ip": "10.20.0.50", "port": None,
-                                                 "vlan": 20}])
+                                                 "vlan": 20, "ssid": "lab-iot", "band": "5g", "signal": None,
+                                                 "hostname": None}])
         # 160 MHz only on radios that have it (this test radio does not say so)
         with self.assertRaises(Exception):
             ctl.api_set_config(self.MAC, {**ctl.cfg(dev), "radios": {"5g": {"width": 160}}})

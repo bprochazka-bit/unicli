@@ -38,6 +38,37 @@ def norm_mac(s: str) -> str | None:
     return ":".join(h[i:i + 2] for i in range(0, 12, 2)).lower()
 
 
+_OUI: dict | None = None
+OUI_FILES = ("/usr/share/ieee-data/oui.csv", "/usr/share/hwdata/oui.txt", "/usr/share/misc/oui.txt")
+
+
+def _oui_table() -> dict[str, str]:
+    """OUI (6 hex digits) -> manufacturer, from the system's IEEE list
+    (Debian: ieee-data or hwdata) if one is installed; else empty."""
+    global _OUI
+    if _OUI is not None:
+        return _OUI
+    _OUI = {}
+    import csv
+    for f in OUI_FILES:
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                if f.endswith(".csv"):
+                    for row in csv.reader(fh):
+                        if len(row) >= 3 and len(row[1]) == 6:
+                            _OUI[row[1].upper()] = row[2].strip()
+                else:
+                    for line in fh:
+                        mm = re.match(r"^\s*([0-9A-Fa-f]{6})\s+\(base 16\)\s+(.*)$", line)
+                        if mm:
+                            _OUI[mm.group(1).upper()] = mm.group(2).strip()
+        except OSError:
+            continue
+        if _OUI:
+            break
+    return _OUI
+
+
 class Controller:
     def __init__(self, settings: Settings, store: Store, service: bool = False):
         self.s = settings
@@ -367,10 +398,14 @@ class Controller:
         mac = dev["mac"]
         for c in drv.clients(dev, ports):
             self.store.execute(
-                "INSERT INTO clients(mac, device, port, vlan, ip, first_seen, last_seen) VALUES (?,?,?,?,?,?,?) "
+                "INSERT INTO clients(mac, device, port, vlan, ip, first_seen, last_seen, ssid, band, signal, "
+                "hostname, vendor) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(mac, device) DO UPDATE SET port=excluded.port, vlan=excluded.vlan, "
-                "ip=COALESCE(excluded.ip, clients.ip), last_seen=excluded.last_seen",
-                (c.get("mac"), mac, c.get("port"), c.get("vlan"), c.get("ip"), now, now))
+                "ip=COALESCE(excluded.ip, clients.ip), last_seen=excluded.last_seen, ssid=excluded.ssid, "
+                "band=excluded.band, signal=excluded.signal, hostname=COALESCE(excluded.hostname, clients.hostname), "
+                "vendor=COALESCE(excluded.vendor, clients.vendor)",
+                (c.get("mac"), mac, c.get("port"), c.get("vlan"), c.get("ip"), now, now, c.get("ssid"),
+                 c.get("band"), c.get("signal"), c.get("hostname"), c.get("vendor")))
         if now - (dev.get("last_stats") or 0) < self.s.stats_interval:
             return
         rows = [(now, mac, p["port"], int(bool(p["up"])), p["speed"],
@@ -1507,6 +1542,114 @@ class Controller:
         for r in rows:
             r["uplink"] = r["port"] in uplinks.get(r["device"], set())
         return rows
+
+    HOST_FIELDS = ("mac", "ip", "name", "vendor", "vlan", "network", "link", "where", "ssid", "band", "signal",
+                   "dhcp", "expire", "reserved", "mac_auth", "managed", "random", "first_seen", "last_seen",
+                   "online")
+
+    def api_hosts(self, network=None, max_age: int = 86400, leases: bool = True) -> dict:
+        """Every host on the site networks, managed by UniCLI or not, one per
+        MAC: what the switches' MAC tables, the access points, the routers'
+        ARP tables and DHCP servers, the reservations and the RADIUS MAC
+        list know about it.  {"hosts": [...], "warnings": [...]}; a host
+        is online when a device saw it in the last 5 minutes."""
+        now = time.time()
+        devs = {d["mac"]: d for d in self.store.devices()}
+        nets = self.networks()
+        role, uplinks, own = {}, {}, {}
+        for d in devs.values():
+            drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+            role[d["mac"]] = drv.role(d) if drv else None
+            uplinks[d["mac"]] = {p["port"] for p in drv.ports(d) if p["uplink"]} if drv else set()
+            if drv and d["state"] == "adopted":
+                for m in drv.macs(d):   # a device's other MACs (router interfaces, switch ports)
+                    own.setdefault(str(m).lower(), d["name"] or d["mac"])
+        hosts: dict[str, dict] = {}
+
+        def host(mac: str) -> dict:
+            if mac not in hosts:
+                hosts[mac] = {k: None for k in self.HOST_FIELDS} | {"mac": mac, "dhcp": None, "seen_by": []}
+            return hosts[mac]
+        rows = self.store.query("SELECT * FROM clients WHERE last_seen>=? ORDER BY last_seen", (now - max_age,))
+        for r in rows:  # oldest first: later sightings win
+            if not r["mac"]:
+                continue
+            h = host(r["mac"])
+            d = devs.get(r["device"]) or {}
+            rl = role.get(r["device"])
+            name = d.get("name") or r["device"]
+            h["first_seen"] = min(h["first_seen"] or r["first_seen"], r["first_seen"])
+            h["last_seen"] = max(h["last_seen"] or 0, r["last_seen"])
+            h["seen_by"].append(name)
+            if r.get("vendor"):
+                h["vendor"] = r["vendor"]
+            if r.get("hostname"):
+                h["_wifi_name"] = r["hostname"]
+            if r["ip"] and (rl == "router" or not h["ip"]):
+                h["ip"] = r["ip"]   # the router's ARP is the most reliable
+            if r["vlan"] is not None and (h["vlan"] is None or rl != "router"):
+                h["vlan"] = str(r["vlan"])
+            if rl == "ap":
+                h.update(link="wifi", where=name, ssid=r.get("ssid"), band=r.get("band"), signal=r.get("signal"),
+                         _where_ts=r["last_seen"])
+            elif rl not in (None, "router") and r["port"] is not None and r["port"] not in uplinks.get(r["device"], ()):
+                if h["link"] != "wifi" or r["last_seen"] > (h.get("_where_ts") or 0) + 300:
+                    h.update(link="wired", where=f"{name} port {r['port']}", ssid=None, band=None, signal=None,
+                             _where_ts=r["last_seen"])
+        warnings = []
+        if leases:
+            for d, drv in self._dhcp_servers():
+                try:
+                    for le in drv.dhcp_leases(d):
+                        if not le.get("mac"):
+                            continue
+                        h = host(le["mac"])
+                        h["ip"] = h["ip"] or le["ip"]   # a current ARP entry wins
+                        h["dhcp"] = "fixed" if le["fixed"] else "dynamic"
+                        h["expire"] = le["expire"]
+                        h["_lease_name"] = le.get("hostname") or None
+                        if le.get("vendor") and not h["vendor"]:
+                            h["vendor"] = le["vendor"]
+                        if h["vlan"] is None and le.get("vid") is not None:
+                            h["vlan"] = le["vid"]
+                except APIError as e:
+                    warnings.append(f"{d['name'] or d['mac']}: DHCP leases: {e}")
+        for vid, n in nets.items():
+            for rv in n.get("reservations") or []:
+                h = host(rv["mac"])
+                h["reserved"] = rv["ip"]
+                h["_res_name"] = rv.get("name") or None
+                if not h["ip"]:
+                    h["ip"] = rv["ip"]
+                if h["vlan"] is None:
+                    h["vlan"] = vid
+        for m, x in (self.store.get_setting("radius_macs") or {}).items():
+            h = host(m)
+            h["mac_auth"] = "yes" if x.get("vlan") is None else f"vlan {x['vlan']}"
+            h["_auth_name"] = x.get("name") or None
+            if h["vlan"] is None and x.get("vlan") is not None:
+                h["vlan"] = str(x["vlan"])   # the VLAN RADIUS assigns it
+        oui = _oui_table()
+        out = []
+        for m, h in hosts.items():
+            dev = devs.get(m)
+            h["managed"] = (dev.get("name") or m) if dev and dev.get("state") == "adopted" else own.get(m)
+            h["name"] = (h["managed"] or h.pop("_res_name", None) or h.pop("_auth_name", None)
+                         or h.pop("_lease_name", None) or h.pop("_wifi_name", None))
+            try:
+                first = int(m.split(":")[0], 16)
+            except ValueError:
+                first = 0
+            h["random"] = bool(first & 2)
+            if not h["vendor"]:
+                h["vendor"] = "(random MAC)" if h["random"] else oui.get(m.replace(":", "")[:6].upper())
+            h["network"] = nets.get(h["vlan"] or "", {}).get("name")
+            h["online"] = bool(h["last_seen"] and now - h["last_seen"] < 300)
+            h["seen_by"] = sorted(set(h["seen_by"]))
+            if network not in (None, "") and h["vlan"] != str(networks.parse_vid(network)):
+                continue
+            out.append({k: v for k, v in h.items() if not k.startswith("_")})
+        return {"hosts": out, "warnings": warnings}
 
     def api_discover(self, timeout: float = 4.0) -> list[dict]:
         start = time.time()

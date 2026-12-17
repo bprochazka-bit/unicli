@@ -9,6 +9,7 @@ queued changes and commands, refreshes device data, and exits.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import logging
 import os
@@ -850,13 +851,80 @@ def cmd_ports(app: App):
     table(rows, ["PORT", "NAME", "LINK", "STP", "POE", "VLAN(nat/tag)", "MACS", "RX", "TX", "ERR", "MODE"])
 
 
+HOST_SORT = {
+    "ip": lambda h: ipaddress.IPv4Address(h["ip"]) if h["ip"] else None,
+    "mac": lambda h: h["mac"], "name": lambda h: (h["name"] or "").lower() or None,
+    "vendor": lambda h: (h["vendor"] or "").lower() or None,
+    "vlan": lambda h: int(h["vlan"]) if h["vlan"] is not None else None, "network": lambda h: h["network"],
+    "where": lambda h: (h["where"] or "").lower() or None, "link": lambda h: h["link"],
+    "signal": lambda h: h["signal"], "dhcp": lambda h: h["dhcp"] or ("reserved" if h["reserved"] else None),
+    "seen": lambda h: -(h["last_seen"] or 0) if h["last_seen"] else None,
+    "first": lambda h: h["first_seen"], "expire": lambda h: h["expire"]}
+
+
+def _sort_hosts(hosts: list[dict], keys: str, reverse: bool) -> list[dict]:
+    """Stable sort by each key, last key first; hosts without a value go last
+    (also when reversed)."""
+    out = list(hosts)
+    for k in reversed([k.strip().lower() for k in keys.split(",") if k.strip()]):
+        if k not in HOST_SORT:
+            sys.exit(f"unicli: no sort key {k!r} (one of: {', '.join(HOST_SORT)})")
+        f = HOST_SORT[k]
+        have = [h for h in out if f(h) is not None]
+        have.sort(key=f, reverse=reverse)
+        out = have + [h for h in out if f(h) is None]
+    return out
+
+
 def cmd_clients(app: App):
+    """Every host on the site networks, one row per MAC (the merged view),
+    or with --sightings the raw rows: each device that saw each MAC."""
+    a = app.a
+    if not a.sightings:
+        app.refresh(app.be.call("devices"))
+        r = app.be.call("hosts", network=a.network, max_age=a.max_age or 86400, leases=not a.no_leases)
+        hosts = r["hosts"]
+        if a.device:
+            d = app.be.call("device", device=a.device)
+            hosts = [h for h in hosts if (d["name"] or d["mac"]) in h["seen_by"] or h["mac"] == d["mac"]]
+        if a.wifi or a.wired:
+            hosts = [h for h in hosts if h["link"] == ("wifi" if a.wifi else "wired")]
+        if a.online:
+            hosts = [h for h in hosts if h["online"]]
+        if a.unmanaged:
+            hosts = [h for h in hosts if not h["managed"]]
+        hosts = _sort_hosts(hosts, a.sort, a.reverse)
+        if app.out(hosts):
+            return
+        now = time.time()
+
+        def where(h):
+            w = h["where"] or ("via " + ", ".join(h["seen_by"]) if h["seen_by"] else "-")
+            if h["link"] == "wifi":
+                w += " " + " ".join(str(x) for x in (h["ssid"], h["band"],
+                                                     f"{h['signal']} dBm" if h["signal"] is not None else None) if x)
+            return w
+
+        def dhcp(h):
+            t = h["dhcp"] or ("reserved" if h["reserved"] else "-")
+            if h["reserved"] and h["dhcp"] != "fixed":
+                t += f" (res {h['reserved']})"
+            return t
+        table([[h["mac"], h["ip"] or "-", h["name"] or "-", (h["vendor"] or "-")[:24],
+                "untagged" if h["vlan"] == "0" else (h["vlan"] or "-"), where(h), dhcp(h), h["mac_auth"] or "-",
+                ("now" if h["online"] else fmt_ago(h["last_seen"])) if h["last_seen"] else "not seen"]
+               for h in hosts],
+              ["MAC", "IP", "NAME", "VENDOR", "VLAN", "WHERE", "DHCP", "MAC AUTH", "SEEN"])
+        for w in r["warnings"]:
+            app.note(f"warning: {w}")
+        app.note(f"{len(hosts)} host(s); {sum(1 for h in hosts if h['online'])} online")
+        return
     if app.a.device:
         d = app.be.call("device", device=app.a.device)
         app.refresh([d])
     else:
         app.refresh(app.be.call("devices"))
-    rows = app.be.call("clients", device=app.a.device, max_age=app.a.max_age)
+    rows = app.be.call("clients", device=app.a.device, max_age=app.a.max_age or 300)
     if not app.a.all:
         rows = [r for r in rows if not r["uplink"]]
     if app.out(rows):
@@ -1608,10 +1676,23 @@ def build_parser() -> argparse.ArgumentParser:
                    help="seconds to listen (default 12; devices announce themselves every ~10s)")
     add("show", cmd_show, "device details")
     add("ports", cmd_ports, "port status table")
-    p = add("clients", cmd_clients, "MAC addresses learned on switch ports", dev=False)
-    p.add_argument("device", nargs="?", help="MAC, IP, name or unique prefix (default: all)")
-    p.add_argument("-a", "--all", action="store_true", help="include MACs learned on uplink ports")
-    p.add_argument("--max-age", type=int, default=300, help="only clients seen in the last N seconds")
+    p = add("clients", cmd_clients, "every host on the network, managed or not (one row per MAC)", dev=False)
+    p.add_argument("device", nargs="?", help="only hosts this device saw (MAC, IP, name or unique prefix)")
+    p.add_argument("-s", "--sort", default="ip",
+                   help="sort keys, comma-separated: " + ", ".join(HOST_SORT) + " (default ip)")
+    p.add_argument("-r", "--reverse", action="store_true", help="reverse the sort")
+    p.add_argument("-n", "--network", help="only this site network (VLAN id or untagged)")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--wifi", action="store_true", help="only Wi-Fi clients")
+    g.add_argument("--wired", action="store_true", help="only wired hosts on a switch port")
+    p.add_argument("--online", action="store_true", help="only hosts seen in the last 5 minutes")
+    p.add_argument("--unmanaged", action="store_true", help="leave out devices UniCLI manages")
+    p.add_argument("--no-leases", action="store_true", help="do not ask the routers for DHCP leases")
+    p.add_argument("--sightings", action="store_true",
+                   help="the raw list instead: each device that saw each MAC (port, VLAN)")
+    p.add_argument("-a", "--all", action="store_true", help="--sightings: include MACs learned on uplink ports")
+    p.add_argument("--max-age", type=int, help="only hosts seen in the last N seconds "
+                   "(default a day; --sightings: 300)")
     p = add("adopt", cmd_adopt, "adopt devices (MAC, IP, or name)", dev=False)
     p.add_argument("device", nargs="+", help="MAC, IP, name or unique prefix (several allowed)")
     p.add_argument("-t", "--template", help="apply this template once adopted (see 'unicli template')")
