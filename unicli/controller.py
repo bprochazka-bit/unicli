@@ -21,7 +21,7 @@ import threading
 import time
 
 from . import alerts, devcfg, dhcpprobe, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
-from .drivers.base import ACTIONS, Driver
+from .drivers.base import ACTIONS, Driver, PushDriver
 from .errors import APIError
 from .settings import Settings
 from .store import Store
@@ -660,6 +660,189 @@ class Controller:
             self.store.event(None, "topology", f"link {na.label(pa)} - {nb.label(pb)} declared")
         self._topo = (0.0, None)
         return {"a": na.label(pa), "b": nb.label(pb)}
+
+    # -- link probe: where is this host's interface plugged in? ------------------
+    PROBE_RATE = 200          # pings per second
+    PROBE_SIZE = 1000         # ping payload bytes (frame ~1042 bytes)
+    PROBE_WINDOW = 12         # seconds per counter window (UniFi informs every ~10 s)
+
+    def _probe_target(self, iface: str) -> str:
+        try:
+            out = subprocess.run(["ip", "-j", "-4", "route", "show", "default", "dev", iface],
+                                 capture_output=True, text=True, timeout=5).stdout
+            for r in json.loads(out or "[]"):
+                if r.get("gateway"):
+                    return r["gateway"]
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        nets = [a.network for i, a in dhcpprobe.local_interfaces() if i == iface]
+        devs = [d for d in self.store.devices() if d["state"] == "adopted" and d.get("ip")]
+        role = {}
+        for d in devs:
+            drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+            role[d["mac"]] = drv.role(d) if drv else None
+        for want in ("router", None):
+            for d in devs:
+                try:
+                    inside = any(ipaddress.IPv4Address(d["ip"]) in n for n in nets)
+                except ValueError:
+                    inside = False
+                if inside and (want is None or role[d["mac"]] == want):
+                    return d["ip"]
+        raise APIError(f"{iface}: no default gateway and no UniCLI device on its subnet to send to; "
+                       "give one with --target IP")
+
+    def _fresh_counters(self, mac: str, after: float, timeout: float = 25.0):
+        """(timestamp, {port: (rx, tx, kind)}) from status newer than 'after':
+        polled devices are asked now, the others (UniFi) send their next inform."""
+        if after > time.time():
+            time.sleep(after - time.time())   # a reading from before 'after' would not do
+        dev = self.store.get_device(mac)
+        drv = self.drivers.get(dev.get("driver") or drivers.DEFAULT)
+        if isinstance(drv, PushDriver):
+            run_job = getattr(drv, "_job", None)
+            if run_job:
+                threading.Thread(target=run_job, args=(mac, False), daemon=True).start()
+        end = time.time() + timeout
+        while time.time() < end:
+            dev = self.store.get_device(mac)
+            if dev and (dev.get("last_seen") or 0) > after:
+                out = {}
+                for p in drv.ports(dev):
+                    if p.get("rx_packets") is not None and p.get("tx_packets") is not None:
+                        out[p["port"]] = (p["rx_packets"], p["tx_packets"], "packets")
+                    elif p.get("rx_bytes") is not None and p.get("tx_bytes") is not None:
+                        out[p["port"]] = (p["rx_bytes"], p["tx_bytes"], "bytes")
+                return dev["last_seen"], out
+            time.sleep(0.5)
+        return None
+
+    @staticmethod
+    def _iface_counters(iface: str):
+        base = f"/sys/class/net/{iface}/statistics/"
+        try:
+            return time.time(), int(open(base + "rx_packets").read()), int(open(base + "tx_packets").read())
+        except (OSError, ValueError):
+            return None
+
+    def api_link_probe(self, interface: str, target: str | None = None, dry_run: bool = False) -> dict:
+        """Find the switch port this host's interface is cabled to: read every
+        device's port counters, send a burst of pings out of the interface,
+        read them again; the burst shows on every port along its way, and the
+        one that no known link explains is where this host is plugged in."""
+        iface = interface.split(":", 1)[1] if interface.startswith(("controller:", "this:", "host:")) else interface
+        if iface not in {p["name"] for p in topology.host_ports()}:
+            raise APIError(f"{iface!r} is not one of this host's wired interfaces: "
+                           + ", ".join(p["name"] for p in topology.host_ports()))
+        if not self._iface_counters(iface):
+            raise APIError(f"cannot read {iface}'s counters")
+        target = target or self._probe_target(iface)
+        try:
+            ipaddress.IPv4Address(target)
+        except ValueError:
+            raise APIError(f"{target!r} is not an IPv4 address") from None
+        if not shutil.which("ping"):
+            raise APIError("ping is not installed")
+        nodes, topo = self.topology(fresh=True)
+        by_id = {n.id: n for n in nodes}
+        ctl_node = by_id["controller"]
+        my_port = ctl_node.port_from_id(iface)
+        devs = [n.id for n in nodes if n.id != "controller"]
+
+        def windows(start_at: float, results: dict) -> None:
+            def one(mac):
+                a = self._fresh_counters(mac, start_at)
+                b = a and self._fresh_counters(mac, a[0] + self.PROBE_WINDOW - 2)
+                results[mac] = (a, b) if a and b else None
+            threads = [threading.Thread(target=one, args=(m,), daemon=True) for m in devs]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        base: dict = {}
+        h0 = self._iface_counters(iface)
+        windows(time.time(), base)
+        h1 = self._iface_counters(iface)
+        burst: dict = {}
+        proc = subprocess.Popen(["ping", "-I", iface, "-q", "-n", "-i", str(1 / self.PROBE_RATE),
+                                 "-s", str(self.PROBE_SIZE), "-w", "90", target],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            time.sleep(1.5)
+            hb0 = self._iface_counters(iface)
+            windows(time.time(), burst)
+            hb1 = self._iface_counters(iface)
+        finally:
+            proc.terminate()
+            try:
+                _, err = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                err = ""
+        sent = (hb1[2] - hb0[2]) / max(hb1[0] - hb0[0], 0.1) - (h1[2] - h0[2]) / max(h1[0] - h0[0], 0.1)
+        back = (hb1[1] - hb0[1]) / max(hb1[0] - hb0[0], 0.1) - (h1[1] - h0[1]) / max(h1[0] - h0[0], 0.1)
+        if sent < self.PROBE_RATE * 0.3:
+            raise APIError(f"the burst did not leave {iface} ({sent:.0f} packets/s): {(err or '').strip()[:200]}")
+        if back < sent * 0.5:
+            raise APIError(f"{target} answered only {back:.0f} of {sent:.0f} pings/s; try another --target")
+        rate = (sent + back) / 2
+        host_base = ((h1[1] - h0[1]) + (h1[2] - h0[2])) / max(h1[0] - h0[0], 0.1)
+        frame = self.PROBE_SIZE + 46
+
+        linked = set()   # ports a link (not this interface's) explains
+        for lk in topo["links"]:
+            ends = {tuple(lk["a"]), tuple(lk["b"])}
+            if ("controller", my_port) in ends:
+                continue
+            linked |= ends
+        for sg in topo["segments"]:
+            linked.add(tuple(sg["at"]))
+        path, silent = [], []
+        for mac in devs:
+            if not base.get(mac) or not burst.get(mac):
+                silent.append(by_id[mac].name)
+                continue
+            (ta, ca), (tb, cb) = base[mac]
+            (tc, cc), (td, cd) = burst[mac]
+            for port in cd:
+                if port not in ca or port not in cb or port not in cc:
+                    continue
+                kind = cd[port][2]
+                d_base = [(cb[port][k] - ca[port][k]) / max(tb - ta, 0.1) for k in (0, 1)]
+                d_burst = [(cd[port][k] - cc[port][k]) / max(td - tc, 0.1) for k in (0, 1)]
+                if min(d_base + d_burst) < 0:
+                    continue    # a counter reset
+                ex = [(d_burst[k] - d_base[k]) / (frame if kind == "bytes" else 1) for k in (0, 1)]
+                score = min(ex) / rate
+                if score >= 0.5:
+                    path.append({"device": by_id[mac].name, "id": mac, "port": port, "role": by_id[mac].role,
+                                 "label": by_id[mac].label(port), "score": round(score, 2),
+                                 "linked": (mac, port) in linked,
+                                 "other_traffic": round(max(0.0, sum(d_base) / (frame if kind == "bytes" else 1)
+                                                            - host_base), 1)})
+        path.sort(key=lambda x: (x["linked"], -x["score"]))
+        free = [x for x in path if not x["linked"]]
+        out = {"interface": iface, "target": target, "rate": round(rate), "path": path, "silent": sorted(silent),
+               "attach": None, "note": None, "added": None}
+        if len(free) == 1:
+            att = free[0]
+            out["attach"] = att
+            if att["other_traffic"] > max(20.0, host_base * 0.5):
+                out["note"] = (f"the port carries about {att['other_traffic']:.0f} packets/s that aren't this "
+                               "host's: probably an unmanaged switch (or another device) in between")
+            if not dry_run:
+                out["added"] = self.api_link_add("controller", iface, att["id"], str(att["port"]))
+        elif not free:
+            out["note"] = ("the burst crossed no managed port that a known link doesn't explain: " + iface +
+                           " is probably on an unmanaged switch or directly on the device the path starts at"
+                           if path else "the burst showed on no managed port: " + iface +
+                           " does not reach " + target + " through any device UniCLI manages")
+        else:
+            out["note"] = "several unexplained ports carried the burst: " + ", ".join(x["label"] for x in free)
+        self.store.event(None, "topology", f"link probe {iface}: " + (
+            f"{out['attach']['label']}" if out["attach"] else "not placed") + (" (dry run)" if dry_run else ""))
+        return out
 
     def api_link_remove(self, device: str, port) -> dict:
         n = self._topo_node(device)

@@ -2138,6 +2138,85 @@ class TopoMapTest(unittest.TestCase):
         self.assertTrue(any("┌─ igc1 → p24" in r for r in rows.values()))
 
 
+class LinkProbeTest(unittest.TestCase):
+    def test_probe(self):
+        import tempfile
+        from unittest import mock
+        from unicli import controller, topology
+        from unicli.errors import APIError
+        from unicli.settings import Settings
+        from unicli.store import Store
+        tmp = tempfile.mkdtemp()
+        ctl = controller.Controller(Settings(state_dir=tmp), Store(os.path.join(tmp, "s.db")))
+        ctl.PROBE_WINDOW = 0
+
+        def node(i, name, role, ports):
+            return topology.Node(i, name, role, [{"port": p, "up": True, "name": n} for p, n in ports], {}, None,
+                                 None, role == "switch")
+        nodes = [node("controller", "controller", "controller", [(1, "enp1s0"), (2, "enp2s0")]),
+                 node("sw", "core", "switch", [(1, "Port 1"), (4, "Port 4"), (10, "Port 10")]),
+                 node("gw", "gw", "router", [(1, "igc0 (LAN)")])]
+        topo = {"links": [{"a": ["gw", 1], "b": ["sw", 10], "via": "fdb"},
+                          {"a": ["controller", 2], "b": ["sw", 1], "via": "manual"}],   # wrong: re-probed
+                "segments": [], "hosts": {}}
+        ctl.topology = lambda fresh=False: (nodes, topo)
+        clock = {"t": 1000.0, "burst": False}
+        # background per second: port 4 also carries 30 pkt/s of another host's
+        base = {("sw", 4): (60, 50), ("sw", 10): (500, 400), ("sw", 1): (5, 5), ("gw", 1): (400, 500)}
+        path = {("sw", 4), ("sw", 10), ("gw", 1)}
+        counters = {k: [0, 0] for k in base}
+        host = {"rx": 0, "tx": 0}
+
+        def advance(dt):
+            host["rx"] += (20 + (200 if clock["burst"] else 0)) * dt
+            host["tx"] += (20 + (200 if clock["burst"] else 0)) * dt
+            for k, (rx, tx) in base.items():
+                extra = 200 if clock["burst"] and k in path else 0
+                counters[k][0] += (rx + extra) * dt
+                counters[k][1] += (tx + extra) * dt
+            clock["t"] += dt
+
+        def fresh(mac, after, timeout=25.0):
+            advance(10)
+            return clock["t"], {p: (counters[(m, p)][0], counters[(m, p)][1], "packets")
+                                for (m, p) in counters if m == mac}
+        def iface(name):
+            return clock["t"], host["rx"], host["tx"]
+
+        class Ping:
+            def __init__(self, *a, **k):
+                clock["burst"] = True
+
+            def terminate(self):
+                clock["burst"] = False
+
+            def communicate(self, timeout=None):
+                return "", ""
+        ctl._fresh_counters = fresh
+        ctl._iface_counters = iface
+        added = []
+        ctl.api_link_add = lambda a, ap, b, bp: added.append((a, ap, b, bp)) or {"a": f"{a} {ap}", "b": f"{b} {bp}"}
+        with mock.patch.object(topology, "host_ports", return_value=[{"name": "enp1s0"}, {"name": "enp2s0"}]), \
+                mock.patch.object(controller.subprocess, "Popen", Ping), \
+                mock.patch.object(controller.shutil, "which", return_value="/bin/ping"), \
+                mock.patch.object(controller.time, "sleep"):
+            r = ctl.api_link_probe("controller:enp2s0", target="192.168.1.1")
+            self.assertEqual(r["attach"]["label"], "core port 4")
+            self.assertEqual([x["label"] for x in r["path"] if x["linked"]], ["core port 10", "gw igc0"])
+            self.assertNotIn("core port 1", [x["label"] for x in r["path"]])   # the old (wrong) link: no burst
+            self.assertIn("unmanaged switch", r["note"])                        # 60+50 vs this host's 40
+            self.assertEqual(added, [("controller", "enp2s0", "sw", "4")])
+            r = ctl.api_link_probe("enp2s0", target="192.168.1.1", dry_run=True)
+            self.assertIsNone(r["added"])
+            self.assertEqual(len(added), 1)
+            with self.assertRaises(APIError):
+                ctl.api_link_probe("wlan9", target="192.168.1.1")
+            path.clear()                                                         # burst seen nowhere
+            r = ctl.api_link_probe("enp2s0", target="192.168.1.1")
+            self.assertIsNone(r["attach"])
+            self.assertIn("does not reach", r["note"])
+
+
 class CorrelateGapTest(unittest.TestCase):
     def test_gap_is_not_interpolated(self):
         from unicli.topology import correlate

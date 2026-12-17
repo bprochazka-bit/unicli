@@ -422,6 +422,36 @@ def cmd_link(app: App):
         if not app.out(r):
             print(f"link {r['a']} ── {r['b']}")
         return
+    if a.action == "probe":
+        if not a.a:
+            sys.exit("usage: unicli link probe IFACE [--target IP] [--dry-run]   (an interface of this host)")
+        print(f"probing {a.a}: reading port counters, then a burst of pings (takes about a minute)...",
+              file=sys.stderr, flush=True)
+        r = app.be.call("link_probe", interface=a.a, target=a.target, dry_run=a.dry_run)
+        if app.out(r):
+            return
+        print(f"sent ~{r['rate']} pings/s to {r['target']} from {r['interface']}; the burst crossed:")
+        if r["path"]:
+            table([[x["label"], f"{x['score']:.2f}", "known link" if x["linked"] else "unexplained",
+                    "-" if x["linked"] else f"{x['other_traffic']:.0f}/s"] for x in r["path"]],
+                  ["PORT", "MATCH", "", "OTHER TRAFFIC"])
+        else:
+            print("  no managed port")
+        if r["silent"]:
+            print("no fresh counters from: " + ", ".join(r["silent"]))
+        if r["attach"]:
+            print(f"\n{r['interface']} is cabled to {r['attach']['label']}")
+            if r["added"]:
+                print(f"link {r['added']['a']} ── {r['added']['b']} declared")
+            elif a.dry_run:
+                print(f"(dry run; to declare it: unicli link add controller:{r['interface']} "
+                      f"{r['attach']['device']}:{r['attach']['port']})")
+        if r["note"]:
+            sys.stdout.flush()
+            app.note(r["note"])
+        if not r["attach"]:
+            sys.exit(3)
+        return
     d, p = _port_ref(a.a)
     r = app.be.call("link_remove", device=d, port=p)
     if not app.out(r):
@@ -2172,8 +2202,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="map: across (left to right), down (indented, any depth fits), or auto (default: across "
                         "when it fits the width readably)")
     p = add("link", cmd_link, "declare (or remove) a cable the controller cannot find itself", dev=False)
-    p.add_argument("action", choices=["list", "add", "remove"], help="what to do")
-    p.add_argument("a", nargs="?", default="", help="DEVICE:PORT (device 'controller' is this host)")
+    p.add_argument("action", choices=["list", "add", "remove", "probe"], help="what to do; probe IFACE finds the "
+                   "switch port one of this host's interfaces is cabled to (a burst of pings) and declares it")
+    p.add_argument("a", nargs="?", default="", help="DEVICE:PORT (device 'controller' is this host); probe: IFACE")
+    p.add_argument("--target", help="probe: ping this address (default: the interface's gateway, or the router "
+                   "or a UniCLI device on its subnet)")
+    p.add_argument("--dry-run", action="store_true", help="probe: show the port, don't declare the link")
     p.add_argument("b", nargs="?", help="add: the other end, DEVICE:PORT")
 
     p = add("template", cmd_template, "switch templates: one configuration for many switches", dev=False)

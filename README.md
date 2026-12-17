@@ -420,11 +420,28 @@ window. `--layout across|down` picks one; in the TUI `t` cycles auto /
 across / down.
 
 A switch without a readable MAC table (TP-Link Easy Smart) can't show
-which of its ports this host is on: if the map leaves the controller
-apart, find the port by sending a burst (e.g. `ping -i 0.005 -c 6000`
-to the router from that interface) and watching which port's packet
-counters jump, then declare it: `unicli link add controller:enp2s0
-TL-SG1024DE:4`. Links come from (most trusted first):
+which of its ports this host is on. `unicli link probe IFACE` finds it:
+it reads every device's port counters, sends a burst of pings (200/s,
+about 25 s) out of that interface of this host to its gateway (or the
+router or a UniCLI device on its subnet; `--target IP` for another),
+reads the counters again, and lists every port the burst crossed. The
+one that no known link explains is where the interface is cabled; the
+probe declares that link (`--dry-run`: only show it). If that port also
+carries traffic that isn't this host's, it says so: probably an
+unmanaged switch in between. It takes under a minute (UniFi devices
+report counters with each inform, the others are asked).
+
+```sh
+$ unicli link probe enp2s0
+sent ~203 pings/s to 192.168.1.1 from enp2s0; the burst crossed:
+PORT                    MATCH               OTHER TRAFFIC
+TL-SG1024DE port 4      0.97   unexplained  35/s
+OPNsense.internal igc0  1.05   known link   -
+TL-SG1024DE port 10     1.00   known link   -
+
+enp2s0 is cabled to TL-SG1024DE port 4
+link controller enp2s0 ── TL-SG1024DE port 4 declared
+``` Links come from (most trusted first):
 
 | From | How |
 |---|---|
