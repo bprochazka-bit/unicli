@@ -38,6 +38,14 @@ def norm_mac(s: str) -> str | None:
     return ":".join(h[i:i + 2] for i in range(0, 12, 2)).lower()
 
 
+def fmt_secs(t: float) -> str:
+    t = int(t)
+    d, r = divmod(t, 86400)
+    h, r = divmod(r, 3600)
+    m, sec = divmod(r, 60)
+    return f"{d}d{h}h" if d else f"{h}h{m:02d}m" if h else f"{m}m{sec:02d}s"
+
+
 _OUI: dict | None = None
 OUI_FILES = ("/usr/share/ieee-data/oui.csv", "/usr/share/hwdata/oui.txt", "/usr/share/misc/oui.txt")
 
@@ -348,6 +356,7 @@ class Controller:
         dev = self.store.get_device(mac)
         drv = self.driver_for(dev)
         prev = drv.ports(dev) if full else None
+        was_up = self._uptime(drv, dev)
         fields.update(last_seen=now, last_inform=json.dumps(raw))
         if hostname and not dev.get("name"):
             fields["name"] = hostname
@@ -356,11 +365,27 @@ class Controller:
             self.store.event(mac, "online", "device is back online")
         self._online[mac] = True
         dev = self.store.get_device(mac)
+        up = self._uptime(drv, dev)
+        if was_up is not None and up is not None and up + 30 < was_up:
+            # its uptime went back: it restarted, even if too briefly to be seen offline
+            self.store.event(mac, "restarted", f"device restarted (up {fmt_secs(up)}; it had been up "
+                                               f"{fmt_secs(was_up)})")
         if full:
             cur = drv.ports(dev)
             self._port_events(mac, prev, cur)
             self._collect(dev, drv, cur, now)
         return self.store.get_device(mac)
+
+    @staticmethod
+    def _uptime(drv: Driver, dev: dict) -> float | None:
+        """The uptime in the device's last status, in seconds, if known."""
+        if not dev or not dev.get("last_inform"):
+            return None
+        try:
+            v = drv.info(dev).get("uptime")
+            return float(v) if v is not None else None
+        except Exception:   # a status the driver cannot read: no restart detection
+            return None
 
     def on_discovery(self, info: dict, driver: str) -> None:
         """A driver found a device. info: mac, ip, seen, model,

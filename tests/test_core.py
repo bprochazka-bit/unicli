@@ -588,7 +588,8 @@ class DriverTest(unittest.TestCase):
 
             def poll(self, mac):
                 with self.ctl.lock:
-                    raw = {"ports": [[1, True, 1000, True], [2, False, 0, False]], "cfg": self.applied.get(mac)}
+                    raw = {"ports": [[1, True, 1000, True], [2, False, 0, False]], "cfg": self.applied.get(mac),
+                           "uptime": getattr(self, "uptime", 5)}
                     self.ctl.observe(mac, raw, hostname="fake-sw", cfgversion=self.applied.get(mac))
 
             def ports(self, dev):
@@ -597,7 +598,7 @@ class DriverTest(unittest.TestCase):
                         for i, up, sp, poe in self.raw(dev).get("ports", [])]
 
             def info(self, dev):
-                return {"hostname": "fake-sw", "uptime": 5, "cpu": 3}
+                return {"hostname": "fake-sw", "uptime": self.raw(dev).get("uptime", 5), "cpu": 3}
 
             def desired_version(self, dev):
                 text = json.dumps(self.ctl.cfg(dev), sort_keys=True)
@@ -614,6 +615,21 @@ class DriverTest(unittest.TestCase):
         drivers.REGISTRY["fake"] = Fake
         self.addCleanup(drivers.REGISTRY.pop, "fake")
         return Fake
+
+    def test_restart_detected(self):
+        """A device whose uptime went back restarted, even if it was never
+        seen offline."""
+        self.fake_driver()
+        ctl = self.controller(("unifi", "fake"))
+        ctl.drivers["unifi"].discover = lambda timeout: None
+        ctl.api_discover(0.1)
+        ctl.api_adopt(self.MAC)
+        drv = ctl.drivers["fake"]
+        for up in (1000, 1060, 12, 70, 50):   # 50 after 70: jitter, not a restart
+            drv.uptime = up
+            drv.poll(self.MAC)
+        evs = [e for e in ctl.api_events(device=self.MAC) if e["kind"] == "restarted"]
+        self.assertEqual([e["message"] for e in evs], ["device restarted (up 0m12s; it had been up 17m40s)"])
 
     def test_controller_initiated_driver(self):
         from unicli.controller import APIError
