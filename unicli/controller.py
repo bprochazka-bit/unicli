@@ -2716,13 +2716,11 @@ class Controller:
         (and the driver, unless it is the default one).  With a template,
         its configuration is applied as soon as the switch has reported its
         ports."""
-        try:   # adopting it makes it known
-            self.api_alert_ack(mac=self.resolve(device)["mac"], kinds=["new-host"])
-        except APIError:
-            pass
         if template:
             self._template(template)
         r = self._adopt(device, username, password, driver)
+        if r.get("mac"):   # adopting it makes it known (also when adopted by IP, unknown before)
+            self.api_alert_ack(mac=r["mac"], kinds=["new-host"])
         if template:
             with self.lock:
                 pending = self.store.get_setting("pending_templates") or {}

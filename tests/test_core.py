@@ -2510,6 +2510,26 @@ class ExpectDownTest(unittest.TestCase):
         self.assertEqual(sorted(a["kind"] for a in ctl.api_alerts()), ["device-offline", "new-host"])
 
 
+class RouterMacsTest(unittest.TestCase):
+    def test_bridge_macs_are_the_routers(self):
+        import tempfile
+        from unicli import controller
+        from unicli.settings import Settings
+        from unicli.store import Store
+        tmp = tempfile.mkdtemp()
+        ctl = controller.Controller(Settings(state_dir=tmp, drivers=["unifi", "opnsense"]),
+                                    Store(os.path.join(tmp, "s.db")))
+        drv = ctl.drivers["opnsense"]
+        drv.raw = lambda dev: {"interfaces": [
+            {"device": "igc0", "macaddr": "02:00:00:00:fa:10", "is_physical": True},
+            {"device": "ix0", "macaddr": "02:00:00:00:fa:11", "is_physical": True},
+            {"device": "bridge0", "macaddr": "02:00:00:00:fa:12", "is_physical": False},
+            {"device": "lo0", "macaddr": "00:00:00:00:00:00", "is_physical": False}]}
+        m = drv.macs({"mac": "02:00:00:00:fa:01"})
+        self.assertEqual(m, {"02:00:00:00:fa:01": None, "02:00:00:00:fa:10": 1, "02:00:00:00:fa:11": 2,
+                             "02:00:00:00:fa:12": None})
+
+
 class CorrelateGapTest(unittest.TestCase):
     def test_gap_is_not_interpolated(self):
         from unicli.topology import correlate

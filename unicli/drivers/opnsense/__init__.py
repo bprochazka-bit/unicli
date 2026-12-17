@@ -274,6 +274,10 @@ class OPNsenseDriver(PushDriver):
         for i, r in enumerate(self._phys(dev), 1):
             if r.get("macaddr") and r["macaddr"] != "00:00:00:00:00:00":
                 out[_mac(r["macaddr"])] = i
+        for r in self.raw(dev).get("interfaces", []):   # bridges, VLANs, laggs: the router as a whole
+            m = r.get("macaddr")
+            if m and m != "00:00:00:00:00:00" and not r.get("is_physical"):
+                out.setdefault(_mac(m), None)
         return out
 
     def fdb(self, dev: dict) -> dict[int, set[str]] | None:

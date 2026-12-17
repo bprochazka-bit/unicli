@@ -300,7 +300,7 @@ that has not been discovered yet with a driver other than the default one.
 | `opnsense` | OPNsense routers (tested 25.7, 26.7) | REST API; before 26.7, SSH to assign interfaces | router |
 | `omada-eap` | TP-Link Omada access points in standalone mode (tested EAP670, fw 1.0.9) | the web interface's JSON API | access point |
 | `easysmart` | TP-Link Easy Smart switches (TL-SG1024DE, TL-SG108E, ...) | the web interface (HTTP) | switch |
-| `rtlplayground` | Realtek RTL837x switches running the [RTLPlayground](https://github.com/RTLPlayground/firmware) firmware (tested SWTG018AS, 8×2.5G + SFP+) | its JSON API and console commands (HTTP) | switch |
+| `rtlplayground` | Realtek RTL837x switches running the [RTLPlayground](https://github.com/RTLPlayground/firmware) firmware (tested SWTG018AS, 8×2.5G + SFP+, and Binardat 2G06-04210GSM, 4×2.5G + 2×SFP+, flashed from its stock firmware through the loader-mode web upload) | its JSON API and console commands (HTTP) | switch |
 
 **OPNsense.** Create an API key (System > Access > Users, a user with
 rights for Interfaces, VLANs, Firewall, Dnsmasq and Diagnostics) and put
