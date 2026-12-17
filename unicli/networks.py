@@ -184,6 +184,10 @@ def norm_mac(m) -> str | None:
     return ":".join(h[i:i + 2] for i in range(0, 12, 2))
 
 
+def valid_host_name(name: str) -> bool:
+    return bool(_HOST_RE.match(name))
+
+
 def _reservations(vid: int, rs, iface: ipaddress.IPv4Interface) -> list[dict]:
     """Fixed DHCP addresses: {mac, ip, name}; inside the subnet, not the
     router address, one per MAC and per address (in or out of the range)."""

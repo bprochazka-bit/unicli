@@ -1,0 +1,313 @@
+"""Clients tab: every host on the site networks (the merged `unicli clients`
+view), sortable and filterable, with actions on the selected host."""
+
+from __future__ import annotations
+
+import curses
+import threading
+import time
+
+from ..cli import _sort_hosts, fmt_ago
+from .common import C
+from .forms import ENTER, Confirm, Field, Form, Message, info
+from .views import ListView
+
+SORTS = ["ip", "name", "mac", "vendor", "vlan", "where", "dhcp", "seen"]
+LINKS = [None, "wifi", "wired"]
+RELOAD = 15  # seconds between reloads (each asks the routers for their leases)
+
+
+def _vlan(h: dict) -> str:
+    v = h.get("vlan")
+    return "-" if v is None else "untag" if v == "0" else v
+
+
+def _where(h: dict) -> str:
+    w = h.get("where") or ("via " + ", ".join(h["seen_by"]) if h.get("seen_by") else "-")
+    if h.get("link") == "wifi":
+        extra = [h.get("ssid"), h.get("band"), f"{h['signal']}dBm" if h.get("signal") is not None else None]
+        w += " " + " ".join(str(x) for x in extra if x)
+    return w
+
+
+def _dhcp(h: dict) -> str:
+    if h.get("reserved"):
+        return "reserved"
+    return h.get("dhcp") or "-"
+
+
+def matches(h: dict, text: str) -> bool:
+    """Free-text filter over the visible fields (case-insensitive)."""
+    t = text.lower()
+    return any(t in str(h.get(k) or "").lower() for k in ("mac", "ip", "name", "vendor", "where", "ssid",
+                                                         "network", "reserved", "mac_auth"))
+
+
+class HostDetails(Message):
+    """The host's details; d D m M close it and start that action."""
+
+    def __init__(self, view, host, title, lines, width):
+        super().__init__(title, lines, width)
+        self.view, self.host = view, host
+
+    def key(self, ch) -> None:
+        self.closed = True
+        if ch in ("d", "D", "m", "M"):
+            self.view.act(ch, self.host)
+
+
+class ClientsView(ListView):
+    name = "Clients"
+    hints = [("↑↓", "host"), ("⏎", "details"), ("d", "reserve"), ("m", "mac auth"), ("s", "sort"),
+             ("/", "filter")]
+    help = [("↑↓ PgUp PgDn", "select a host"), ("Enter", "details of the host"),
+            ("s / S", "next sort column / reverse the sort"), ("/", "filter by text (empty: all)"),
+            ("o", "toggle: online hosts only"), ("w", "cycle: all / Wi-Fi / wired"),
+            ("u", "toggle: leave out devices UniCLI manages"),
+            ("d", "reserve the host's address on its network's DHCP server"),
+            ("D", "remove the host's DHCP reservation"),
+            ("m", "allow the host by MAC authentication (RADIUS MAC rule), or change its VLAN"),
+            ("M", "remove the host's MAC authentication rule (ends its sessions)"),
+            ("r", "reload now")]
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.hosts: list[dict] = []
+        self.warnings: list[str] = []
+        self.loaded_at = 0.0
+        self.loading = False
+        self.sort, self.reverse = 0, False
+        self.filter, self.online, self.link, self.unmanaged = "", False, 0, False
+
+    # -- data -----------------------------------------------------------
+    def maybe_load(self, force: bool = False) -> None:
+        if self.loading or (not force and time.time() - self.loaded_at < RELOAD):
+            return
+        self.loading = True
+
+        def work():
+            try:
+                r = self.app.call("hosts")
+                self.hosts, self.warnings = r["hosts"], r.get("warnings") or []
+            except Exception as e:  # noqa: BLE001
+                self.app.say(f"clients: {e}", C.err)
+            finally:
+                self.loaded_at = time.time()
+                self.loading = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def rows(self) -> list[dict]:
+        hs = self.hosts
+        if self.online:
+            hs = [h for h in hs if h.get("online")]
+        if LINKS[self.link]:
+            hs = [h for h in hs if h.get("link") == LINKS[self.link]]
+        if self.unmanaged:
+            hs = [h for h in hs if not h.get("managed")]
+        if self.filter:
+            hs = [h for h in hs if matches(h, self.filter)]
+        return _sort_hosts(hs, SORTS[self.sort], self.reverse)
+
+    def count(self) -> int:
+        return len(self.rows())
+
+    def current(self) -> dict | None:
+        rs = self.rows()
+        return rs[min(self.sel, len(rs) - 1)] if rs else None
+
+    # -- keys -----------------------------------------------------------
+    def key(self, ch) -> bool:
+        if self.move(ch):
+            return True
+        h = self.current()
+        if ch == "s":
+            self.sort = (self.sort + 1) % len(SORTS)
+            self.app.say(f"sorted by {SORTS[self.sort]}", C.dim)
+        elif ch == "S":
+            self.reverse = not self.reverse
+        elif ch == "o":
+            self.online, self.sel = not self.online, 0
+        elif ch == "w":
+            self.link, self.sel = (self.link + 1) % len(LINKS), 0
+        elif ch == "u":
+            self.unmanaged, self.sel = not self.unmanaged, 0
+        elif ch == "/":
+            self.form_filter()
+        elif ch == "r":
+            self.maybe_load(force=True)
+            self.app.say("reloading clients…", C.dim)
+        elif h is None:
+            return ch in ENTER or ch in ("d", "D", "m", "M")
+        elif ch in ENTER:
+            self.details(h)
+        elif ch in ("d", "D", "m", "M"):
+            self.act(ch, h)
+        else:
+            return False
+        return True
+
+    def act(self, ch, h: dict) -> None:
+        {"d": self.form_reserve, "D": self.confirm_unreserve, "m": self.form_mac_auth,
+         "M": self.confirm_no_mac_auth}[ch](h)
+
+    def _done(self, text: str) -> None:
+        self.app.say(text, C.ok)
+        self.maybe_load(force=True)
+        self.app.poller.wake.set()
+
+    def form_filter(self) -> None:
+        def submit(v):
+            self.filter, self.sel = v["text"].strip(), 0
+            return None
+        self.app.overlay = Form("filter clients", [
+            Field("text", "contains", self.filter, help="MAC, IP, name, vendor, where, SSID or network"),
+        ], submit, width=60, submit_label="filter")
+
+    def details(self, h: dict) -> None:
+        rows = [("MAC", h["mac"] + ("  (random)" if h.get("random") else "")), ("IP", h.get("ip")),
+                ("name", h.get("name")), ("vendor", h.get("vendor")),
+                ("network", f"{_vlan(h)} {h.get('network') or ''}".strip()), ("where", _where(h)),
+                ("DHCP", _dhcp(h) + (f", expires {time.strftime('%Y-%m-%d %H:%M', time.localtime(h['expire']))}"
+                                     if h.get("expire") else "")),
+                ("reserved", h.get("reserved")), ("MAC auth", h.get("mac_auth")),
+                ("managed", h.get("managed")), ("first seen", fmt_ago(h.get("first_seen")) if h.get("first_seen")
+                                                else None),
+                ("last seen", fmt_ago(h.get("last_seen")) if h.get("last_seen") else None),
+                ("seen by", ", ".join(h.get("seen_by") or []))]
+        lines = [(f"{k:<11} {v}", C.text) for k, v in rows if v not in (None, "", "-")]
+        lines += [("", 0), ("d reserve · D unreserve · m MAC auth · M remove MAC auth", C.dim)]
+        self.app.overlay = HostDetails(self, h, h.get("name") or h["mac"], lines, width=72)
+
+    def form_reserve(self, h: dict) -> None:
+        def submit(v):
+            try:
+                r = self.app.call("host_reserve", mac=h["mac"], ip=v["ip"].strip() or None,
+                                  name=v["name"].strip(), network=v["network"].strip() or None)
+            except Exception as e:  # noqa: BLE001
+                return str(e)
+            label = "untagged" if r["network"] == "0" else f"VLAN {r['network']}"
+            self._done(f"{r['mac']}: {r['ip']} reserved on {label}; the router applies it shortly")
+            return None
+        name = h.get("name") or ""
+        self.app.overlay = Form(f"reserve an address for {h['mac']}", [
+            info(f"{name or 'unnamed host'} · now {h.get('ip') or 'no address'} on {_vlan(h)}"),
+            Field("ip", "address", h.get("reserved") or h.get("ip") or "", help="inside the network's subnet"),
+            Field("name", "host name", name, help="letters, digits, - _ . (others become -)"),
+            Field("network", "network", "" if h.get("vlan") is None else ("untagged" if h["vlan"] == "0"
+                                                                           else h["vlan"]),
+                  help="VLAN id or untagged; empty: the host's"),
+            info("The router of that network serves the address from its next lease."),
+        ], submit, width=66, submit_label="reserve")
+
+    def confirm_unreserve(self, h: dict) -> None:
+        if not h.get("reserved"):
+            self.app.say(f"{h['mac']} has no DHCP reservation", C.warn)
+            return
+
+        def yes():
+            try:
+                self.app.call("host_unreserve", mac=h["mac"])
+            except Exception as e:  # noqa: BLE001
+                return str(e)
+            self._done(f"{h['mac']}: reservation removed")
+            return None
+        self.app.overlay = Confirm("remove reservation",
+                                   [f"Remove the reservation of {h['reserved']} for {h.get('name') or h['mac']}?",
+                                    "The host keeps its address until its lease runs out."], yes)
+
+    def form_mac_auth(self, h: dict) -> None:
+        cur = h.get("mac_auth")
+
+        def submit(v):
+            vlan = v["vlan"].strip()
+            try:
+                r = self.app.call("host_mac_auth", mac=h["mac"], name=v["name"].strip(),
+                                  vlan=None if vlan in ("", "none") else vlan)
+            except Exception as e:  # noqa: BLE001
+                return str(e)
+            self._done(f"{r['mac']}: " + ("allowed by MAC authentication" if r["added"] else "MAC authentication changed")
+                       + (f", VLAN {r['vlan']}" if r.get("vlan") else ""))
+            return None
+        vlan = cur.split()[1] if cur and cur.startswith("vlan ") else ""
+        self.app.overlay = Form(f"MAC authentication for {h['mac']}", [
+            info("currently: " + (f"allowed ({cur})" if cur else "not allowed")),
+            Field("name", "name", h.get("name") or "", help="shown in RADIUS events"),
+            Field("vlan", "VLAN", vlan, help="the VLAN RADIUS assigns; empty: the port's or SSID's own"),
+            info("Used by switch ports in mac_based mode and SSIDs with MAC authentication."),
+            info("A VLAN change ends the host's current session so it gets the new one."),
+        ], submit, width=66, submit_label="allow" if not cur else "save")
+
+    def confirm_no_mac_auth(self, h: dict) -> None:
+        if not h.get("mac_auth"):
+            self.app.say(f"{h['mac']} has no MAC authentication rule", C.warn)
+            return
+
+        def yes():
+            try:
+                self.app.call("host_mac_auth_remove", mac=h["mac"])
+            except Exception as e:  # noqa: BLE001
+                return str(e)
+            self._done(f"{h['mac']}: removed from MAC authentication")
+            return None
+        self.app.overlay = Confirm("remove MAC authentication",
+                                   [f"Stop allowing {h.get('name') or h['mac']} by MAC authentication?",
+                                    "If it is connected now, its session is ended (see Events)."], yes, danger=True,
+                                   yes_label="remove")
+
+    # -- drawing --------------------------------------------------------
+    def draw(self, y: int, h: int, w: int) -> None:
+        self.maybe_load()
+        rows = self.rows()
+        flt = [f"sort {SORTS[self.sort]}{' ↓' if self.reverse else ''}"]
+        if self.online:
+            flt.append("online")
+        if LINKS[self.link]:
+            flt.append(LINKS[self.link])
+        if self.unmanaged:
+            flt.append("unmanaged")
+        if self.filter:
+            flt.append(f"/{self.filter}")
+        status = "loading…" if not self.loaded_at else f"{len(rows)} of {len(self.hosts)} hosts"
+        x = self.s.put(y, 2, status, C.text)
+        x = self.s.put(y, x + 2, " · ".join(flt), C.dim)
+        if self.warnings:
+            self.s.put(y, x + 2, "⚠ " + self.warnings[0], C.warn, maxw=max(0, w - x - 4))
+        wide = w >= 150  # the vendor column only when WHERE keeps ~30 columns
+        cols = [("MAC", 17), ("IP", 15), ("NAME", 20)] + ([("VENDOR", 16)] if wide else []) + [
+            ("VLAN", 5), ("DHCP", 8), ("AUTH", 7), ("SEEN", 8)]
+        fixed = sum(n for _, n in cols) + len(cols) + 2
+        where_w = max(10, w - fixed - 1)
+        hdr = "  " + " ".join(f"{c:<{n}}" for c, n in cols[:3]) + " "
+        hdr += " ".join(f"{c:<{n}}" for c, n in cols[3:]) + " " + "WHERE"
+        self.s.put(y + 1, 0, hdr.ljust(w), C.dim | curses.A_UNDERLINE)
+        if not rows:
+            self.s.put(y + 3, 4, "no hosts match" if self.hosts else ("loading…" if not self.loaded_at else
+                                                                     "no hosts seen yet"), C.dim)
+            return
+        n = h - 3
+        self.sel = min(self.sel, len(rows) - 1)
+        top = max(0, min(self.sel - n // 2, len(rows) - n))
+        now = time.time()
+        for i, hst in enumerate(rows[top:top + n]):
+            ry = y + 2 + i
+            sel = top + i == self.sel
+            if sel:
+                self.s.put(ry, 0, " " * w, C.sel)
+            base = C.sel if sel else C.text
+            dim = C.sel if sel else C.dim
+            self.s.put(ry, 0, "●" if hst.get("online") else " ", base if sel else C.ok)
+            seen = hst.get("last_seen")
+            vals = [(hst["mac"], dim if hst.get("random") else base), (hst.get("ip") or "-", base),
+                    ((hst.get("managed") and "◆ " or "") + (hst.get("name") or "-"),
+                     (C.sel if sel else C.accent) if hst.get("managed") else base)]
+            if wide:
+                vals.append((hst.get("vendor") or "-", dim))
+            vals += [(_vlan(hst), base), (_dhcp(hst), base),
+                     ("vlan " + hst["mac_auth"].split()[1] if (hst.get("mac_auth") or "").startswith("vlan ")
+                      else hst.get("mac_auth") or "-", base),
+                     (fmt_ago(seen) if seen and now - seen >= 300 else ("now" if seen else "-"), dim)]
+            cx = 2
+            for (text, attr), (_, width) in zip(vals, cols):
+                self.s.put(ry, cx, str(text)[:width], attr)
+                cx += width + 1
+            self.s.put(ry, cx, _where(hst), dim, maxw=where_w)

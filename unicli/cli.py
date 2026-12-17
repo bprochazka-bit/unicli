@@ -895,10 +895,60 @@ def _sort_hosts(hosts: list[dict], keys: str, reverse: bool) -> list[dict]:
     return out
 
 
+CLIENT_ACTIONS = ("reserve", "unreserve", "mac-auth", "no-mac-auth")
+
+
+def _client_action(app: App) -> None:
+    """unicli clients reserve|unreserve|mac-auth|no-mac-auth MAC ..."""
+    a = app.a
+    act, args = a.device, a.rest
+    usage = {"reserve": "reserve MAC [IP] [--name NAME] [-n VLAN|untagged]", "unreserve": "unreserve MAC",
+             "mac-auth": "mac-auth MAC [--vlan N|none] [--name NAME]", "no-mac-auth": "no-mac-auth MAC"}[act]
+    if not args or len(args) > (2 if act == "reserve" else 1):
+        sys.exit(f"usage: unicli clients {usage}")
+    since = time.time() - 1
+    if act == "reserve":
+        try:
+            r = app.be.call("host_reserve", mac=args[0], ip=args[1] if len(args) > 1 else None,
+                            name=a.host_name, network=a.network)
+        except APIError as e:
+            if "name a site network" in str(e):
+                raise APIError(f"{e} with -n VLAN|untagged") from None
+            raise
+        label = "untagged" if r["network"] == "0" else f"VLAN {r['network']}"
+        if not app.out(r):
+            print(f"{r['mac']}: {r['ip']} reserved on {label}" + (f" as {r['name']}" if r["name"] else ""))
+        _site_converge(app, f"DHCP of {label}")
+    elif act == "unreserve":
+        r = app.be.call("host_unreserve", mac=args[0])
+        if not app.out(r):
+            print(f"{r['mac']}: reservation removed from "
+                  + ", ".join("untagged" if k == "0" else f"VLAN {k}" for k in r["networks"]))
+        _site_converge(app, "DHCP")
+    elif act == "mac-auth":
+        kw = {"mac": args[0], "name": a.host_name}
+        if a.host_vlan is not None:
+            kw["vlan"] = None if a.host_vlan == "none" else a.host_vlan
+        r = app.be.call("host_mac_auth", **kw)
+        if not app.out(r):
+            print(f"{r['mac']}" + (f" ({r['name']})" if r.get("name") else "") + ": "
+                  + ("allowed by MAC authentication, " if r["added"] else "MAC authentication changed, ")
+                  + (f"VLAN {r['vlan']}" if r.get("vlan") else "the port's or SSID's own VLAN"))
+    else:
+        r = app.be.call("host_mac_auth_remove", mac=args[0])
+        if not app.out(r):
+            print(f"{r['mac']}: removed from MAC authentication")
+    _session_notes(app, since)
+
+
 def cmd_clients(app: App):
     """Every host on the site networks, one row per MAC (the merged view),
     or with --sightings the raw rows: each device that saw each MAC."""
     a = app.a
+    if a.device in CLIENT_ACTIONS:
+        return _client_action(app)
+    if a.rest:
+        sys.exit(f"unicli clients: unexpected {' '.join(a.rest)!r} (actions: {', '.join(CLIENT_ACTIONS)})")
     if not a.sightings:
         app.refresh(app.be.call("devices"))
         r = app.be.call("hosts", network=a.network, max_age=a.max_age or 86400, leases=not a.no_leases)
@@ -1735,7 +1785,12 @@ def build_parser() -> argparse.ArgumentParser:
     add("show", cmd_show, "device details")
     add("ports", cmd_ports, "port status table")
     p = add("clients", cmd_clients, "every host on the network, managed or not (one row per MAC)", dev=False)
-    p.add_argument("device", nargs="?", help="only hosts this device saw (MAC, IP, name or unique prefix)")
+    p.add_argument("device", nargs="?", help="only hosts this device saw (MAC, IP, name or unique prefix); "
+                   "or an action: reserve MAC [IP], unreserve MAC, mac-auth MAC, no-mac-auth MAC")
+    p.add_argument("rest", nargs="*", metavar="ARG", help="the action's MAC (and for reserve an address)")
+    p.add_argument("--name", dest="host_name", help="reserve / mac-auth: a name (default: the host's)")
+    p.add_argument("--vlan", dest="host_vlan", help="mac-auth: the VLAN RADIUS assigns, or 'none' (the port's or "
+                   "SSID's own; the default)")
     p.add_argument("-s", "--sort", default="ip",
                    help="sort keys, comma-separated: " + ", ".join(HOST_SORT) + " (default ip)")
     p.add_argument("-r", "--reverse", action="store_true", help="reverse the sort")

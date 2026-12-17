@@ -227,7 +227,7 @@ mirror and 802.1X roles), details and connected clients for the selected
 port, and recent events.
 
 Everything the CLI can change can also be done from the TUI. It is
-organised in tabs (Tab / Shift-Tab, or F1-F9):
+organised in tabs (Tab / Shift-Tab, or F1-F10):
 
 | Tab | Shows | Does |
 |---|---|---|
@@ -240,6 +240,7 @@ organised in tabs (Tab / Shift-Tab, or F1-F9):
 | Events | the full event log | `a` toggles this device / all devices |
 | Site | every site VLAN and each router, switch and access point's part of it | read-only; change site VLANs with `unicli site` |
 | Templates | the switch templates and what each one sets | Enter applies the template to the selected switch after showing what would change; `s` saves the selected switch as a template; `e` edits the description and name pattern; `x` deletes |
+| Clients | every host on the site networks, as `unicli clients` (reloaded every 15 s) | `s` / `S` sort column / reverse, `/` filter, `o` online only, `w` all / Wi-Fi / wired, `u` unmanaged only; Enter shows a host's details; `d` reserves its address, `D` removes the reservation, `m` allows it by MAC authentication (or changes its VLAN), `M` removes that |
 
 VLANs, Switch and Security are switch settings: with a router or an access
 point selected they point to the Site tab instead.
@@ -668,8 +669,24 @@ unicli --json clients --unmanaged        # leave out UniCLI's own devices; JSON 
 unicli clients usw                       # hosts one device saw
 ```
 
-Hosts without a value for a sort key come last, also with `-r`. The MACs
-it shows are what `unicli dhcp reserve` and `unicli radius mac add` take.
+Hosts without a value for a sort key come last, also with `-r`.
+
+Actions on one host, by MAC; UniCLI looks the rest up in the same view:
+
+```sh
+unicli clients reserve 02:00:00:00:fa:01            # its current address, on its network, named after it
+unicli clients reserve 02:00:00:00:fa:01 192.168.1.50 --name printer -n untagged
+unicli clients unreserve 02:00:00:00:fa:01          # from whichever network has it
+unicli clients mac-auth 02:00:00:00:fa:01 [--vlan 20|none] [--name NAME]   # RADIUS MAC rule
+unicli clients no-mac-auth 02:00:00:00:fa:01        # also ends its sessions
+```
+
+`reserve` uses the DHCP reservations of the site networks (as `unicli dhcp
+reserve`), so the router serving that network gets it; the address must be
+in the network's subnet and not reserved for another MAC, and the name is
+made a valid host name. `mac-auth` adds or changes the host's entry in the
+built-in RADIUS server's MAC list (as `unicli radius mac`), named after the
+host; changing its VLAN ends its current sessions so it gets the new one.
 
 #### DHCP
 

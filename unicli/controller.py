@@ -1714,6 +1714,85 @@ class Controller:
             out.append({k: v for k, v in h.items() if not k.startswith("_")})
         return {"hosts": out, "warnings": warnings}
 
+    # -- actions on one host of the clients view ---------------------------
+    def host(self, mac: str) -> dict:
+        """One host of api_hosts by MAC (seen in the last 30 days, or known
+        only from a lease, reservation or RADIUS MAC rule)."""
+        m = networks.norm_mac(mac)
+        if not m:
+            raise APIError(f"{mac!r} is not a MAC address")
+        h = next((x for x in self.api_hosts(max_age=30 * 86400)["hosts"] if x["mac"] == m), None)
+        return h or {"mac": m, "ip": None, "name": None, "vlan": None, "network": None,
+                     "reserved": None, "mac_auth": None}
+
+    @staticmethod
+    def _host_name(h: dict) -> str:
+        """The host's name as a DHCP host name ('' when it is not one)."""
+        n = re.sub(r"[^A-Za-z0-9_.-]+", "-", (h.get("name") or "").strip()).strip("-.")[:63]
+        return n if n and networks.valid_host_name(n) else ""
+
+    def api_host_reserve(self, mac: str, ip: str | None = None, name: str | None = None,
+                         network=None) -> dict:
+        """Reserve a host's address on the DHCP server of its network: by
+        default the address and network it has now and its name."""
+        h = self.host(mac)
+        key = str(networks.parse_vid(network)) if network not in (None, "") else h["vlan"]
+        nets = self.networks()
+        if key is None or key not in nets:
+            where = "on no known network" if key is None else f"on {networks.label(key)}, not a site network"
+            raise APIError(f"{h['mac']} is {where}; name a site network")
+        ip = ip or h["ip"]
+        if not ip:
+            raise APIError(f"{h['mac']} has no known address; give one")
+        try:
+            if ipaddress.IPv4Address(ip) not in ipaddress.IPv4Interface(nets[key]["subnet"]).network:
+                raise APIError(f"{ip} is not in {networks.label(key)} ({nets[key]['subnet']}); give an address "
+                               f"in it or the network")
+        except (ValueError, KeyError, TypeError):
+            if not nets[key].get("subnet"):
+                raise APIError(f"{networks.label(key)} has no subnet, so no DHCP reservations") from None
+            raise APIError(f"{ip!r} is not an IPv4 address") from None
+        taken = next((r for r in nets[key].get("reservations") or [] if r["ip"] == ip and r["mac"] != h["mac"]),
+                     None)
+        if taken:
+            raise APIError(f"{ip} is already reserved for {taken['mac']}"
+                           + (f" ({taken['name']})" if taken.get("name") else ""))
+        name = self._host_name({"name": name}) if name is not None else self._host_name(h)
+        r = self.api_dhcp_reserve(key, h["mac"], ip, name)
+        return {**r, "mac": h["mac"], "ip": ip, "name": name, "network": key}
+
+    def api_host_unreserve(self, mac: str) -> dict:
+        """Remove a host's reservations, on whichever networks it has one."""
+        m = networks.norm_mac(mac)
+        if not m:
+            raise APIError(f"{mac!r} is not a MAC address")
+        keys = [k for k, n in self.networks().items() if any(r["mac"] == m for r in n.get("reservations") or [])]
+        if not keys:
+            raise APIError(f"{m} has no DHCP reservation")
+        r = {}
+        for k in keys:
+            r = self.api_dhcp_unreserve(k, m)
+        return {**r, "mac": m, "networks": keys}
+
+    def api_host_mac_auth(self, mac: str, vlan=_KEEP, name: str | None = None) -> dict:
+        """Let a host in by MAC authentication (switch ports in mac_based
+        mode, SSIDs with MAC authentication): add or change its RADIUS MAC
+        rule, named after the host unless a name is given."""
+        h = self.host(mac)
+        exists = h["mac"] in (self.store.get_setting("radius_macs") or {})
+        if name is None and not exists:
+            name = re.sub(r"[^\w .@+-]+", "", h.get("name") or "").strip()[:64] or None
+        kw = {} if name is None else {"name": name or None}
+        r = self.api_radius_mac_set(h["mac"], vlan=vlan, **kw)
+        return {"mac": h["mac"], **r[h["mac"]], "added": not exists}
+
+    def api_host_mac_auth_remove(self, mac: str) -> dict:
+        m = networks.norm_mac(mac)
+        if not m:
+            raise APIError(f"{mac!r} is not a MAC address")
+        self.api_radius_mac_remove(m)
+        return {"mac": m}
+
     def api_discover(self, timeout: float = 4.0) -> list[dict]:
         start = time.time()
         threads = [threading.Thread(target=d.discover, args=(timeout,), daemon=True) for d in self.drivers.values()]

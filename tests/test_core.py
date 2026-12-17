@@ -351,6 +351,77 @@ class TuiEditorTest(unittest.TestCase):
         self.assertFalse(t.is_alive(), "Enter on a device deadlocked the TUI")
         self.assertEqual(ui.m.mac, "02:00:00:00:fa:01")
 
+    def test_clients_view(self):
+        import threading
+        from types import SimpleNamespace
+        from unicli.tui.clients import ClientsView, HostDetails
+        from unicli.tui.forms import Confirm, Form
+        calls = []
+        hosts = [
+            {"mac": "02:00:00:00:fa:02", "ip": "192.168.1.20", "name": "printer", "vendor": "Acme", "vlan": "0",
+             "network": "lan", "link": "wired", "where": "sw port 3", "online": True, "managed": None,
+             "reserved": "192.168.1.20", "mac_auth": None, "dhcp": "fixed", "last_seen": time.time(),
+             "seen_by": ["sw"], "random": False, "ssid": None, "band": None, "signal": None},
+            {"mac": "02:00:00:00:fa:01", "ip": "192.168.1.9", "name": "phone", "vendor": None, "vlan": "0",
+             "network": "lan", "link": "wifi", "where": "ap", "online": False, "managed": None,
+             "reserved": None, "mac_auth": "vlan 20", "dhcp": "dynamic", "last_seen": time.time() - 9000,
+             "seen_by": ["ap"], "random": True, "ssid": "home", "band": "5g", "signal": -60}]
+
+        class App:
+            overlay = None
+            said = ""
+            poller = SimpleNamespace(wake=threading.Event())
+
+            def call(self, method, **p):
+                calls.append((method, p))
+                if method == "host_reserve":
+                    return {"mac": p["mac"], "ip": p["ip"], "network": "0", "name": p["name"]}
+                if method == "host_mac_auth":
+                    return {"mac": p["mac"], "name": p["name"], "vlan": p["vlan"], "added": True}
+                return {}
+
+            def say(self, text, attr=0, sticky=False):
+                self.said = text
+        app = App()
+        v = ClientsView(app)
+        v.hosts, v.loaded_at = hosts, time.time()
+        self.assertEqual([h["name"] for h in v.rows()], ["phone", "printer"])  # by IP
+        v.key("s")                                                              # by name
+        self.assertEqual([h["name"] for h in v.rows()], ["phone", "printer"])
+        v.key("S")
+        self.assertEqual([h["name"] for h in v.rows()], ["printer", "phone"])
+        v.key("o")                                                              # online only
+        self.assertEqual([h["name"] for h in v.rows()], ["printer"])
+        v.key("o")
+        v.key("w")                                                              # Wi-Fi only
+        self.assertEqual([h["name"] for h in v.rows()], ["phone"])
+        v.key("w"), v.key("w")
+        v.filter = "acme"
+        self.assertEqual([h["name"] for h in v.rows()], ["printer"])
+        v.filter = ""
+        v.sel = 1                                                               # phone (reversed name sort)
+        v.key(10)
+        self.assertIsInstance(app.overlay, HostDetails)
+        app.overlay.key("d")                                                    # from the details: reserve
+        self.assertIsInstance(app.overlay, Form)
+        app.overlay.values["ip"] = "192.168.1.50"
+        self.assertIsNone(app.overlay.submit_fn(app.overlay.values))
+        acts = lambda: [c for c in calls if c[0] != "hosts"]  # noqa: E731 -- each action also reloads
+        self.assertEqual(acts()[-1], ("host_reserve", {"mac": "02:00:00:00:fa:01", "ip": "192.168.1.50",
+                                                      "name": "phone", "network": "untagged"}))
+        v.key("D")                                                              # phone has no reservation
+        self.assertIn("no DHCP reservation", app.said)
+        app.overlay = None
+        v.key("m")
+        self.assertEqual(app.overlay.values["vlan"], "20")                      # its current VLAN
+        app.overlay.values["vlan"] = ""
+        app.overlay.submit_fn(app.overlay.values)
+        self.assertEqual(acts()[-1][1]["vlan"], None)
+        v.key("M")
+        self.assertIsInstance(app.overlay, Confirm)
+        app.overlay.key("y")
+        self.assertEqual(acts()[-1], ("host_mac_auth_remove", {"mac": "02:00:00:00:fa:01"}))
+
     def test_templates_view(self):
         from unicli.tui.forms import Confirm, Form
         from unicli.tui.templates import TemplatesView
@@ -1325,6 +1396,38 @@ class SiteNetworkTest(unittest.TestCase):
         rev = [h["ip"] for h in _sort_hosts(rows, "ip", True)]
         self.assertEqual(rev, have[::-1] + [None] * (len(ips) - len(have)))
         self.assertEqual([h["mac"] for h in _sort_hosts(rows, "vlan,signal", False)][0], "02:00:00:00:fa:11")
+        # actions on a host, by MAC: reserve its address, MAC authentication
+        from unicli.controller import APIError
+        r = ctl.api_host_reserve("02:00:00:00:FA:31")                 # its current address and network
+        self.assertEqual((r["ip"], r["network"], r["name"]), ("10.20.0.31", "20", ""))
+        self.assertIn({"mac": "02:00:00:00:fa:31", "ip": "10.20.0.31", "name": ""},
+                      ctl.networks()["20"]["reservations"])
+        with self.assertRaisesRegex(APIError, "no known address"):
+            ctl.api_host_reserve("06:00:00:00:fa:12")
+        r = ctl.api_host_reserve("06:00:00:00:fa:12", "10.20.0.40")   # named after the host
+        self.assertEqual(r["name"], "phone")
+        with self.assertRaisesRegex(APIError, "already reserved for 02:00:00:00:fa:21"):
+            ctl.api_host_reserve("02:00:00:00:fa:13", "10.20.0.21")
+        with self.assertRaisesRegex(APIError, "not in VLAN 20"):
+            ctl.api_host_reserve("02:00:00:00:fa:13", "192.168.1.9")
+        with self.assertRaisesRegex(APIError, "on no known network"):
+            ctl.api_host_reserve("02:00:00:00:fa:99", "10.20.0.50")
+        ctl.api_host_reserve("02:00:00:00:fa:99", "10.20.0.50", name="a b!", network=20)  # name made a host name
+        self.assertIn({"mac": "02:00:00:00:fa:99", "ip": "10.20.0.50", "name": "a-b"},
+                      ctl.networks()["20"]["reservations"])
+        self.assertEqual(ctl.api_host_unreserve("02:00:00:00:fa:31")["networks"], ["20"])
+        self.assertNotIn("02:00:00:00:fa:31", [x["mac"] for x in ctl.networks()["20"]["reservations"]])
+        with self.assertRaises(APIError):
+            ctl.api_host_unreserve("02:00:00:00:fa:31")
+        r = ctl.api_host_mac_auth("06:00:00:00:fa:12")
+        self.assertEqual((r["name"], r["vlan"], r["added"]), ("phone", None, True))
+        r = ctl.api_host_mac_auth("06:00:00:00:fa:12", vlan=20)        # changed: the name stays
+        self.assertEqual((r["name"], r["vlan"], r["added"]), ("phone", 20, False))
+        ctl.api_host_mac_auth_remove("06:00:00:00:fa:12")
+        self.assertNotIn("06:00:00:00:fa:12", ctl.api_radius_mac_list())
+        from unicli import cli
+        a = cli.build_parser().parse_args(["clients", "reserve", "02:00:00:00:fa:12", "10.20.0.40", "--name", "x"])
+        self.assertEqual((a.device, a.rest, a.host_name), ("reserve", ["02:00:00:00:fa:12", "10.20.0.40"], "x"))
 
     def test_dhcp_takeover(self):
         """The router's own range and fixed addresses on the LAN become
