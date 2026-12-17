@@ -223,7 +223,53 @@ class Controller:
         if action != "status":
             for a in aps:
                 self.drivers["unifi"].changed(a["mac"])
-        return {"enabled": bool(m.get("enabled")), "essid": m.get("essid"), "aps": aps}
+        cands = self.drivers["unifi"].mesh_candidates() if "unifi" in self.drivers and m.get("enabled") else []
+        return {"enabled": bool(m.get("enabled")), "essid": m.get("essid"), "aps": aps, "candidates": cands}
+
+    # how long a parent offers the mesh to a factory-default AP (firmware)
+    MESH_OFFER_SECS = 300
+
+    def api_mesh_adopt(self, device: str, via: str = "auto") -> dict:
+        """Let a factory-default UniFi access point with no wired uplink join
+        the mesh: the parent(s) put the mesh SSID, key and this controller's
+        address, for that AP only, into their backhaul beacons for five
+        minutes. The AP then joins and informs, and can be adopted as usual.
+        device: its MAC (the serial number on its label); via: the parent,
+        or "auto": every meshing AP that hears it (else every meshing AP)."""
+        mac = re.sub(r"[^0-9a-f]", "", str(device).lower())
+        if len(mac) != 12:
+            raise APIError(f"{device}: give the access point's MAC address (its serial number)")
+        mac = ":".join(mac[i:i + 2] for i in range(0, 12, 2))
+        if not self.mesh():
+            raise APIError("the wireless mesh is off: unicli mesh on")
+        drv = self.drivers["unifi"]
+        known = self.store.get_device(mac)
+        if known and known["state"] == "adopted":
+            raise APIError(f"{known['name'] or mac} is already adopted")
+        meshing = []
+        for d in self.store.devices():
+            if (d["state"] == "adopted" and d.get("driver", "unifi") in (None, "", "unifi") and drv.is_ap(d)
+                    and drv.mesh_state(d)["takes_part"]):
+                meshing.append(d)
+        if via != "auto":
+            p = self.resolve(via)
+            if p["mac"] not in {d["mac"] for d in meshing}:
+                raise APIError(f"{via}: not a UniFi access point taking part in the mesh")
+            parents = [p]
+        else:
+            heard = next((c["heard_by"] for c in drv.mesh_candidates() if c["mac"] == mac), [])
+            hm = {h["mac"] for h in heard}
+            parents = [d for d in meshing if d["mac"] in hm] or meshing
+        if not parents:
+            raise APIError("no UniFi access point takes part in the mesh")
+        for p in parents:
+            self.store.add_command(p["mac"], {"action": "mesh_offer", "mac": mac})
+            drv.changed(p["mac"])
+        with self.lock:
+            self.cond.notify_all()
+        names = [p["name"] or p["mac"] for p in parents]
+        self.store.event(mac, "mesh_offer", "mesh offered over the air via " + ", ".join(names))
+        return {"mac": mac, "via": names, "seconds": self.MESH_OFFER_SECS}
 
     def radius_profiles(self) -> dict:
         """RADIUS server profiles (see unicli/radius.py), with secrets; with

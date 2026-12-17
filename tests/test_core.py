@@ -1945,6 +1945,46 @@ class UniFiAPTest(unittest.TestCase):
         self.assertEqual((st["uplink"], st["parent"]), ("wireless", pname))
         self.assertIsNone(self.drv.wireless_uplink(self.store.get_device(parent)))   # wired
 
+    def test_mesh_adopt(self):
+        """Factory-default APs heard in meshing APs' scans are listed, and an
+        over-the-air offer goes to the parents that hear one, MAC as 12 hex
+        digits (mesh-monitor's format)."""
+        from unicli.controller import APIError
+        parent, other = self.MAC, "ac:8b:a9:00:00:78"
+        with self.assertRaises(APIError):
+            self.ctl.api_mesh_adopt("02:00:00:00:fa:01")          # mesh off
+        self.ctl.api_mesh("on")
+        p = self.payload()
+        p["radio_table"] = [dict(r) for r in p.get("radio_table") or [{}]]
+        p["radio_table"][0]["scan_table"] = [
+            {"serialno": "0200000000FA01", "is_default": True, "is_vport": True, "is_meshv3": True,
+             "model_display": "U6-Pro", "signal": -40},                       # bad serial: ignored
+            {"serialno": "020000FA0101", "is_default": True, "is_vport": True, "is_meshv3": True,
+             "model_display": "U6-Pro", "signal": -40},
+            {"serialno": "020000FA0102", "is_default": False, "is_vport": True, "is_meshv3": True}]
+        self.store.upsert_device(parent, state="adopted", model="UAP6MP", last_inform=json.dumps(p))
+        self.store.upsert_device(other, state="adopted", model="UAP6MP", last_inform=json.dumps(self.payload()))
+        c = self.ctl.api_mesh()["candidates"]
+        self.assertEqual([(x["mac"], x["model"], [h["mac"] for h in x["heard_by"]]) for x in c],
+                         [("02:00:00:fa:01:01", "U6-Pro", [parent])])
+        with self.assertRaises(APIError):
+            self.ctl.api_mesh_adopt("not-a-mac")
+        with self.assertRaises(APIError):
+            self.ctl.api_mesh_adopt(other)                           # adopted already
+        r = self.ctl.api_mesh_adopt("020000FA0101")
+        self.assertEqual((r["mac"], r["seconds"]), ("02:00:00:fa:01:01", 300))
+        q = self.store.pending_commands(parent)
+        self.assertEqual(self.drv.message(json.loads(q[-1]["payload"])),
+                         {"_type": "cmd", "cmd": "set-meshv3-payload", "mac": "020000fa0101"})
+        self.assertEqual(self.store.pending_commands(other), [])     # does not hear it
+        self.ctl.api_mesh_adopt("02:00:00:fa:01:02")                 # heard by none: every meshing AP
+        self.assertEqual(len(self.store.pending_commands(other)), 1)
+        self.ctl.api_mesh_adopt("02-00-00-fa-01-03", via=other)
+        self.assertEqual(json.loads(self.store.pending_commands(other)[-1]["payload"])["mac"], "02:00:00:fa:01:03")
+        self.ctl.api_set_config(other, {**self.ctl.cfg(self.store.get_device(other)), "mesh": False})
+        with self.assertRaises(APIError):
+            self.ctl.api_mesh_adopt("02:00:00:fa:01:03", via=other)   # not meshing
+
     def test_render(self):
         from unicli.drivers.unifi import apcfg
         radios = apcfg.radios_of({"radio_table": self.RADIOS}, self.base)

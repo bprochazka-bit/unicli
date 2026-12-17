@@ -506,6 +506,7 @@ unicli mesh on      # site-wide; the backhaul SSID and key are made once
 unicli mesh         # each access point: taking part, wired or wireless (via which AP)
 unicli config set ap-hall mesh=false   # leave one out
 unicli mesh pin ap-attic ap-hall       # preferred parent ('auto' to clear)
+unicli mesh adopt ac:8b:a9:12:34:56    # adopt a factory-default AP over the air
 unicli mesh off
 ```
 
@@ -524,13 +525,19 @@ Network uses.
   is gone.
 - `unicli topology` shows mesh links, and the VLAN path check of `unicli
   site` runs through the parent.
+- A factory-default access point with no cable (only power) can be adopted
+  over the air. `unicli mesh` lists the ones the meshing access points
+  hear. `unicli mesh adopt MAC [PARENT]` has the parents (by default, those
+  that hear it) put the mesh SSID, key and this controller's address, for
+  that access point only, in their backhaul beacons for 5 minutes (renewed
+  while it waits). The access point joins, informs, and is adopted. This
+  takes a few minutes: 4.5 and 6.5 minutes in tests.
 
 Tested with two U6-Pros (6.6.73), the child's switch port shut: it came
 back over the other within about 90 s (3 ms away), its VLAN 20 SSID reached
 the VLAN 20 network behind the parent's cable, and with a pin it joined
-the preferred parent's network block. Not supported: adopting a
-factory-default access point over the air. It must be adopted on a cable
-first (UniFi's over-the-air handshake did not complete in tests).
+the preferred parent's network block. A factory-reset U6-Pro with its port
+shut was adopted over the air through the other one.
 
 ### Site networks
 
@@ -960,8 +967,8 @@ disassembling `mcad`/`ubntconf` (MIPS16):
 * Tested on USW-Lite-8-PoE and U6-Pro (clients: RTL8821CE and MT7921AU).
   UniFi APs get WPA2/WPA3 personal and enterprise SSIDs (RADIUS, with
   RADIUS-assigned VLANs; tested with FreeRADIUS and PEAP/MSCHAPv2), VLANs,
-  channel, width and power, client isolation. There is no captive portal,
-  band steering or mesh. The built-in RADIUS server (FreeRADIUS 3.2) does
+  channel, width and power, client isolation. There is no captive portal or
+  band steering. The built-in RADIUS server (FreeRADIUS 3.2) does
   PEAP/TTLS with MSCHAPv2, EAP-TLS with its own client certificates, and
   MAC authentication for switch ports and SSIDs.
   UniFi gateways are not supported.

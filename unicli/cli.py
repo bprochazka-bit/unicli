@@ -991,7 +991,46 @@ def cmd_serve(app: App):
                                                 if sn is True and r["serves"] else ""))
 
 
+MESH_ADOPT_WAIT = 15 * 60
+
+
+def _mesh_adopt(app: App):
+    if len(app.a.args) not in (1, 2):
+        sys.exit("usage: unicli mesh adopt MAC [PARENT]")
+    r = app.be.call("mesh_adopt", device=app.a.args[0], via=app.a.args[1] if len(app.a.args) == 2 else "auto")
+    if app.a.no_wait and not app.ondemand:
+        if not app.out(r):
+            print(f"{r['mac']}: mesh offered via {', '.join(r['via'])} for {r['seconds'] // 60} min; "
+                  "adopt it with 'unicli adopt' once it informs")
+        return
+    # The AP may take a few minutes after reading the offer to join (6.6.73:
+    # 4.5 and 6.5 min seen), and may first hear it late: renew the offer
+    # until it informs, for up to MESH_ADOPT_WAIT.
+    app.note(f"{r['mac']}: mesh offered via {', '.join(r['via'])}; waiting for it to join and inform "
+             f"(up to {MESH_ADOPT_WAIT // 60} min)...")
+    start = offered = time.time()
+    end = start + MESH_ADOPT_WAIT
+    while time.time() < end:
+        d = next((x for x in app.be.call("devices") if x["mac"] == r["mac"]), None)
+        if d and d.get("online") and d["state"] in ("pending", "adopted"):
+            break
+        if time.time() - offered > r["seconds"] - 15:
+            app.be.call("mesh_adopt", device=r["mac"], via=app.a.args[1] if len(app.a.args) == 2 else "auto")
+            offered = time.time()
+        time.sleep(5)
+    else:
+        sys.exit(f"unicli: {r['mac']} did not join the mesh: check that it is factory-default, powered, "
+                 "and within reach of the parent (unicli mesh status lists the ones heard)")
+    if d["state"] == "adopted":
+        print(f"{r['mac']}: already adopted")
+        return
+    app.a.device, app.a.username, app.a.password, app.a.driver, app.a.template = [r["mac"]], None, None, None, None
+    cmd_adopt(app)
+
+
 def cmd_mesh(app: App):
+    if app.a.action == "adopt":
+        return _mesh_adopt(app)
     if app.a.action == "pin":
         if len(app.a.args) != 2:
             sys.exit("usage: unicli mesh pin ACCESS-POINT PARENT|auto")
@@ -1007,6 +1046,12 @@ def cmd_mesh(app: App):
             a["uplink"] + (f" via {a.get('parent') or a.get('parent_bssid')}" if a["uplink"] == "wireless" else ""),
             a.get("pinned") or "auto"]
            for a in r["aps"]], ["ACCESS POINT", "MESH", "UPLINK", "PREFERRED PARENT"])
+    if r.get("candidates"):
+        print("\nfactory-default access points heard over the air (unicli mesh adopt MAC):")
+        table([[c["mac"], c.get("model") or "?",
+                ", ".join(f"{h['name'] or h['mac']} ({h['signal']} dBm)" if h.get("signal") is not None
+                          else (h["name"] or h["mac"]) for h in c["heard_by"])]
+               for c in r["candidates"]], ["MAC", "MODEL", "HEARD BY"])
 
 
 def cmd_login(app: App):
@@ -1462,9 +1507,10 @@ def build_parser() -> argparse.ArgumentParser:
     add("login", cmd_login, "show a device's own login, as UniCLI keeps it")
     p = add("serve", cmd_serve, "which site networks an access point broadcasts (new ones: none)")
     p.add_argument("networks", nargs="?", help="'all', 'none' or VLAN ids, e.g. 0,20 (0 or 'untagged': untagged)")
-    p = add("mesh", cmd_mesh, "UniFi wireless mesh (status, on, off, pin AP PARENT|auto)", dev=False)
-    p.add_argument("action", nargs="?", default="status", choices=("status", "on", "off", "pin"))
-    p.add_argument("args", nargs="*", help="pin: the access point and its preferred parent (or 'auto')")
+    p = add("mesh", cmd_mesh, "UniFi wireless mesh (status, on, off, pin AP PARENT|auto, adopt MAC [PARENT])", dev=False)
+    p.add_argument("action", nargs="?", default="status", choices=("status", "on", "off", "pin", "adopt"))
+    p.add_argument("args", nargs="*", help="pin: the access point and its preferred parent (or 'auto'); "
+                   "adopt: a factory-default access point's MAC and optionally the parent to offer it")
     p = add("omada-mode", cmd_omada_mode, "run an Omada AP in controller or standalone mode")
     p.add_argument("eap_mode", metavar="mode", choices=("controller", "standalone"))
     p.add_argument("--yes", action="store_true", help="confirm: the AP's own settings are reset")

@@ -291,7 +291,6 @@ class UniFiDriver(Driver):
         """The site's key for UniFi's AP-to-AP protocol (made once)."""
         key = self.ctl.store.get_setting("unifi_peer_key")
         if not key:
-            import secrets
             key = secrets.token_hex(16)
             self.ctl.store.set_setting("unifi_peer_key", key)
         return key
@@ -353,6 +352,34 @@ class UniFiDriver(Driver):
                 pd = self.store.get_device(pm)
                 out["parent"] = pd["name"] or pm
         return out
+
+    def mesh_candidates(self) -> list[dict]:
+        """Factory-default UniFi access points without a wired uplink that
+        meshing access points hear (their radio scans flag them default,
+        isolated, meshv3): these can be adopted over the air."""
+        known = {d["mac"] for d in self.store.devices() if d["state"] == "adopted"}
+        out: dict[str, dict] = {}
+        for d in self.store.devices():
+            if d["state"] != "adopted" or d.get("driver", "unifi") not in (None, "", "unifi") or not self.is_ap(d):
+                continue
+            for r in self.raw(d).get("radio_table") or []:
+                for e in r.get("scan_table") or []:
+                    if not (e.get("is_default") and e.get("is_vport") and e.get("is_meshv3")):
+                        continue
+                    ser = str(e.get("serialno") or "").lower()
+                    if not re.fullmatch(r"[0-9a-f]{12}", ser):
+                        continue
+                    mac = ":".join(ser[i:i + 2] for i in range(0, 12, 2))
+                    if mac in known:
+                        continue
+                    c = out.setdefault(mac, {"mac": mac, "model": e.get("model_display") or e.get("model"),
+                                             "heard_by": {}})
+                    sig = e.get("signal")
+                    prev = c["heard_by"].get(d["mac"])
+                    if prev is None or (sig is not None and (prev["signal"] is None or sig > prev["signal"])):
+                        c["heard_by"][d["mac"]] = {"mac": d["mac"], "name": d["name"], "signal": sig}
+        return [{**c, "heard_by": sorted(c["heard_by"].values(), key=lambda h: -(h["signal"] or -999))}
+                for c in out.values()]
 
     def wireless_uplink(self, dev: dict) -> str | None:
         if not self.is_ap(dev):
@@ -473,6 +500,10 @@ class UniFiDriver(Driver):
             return {"_type": "upgrade", **{k: cmd[k] for k in ("url", "md5sum", "sha256sum") if cmd.get(k)}}
         if a == "reset":
             return {"_type": "setdefault"}
+        if a == "mesh_offer":
+            # mcad writes "mac" as is to /var/run/meshv3_peer, and
+            # mesh-monitor reads it as 12 hex digits (no separators)
+            return {"_type": "cmd", "cmd": "set-meshv3-payload", "mac": cmd["mac"].replace(":", "").lower()}
         raise ValueError(f"unknown command {a}")
 
     def kick(self, dev: dict) -> bool:
