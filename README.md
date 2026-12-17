@@ -350,8 +350,18 @@ and the switch's startup configuration holds no password; `unicli show`
 says `login API key (signed requests)`. Switches already adopted move to a
 key at the next poll after their firmware is upgraded. If the switch loses
 its key (factory reset by its button, `apikey off` on its console), UniCLI
-logs in with a password again and gives it a new key; a key UniCLI does not
-know is reported, not overwritten. A signed firmware upgrade takes about
+logs in with a password again, gives it a new key and applies its
+configuration again; a key UniCLI does not know is reported, not
+overwritten. The button: held 4 to 10 s it restarts the switch, over 10 s it
+restores the factory configuration, which puts the switch at
+192.168.10.247. UniCLI looks for a switch that stopped answering at the
+addresses this host's ARP table and DHCP leases have for its MAC, so it
+finds it there if this host can reach that subnet (for example
+`ip addr add 192.168.10.1/24 dev LAB-NIC` for the duration); it then moves
+the switch back to its configured management address. Otherwise
+`unicli adopt ADDRESS --driver rtlplayground` with the address it is at:
+for a switch UniCLI already has, nothing is imported and UniCLI's
+configuration is applied again. A signed firmware upgrade takes about
 three minutes, as the switch hashes the image while writing it. With older
 firmware the password becomes the site's device password. UniCLI sets the
 hostname, management address and VLAN, VLANs, PVIDs, port names, enable

@@ -2799,6 +2799,8 @@ class FakeRTLPSwitch:
             self.pw = w[1]
         elif w[:2] == ["ip", "dhcp"]:
             self.dhcp = True
+            if getattr(self, "dhcp_ip", None):   # its DHCP address (default: it keeps the one it has)
+                self.ip = self.dhcp_ip
         elif w[0] == "ip":
             self.dhcp, self.ip = False, w[1]
         elif w[0] in ("gw", "netmask", "ntp", "syslog", "dns"):
@@ -2910,13 +2912,18 @@ class FakeRTLPClient:
         return bool(self.epoch if self.key else self.cookie)
 
     def auth_info(self):
+        from unicli.drivers.rtlplayground.client import RTLPError
+        if getattr(self.sw, "track_ip", False) and self.host != self.sw.ip:
+            raise RTLPError(f"{self.host}: timed out")
         if not self.sw.signed:
             return None
         return {"epoch": "00", "counter": "00000000", "key": bool(self.sw.apikey),
                 "password": self.sw.password_login}
 
     def login(self):
-        from unicli.drivers.rtlplayground.client import AuthError
+        from unicli.drivers.rtlplayground.client import AuthError, RTLPError
+        if getattr(self.sw, "track_ip", False) and self.host != self.sw.ip:
+            raise RTLPError(f"{self.host}: timed out")
         if self.key:
             if not self.sw.apikey:
                 raise AuthError("the switch has no API key")
@@ -2927,7 +2934,9 @@ class FakeRTLPClient:
         self.cookie = "1"
 
     def _check(self):
-        from unicli.drivers.rtlplayground.client import AuthError
+        from unicli.drivers.rtlplayground.client import AuthError, RTLPError
+        if getattr(self.sw, "track_ip", False) and self.host != self.sw.ip:
+            raise RTLPError(f"{self.host}: timed out")
         if not self.logged_in:  # as the real client: logs in first
             self.login()
         if self.key:
@@ -3131,6 +3140,58 @@ class RTLPlaygroundKeyTest(RTLPlaygroundTest):
         with self.assertRaisesRegex(self.APIError, "refuses UniCLI's API key"):
             self.drv._read(self.dev())
         self.assertEqual(self.sw.apikey, "ab" * 32)
+
+    def test_factory_reset_by_button(self):
+        """Held >10 s: factory configuration, no key, factory password, at
+        192.168.10.247.  UniCLI finds it by this host's ARP table, logs in
+        with the factory password, gives it a new key and applies its
+        configuration again, which moves it back to DHCP."""
+        from unittest import mock
+        self.ctl.api_set_vlan(self.mac, 20, "iot")
+        self.ctl.api_set_port(self.mac, 3, {"name": "printer", "native_vlan": 20, "tagged": "none"})
+        self.drv._job(self.mac, True)
+        self.assertTrue(self.ctl.api_device(self.mac)["in_sync"])
+        old = self.dev()["authkey"]
+        fresh = FakeRTLPSwitch(signed=True)
+        fresh.clients, fresh.track_ip = self.sw.clients, True
+        fresh.dhcp, fresh.ip, fresh.dhcp_ip = False, "192.168.10.247", "10.0.0.40"
+        self.sw.__dict__.update(fresh.__dict__)
+        self.drv._clients.clear()
+        self.drv._find_ips = lambda mac: ["192.168.10.247", "10.0.0.40"] if mac == self.mac else []
+        with mock.patch("unicli.drivers.rtlplayground.time.sleep"):
+            self.drv._job(self.mac, False)     # poll: found, logged in, new key
+            self.assertEqual(self.dev()["ip"], "192.168.10.247")
+            new = self.dev()["authkey"]
+            self.assertTrue(new and new != old)
+            self.assertFalse(self.ctl.api_device(self.mac)["in_sync"])
+            self.drv._job(self.mac, True)      # apply: configuration back, DHCP again
+        self.assertEqual((self.sw.pvid[3], self.sw.ports[3]["name"], 20 in self.sw.vlans), (20, "printer", True))
+        self.assertEqual((self.sw.dhcp, self.dev()["ip"]), (True, "10.0.0.40"))
+        self.assertEqual(self.sw.apikey, new)
+        self.assertTrue(self.ctl.api_device(self.mac)["in_sync"])
+        kinds = [e["message"] for e in self.ctl.api_events(device=self.mac)]
+        self.assertTrue(any("found at 192.168.10.247 (its factory address" in m for m in kinds))
+        self.assertTrue(any("lost its API key" in m for m in kinds))
+
+    def test_readopt_keeps_configuration(self):
+        """unicli adopt NEW-IP for a switch UniCLI already has (it could not
+        find it): nothing is imported; UniCLI's configuration goes back."""
+        from unittest import mock
+        self.ctl.api_set_port(self.mac, 3, {"name": "printer"})
+        self.drv._job(self.mac, True)
+        fresh = FakeRTLPSwitch(signed=True)
+        fresh.clients, fresh.track_ip = self.sw.clients, True
+        fresh.dhcp, fresh.ip, fresh.dhcp_ip = False, "192.168.10.247", "10.0.0.41"
+        self.sw.__dict__.update(fresh.__dict__)
+        self.drv._clients.clear()
+        self.drv._find_ips = lambda mac: ["10.0.0.41"]
+        with mock.patch("unicli.drivers.rtlplayground.time.sleep"):
+            r = self.ctl.api_adopt("192.168.10.247", driver="rtlplayground")
+            self.drv._job(self.mac, True)
+        self.assertIn("found again", r["note"])
+        self.assertEqual(self.ctl.cfg(self.dev())["ports"]["3"]["name"], "printer")
+        self.assertEqual((self.sw.ports[3]["name"], self.dev()["ip"]), ("printer", "10.0.0.41"))
+        self.assertTrue(self.ctl.api_device(self.mac)["in_sync"])
 
     def test_upgrade_to_signed_firmware(self):
         # adopted with old firmware, then upgraded: the next poll moves it to a key

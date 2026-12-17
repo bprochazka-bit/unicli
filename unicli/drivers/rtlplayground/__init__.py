@@ -50,6 +50,7 @@ from ...errors import APIError
 from ..base import PushDriver, port_status
 from .client import AuthError, RTLPError, RTLPlayground
 
+FACTORY_IP = "192.168.10.247"   # config.txt of the firmware
 FACTORY_PASSWORD = "1234"
 IMAGE_SIZE = 524288
 # frame size limits: the firmware's default (and maximum), and UniCLI's
@@ -152,10 +153,12 @@ class RTLPlaygroundDriver(PushDriver):
             if info and info.get("key"):
                 raise APIError(f"{dev['ip']}: the switch refuses UniCLI's API key (was it replaced?)")
             # reset by its button, or "apikey off" by hand: in with a password,
-            # and the next poll gives it a key again
+            # the next poll gives it a key again, and the configuration is
+            # applied again (a factory reset loses it; applying is a no-op if not)
             with self.ctl.lock:
-                self.store.upsert_device(dev["mac"], authkey=None)
-                self.store.event(dev["mac"], "login", "the switch has lost its API key; logging in with a password")
+                self.store.upsert_device(dev["mac"], authkey=None, cfgversion=None)
+                self.store.event(dev["mac"], "login", "the switch has lost its API key (factory reset?); logging "
+                                                      "in with a password; its configuration will be applied again")
             dev = {**dev, "authkey": None}
         for pw in self._passwords(dev):
             if pw == c.password and not c.key:
@@ -198,29 +201,30 @@ class RTLPlaygroundDriver(PushDriver):
     def port_numbers(raw: dict) -> list[int]:
         return sorted(int(p["port"]) for p in raw.get("ports", []))
 
-    def _find_ip(self, mac: str) -> str | None:
-        """Where a switch went (DHCP gave it a new address): the controller's
-        DHCP leases, then this host's ARP table."""
-        cands = []
-        try:
-            with open(os.path.join(self.s.state_dir, "dnsmasq.leases")) as f:
-                for ln in f:
-                    w = ln.split()
-                    if len(w) >= 3 and w[1].lower() == mac:
-                        cands.append((int(w[0]) if w[0].isdigit() else 0, w[2]))
-        except OSError:
-            pass
-        if cands:
-            return max(cands)[1]
+    def _find_ips(self, mac: str) -> list[str]:
+        """Where a switch may have gone (DHCP gave it a new address, or a
+        factory reset put it back at 192.168.10.247): addresses this host's
+        ARP table has the MAC at (answered recently) first, then the
+        controller's DHCP leases, newest first."""
+        arp = []
         try:
             with open("/proc/net/arp") as f:
                 for ln in f.readlines()[1:]:
                     w = ln.split()
                     if len(w) >= 4 and w[3].lower() == mac and w[2] != "0x0":
-                        return w[0]
+                        arp.append(w[0])
         except OSError:
             pass
-        return None
+        leases = []
+        try:
+            with open(os.path.join(self.s.state_dir, "dnsmasq.leases")) as f:
+                for ln in f:
+                    w = ln.split()
+                    if len(w) >= 3 and w[1].lower() == mac:
+                        leases.append((int(w[0]) if w[0].isdigit() else 0, w[2]))
+        except OSError:
+            pass
+        return list(dict.fromkeys(arp + [ip for _, ip in sorted(leases, reverse=True)]))
 
     def _read(self, dev: dict) -> tuple[RTLPlayground, dict]:
         c = self._login(dev)
@@ -270,20 +274,30 @@ class RTLPlaygroundDriver(PushDriver):
         except RTLPError as e:
             if isinstance(e, AuthError):
                 raise
-            ip = self._find_ip(dev["mac"])
-            if not ip or ip == dev["ip"]:
+            found = None
+            for ip in self._find_ips(dev["mac"]):
+                if ip == dev["ip"]:
+                    continue
+                try:
+                    c, raw = self._read({**dev, "ip": ip})
+                except RTLPError:
+                    continue
+                if str(raw["info"].get("mac_address", "")).lower() == dev["mac"]:
+                    found = ip
+                    break
+            if not found:
                 raise
-            dev = {**dev, "ip": ip}
-            c, raw = self._read(dev)
+            dev = {**dev, "ip": found}
             with self.ctl.lock:
-                self.store.event(dev["mac"], "network", f"found at {ip}")
+                self.store.event(dev["mac"], "network", f"found at {found}" + (
+                    " (its factory address: reset?)" if found == FACTORY_IP else ""))
         inf = raw["info"]
         if inf.get("mac_address", "").lower() != dev["mac"]:
             raise APIError(f"{dev['ip']} is now another device ({inf.get('mac_address')})")
         if not c.key:
             try:
                 if self._secure(dev, c).key:
-                    dev = self.store.get_device(dev["mac"])
+                    dev = {**self.store.get_device(dev["mac"]), "ip": dev["ip"]}
             except (RTLPError, APIError) as e:
                 with self.ctl.lock:
                     self.store.event(dev["mac"], "login", f"could not give the switch an API key: {e}")
@@ -814,22 +828,23 @@ class RTLPlaygroundDriver(PushDriver):
         deadline = time.time() + 90
         while time.time() < deadline:
             time.sleep(5)
-            ip = target or self._find_ip(mac)
-            if not ip:
+            for ip in [target] if target else self._find_ips(mac):
+                probe = self.connect(ip, c.password, c.key.hex() if c.key else None)
+                try:
+                    inf = probe.get("/information.json")
+                except RTLPError:
+                    continue
+                if inf.get("mac_address", "").lower() == mac and \
+                        (net["mode"] == "static" or inf.get("ip_source") == "dhcp"):
+                    break
+            else:
                 continue
-            probe = self.connect(ip, c.password, c.key.hex() if c.key else None)
-            try:
-                inf = probe.get("/information.json")
-            except RTLPError:
-                continue
-            if inf.get("mac_address", "").lower() == mac and \
-                    (net["mode"] == "static" or inf.get("ip_source") == "dhcp"):
-                with self.ctl.lock:
-                    self.store.upsert_device(mac, ip=ip)
-                    self.store.event(mac, "network", f"now at {ip}")
-                    self.ctl.cond.notify_all()
-                self._quiet_until.pop(mac, None)
-                return
+            with self.ctl.lock:
+                self.store.upsert_device(mac, ip=ip)
+                self.store.event(mac, "network", f"now at {ip}")
+                self.ctl.cond.notify_all()
+            self._quiet_until.pop(mac, None)
+            return
         raise APIError("the switch did not answer at its new address within 90 s")
 
     # ------------------------------------------------------------------
@@ -865,7 +880,30 @@ class RTLPlaygroundDriver(PushDriver):
         with self.ctl.lock:
             cur = self.store.get_device(mac)
             if cur and cur["state"] == "adopted":
-                raise APIError(f"{mac} is already adopted")
+                if (cur.get("driver") or "") != self.name:
+                    raise APIError(f"{mac} is already adopted")
+                # the same switch at another address (a factory reset, or moved by
+                # hand): keep UniCLI's configuration and apply it again
+                self.store.upsert_device(mac, ip=host, adopt_pass=c.password, authkey=None, cfgversion=None,
+                                         provision_error=None, last_inform=json.dumps(raw), last_seen=time.time(),
+                                         version=inf.get("sw_ver"))
+                self.store.event(mac, "adopted", f"found again at {host}; UniCLI's configuration will be applied")
+                readopt = True
+            else:
+                readopt = False
+        if readopt:
+            self._clients[mac] = ((host, c.password, None), c)
+            dev = self.store.get_device(mac)
+            try:
+                c = self._secure(dev, c)
+            except (RTLPError, APIError) as e:
+                with self.ctl.lock:
+                    self.store.event(mac, "login", f"could not give the switch an API key: {e}")
+            self.changed(mac)
+            return {"mac": mac, "note": "already adopted: found again at this address; UniCLI's configuration "
+                                        "is applied again (nothing imported)"}
+        with self.ctl.lock:
+            cur = self.store.get_device(mac)
             self.store.upsert_device(mac, driver=self.name, state="adopted", ip=host, adopted_at=time.time(),
                                      model=model, model_display=model, version=inf.get("sw_ver"),
                                      name=inf.get("hostname") or model, adopt_user="", adopt_pass=c.password,
