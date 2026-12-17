@@ -234,7 +234,9 @@ class SwitchView(ListView):
              self.app.toggle_locate, "action"),
             ("Re-send configuration", "force a full provision", self.act_provision, "action"),
             ("Reboot", "restart the switch (a few minutes)", self.act_reboot, "action"),
-            ("Upgrade firmware", f"running {d.get('version') or '?'}", self.form_upgrade, "action"),
+            ("Upgrade firmware", f"running {d.get('version') or '?'}" + (
+                f" · {self.app.firmware[d['mac']]['latest']} available"
+                if self.app.firmware.get(d["mac"], {}).get("available") else ""), self.form_upgrade, "action"),
             ("SSH login", "show the login pushed to devices", self.act_ssh, "action"),
             ("Forget", "factory-reset the switch and remove it", self.act_forget, "danger"),
         ]
@@ -466,11 +468,17 @@ class SwitchView(ListView):
                 "Expect several minutes without traffic."],
                 lambda: self.app.command("upgrade", "upgrade", follow=False, **params), danger=True)
             return None
+        fw = self.app.firmware.get(d["mac"], {})
+        new = fw if fw.get("available") and fw.get("url") else {}
         self.app.overlay = Form("Upgrade firmware", [
-            Field("kind", "source", "file", "choice", [("file", "local file (served by the controller)"),
-                                                       ("url", "URL the switch can reach")]),
-            Field("source", "path / URL", ""),
-            Field("sha256", "SHA-256 (optional)", "", help="checked before sending (file) or by the switch (URL)"),
+            *([info(f"{new['latest']} is out (from the last firmware check): its download URL and SHA-256 are "
+                    "filled in. The device must reach the internet; otherwise download it here and pick the file.")]
+              if new else []),
+            Field("kind", "source", "url" if new else "file", "choice",
+                  [("file", "local file (served by the controller)"), ("url", "URL the switch can reach")]),
+            Field("source", "path / URL", new.get("url") or ""),
+            Field("sha256", "SHA-256 (optional)", new.get("sha256") or "",
+                  help="checked before sending (file) or by the switch (URL)"),
         ], submit, width=72, submit_label="next")
 
 
@@ -798,7 +806,10 @@ class DevicesView(ListView):
             state = d["state"] + ("" if d.get("in_sync") in (None, True) else "*")
             self.s.put(ry, 4, f"{d['mac']:<17}  {(d.get('name') or '')[:18]:<18} "
                               f"{(d.get('model_display') or d.get('model') or '')[:15]:<15} "
-                              f"{(d.get('ip') or '-'):<15} {(d.get('version') or '-')[:13]:<13} ", base)
+                              f"{(d.get('ip') or '-'):<15} {(d.get('version') or '-')[:12]:<13} ", base)
+            fw = self.app.firmware.get(d["mac"], {})
+            if fw.get("available"):   # newer firmware is out (unicli firmware)
+                self.s.put(ry, 4 + 17 + 2 + 19 + 16 + 16 + 12, "↑", base if sel else C.warn | curses.A_BOLD)
             sa = base if sel else (C.ok if d["state"] == "adopted" else C.warn)
             x = self.s.put(ry, 4 + 17 + 2 + 19 + 16 + 16 + 14, f"{state:<9} ", sa)
             if d.get("online"):
@@ -811,7 +822,9 @@ class DevicesView(ListView):
         ny = y + min(len(devs), h - 3) + 2
         if ny < y + h:
             msg = ("scanning..." if self.scanning else
-                   "▶ = the device the other tabs show.  Enter manages an adopted device or adopts a new one.")
+                   "▶ = the device the other tabs show.  Enter manages an adopted device or adopts a new one."
+                   + ("  ↑ = newer firmware is out (Switch tab: Upgrade firmware)"
+                      if any(f.get("available") for f in self.app.firmware.values()) else ""))
             self.s.put(ny, 4, msg, C.dim, maxw=w - 6)
 
 

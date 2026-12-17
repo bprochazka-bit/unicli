@@ -46,6 +46,7 @@ class TUI:
         self.tab = self.device_tabs if on_device else 0   # unicli tui DEVICE: start on its ports
         self.open_alerts = 0
         self._alerts_at = 0.0
+        self.firmware: dict[str, dict] = {}   # mac -> the last firmware check's row (unicli firmware)
 
     @property
     def view(self):
@@ -68,6 +69,10 @@ class TUI:
                 self.open_alerts = len(self.call("alerts"))
             except Exception:  # noqa: BLE001 -- an older service: no badge
                 self.open_alerts = 0
+            try:
+                self.firmware = {r["mac"]: r for r in self.call("firmware_status").get("devices", [])}
+            except Exception:  # noqa: BLE001
+                self.firmware = {}
         threading.Thread(target=work, daemon=True).start()
 
     # -- talking to the controller --------------------------------------

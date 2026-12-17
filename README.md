@@ -764,7 +764,7 @@ turns one off); the others are off until enabled:
 | Rule | Alerts when |
 |---|---|
 | `new-host` | a host UniCLI has never seen joins and nothing makes it known: no friendly name, DHCP reservation or MAC authentication entry. Hosts seen before the rule was enabled are known. Options: `--no-random` (leave out private / random MACs), `--network VLAN\|untagged` (repeat; `all` clears) |
-| `device-offline` | a device UniCLI manages (switch, access point, router) stops reporting; clients coming and going are in the client history, not alerts |
+| `device-offline` | a device UniCLI manages (switch, access point, router) stops reporting; clients coming and going are in the client history, not alerts. Not while a reboot, firmware upgrade or factory reset UniCLI started is under way |
 | `backup-failed` | a configuration backup could not save everything (see Backups) |
 | `firmware-available` | newer firmware is out for a device (see Firmware updates); while on, the service checks once a day |
 | `rogue-dhcp` | a DHCP server UniCLI does not know answers on a site network. The service runs `unicli dhcp probe` every `--interval` minutes (default 15, 5-1440) on the site networks this host has an address on; any offer from a server that isn't the network's expected one is an alert (with its MAC, vendor, the address and router it offered) |
@@ -811,7 +811,11 @@ unicli firmware                  # the last check
 unicli alerts enable firmware-available   # check daily and alert
 ```
 
-It lists each device's running and latest firmware, and for each device
+In the TUI a `↑` after the version on the Devices tab marks newer
+firmware, the Switch tab's "Upgrade firmware" shows the version, and its
+form comes with the download URL and SHA-256 filled in. A device
+upgraded since the last check counts as up to date (and its alert is
+acknowledged). It lists each device's running and latest firmware, and for each device
 with newer firmware the `unicli upgrade ... --url ... --sha256 ...`
 command that installs it. It installs nothing itself. Where it looks:
 
@@ -868,14 +872,19 @@ A daily backup that the service missed by more than 6 hours (it was not
 running) waits for the next day rather than running at an odd hour. Once
 more than `--keep` backups exist, the oldest are removed. `restore`
 restores UniCLI's configuration of a device, which it then sends to the
-device as any change; the device's own files (`config.xml`,
+device as any change. A device reset to factory defaults has its
+default name again; the name it had in the backup still finds it
+(`unicli backup restore lab-ap`). The device's own files (`config.xml`,
 `system.cfg`) are for reference or a manual restore on the device. To
 restore the whole controller: stop the service, `gunzip` the database
 copy in place of `/var/lib/unicli/state.db`, start it. A backup that
 could not save everything (a device offline or unreachable) is an event
 and, with the `backup-failed` alert rule enabled, an alert. Tested: a
 backup of the lab devices and the router takes 2 s and 5 MB, nearly all
-of it the database with its client history.
+of it the database with its client history. Restore drill, done live on
+a lab U6-Pro: backup, factory reset (`unicli forget`), adopt it again,
+`unicli backup restore`: name, SSIDs and mesh settings back, identical
+configuration, a client joined.
 
 Actions on one host, by MAC; UniCLI looks the rest up in the same view:
 

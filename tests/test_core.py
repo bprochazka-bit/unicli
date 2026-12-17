@@ -2364,6 +2364,9 @@ class BackupTest(unittest.TestCase):
         r = ctl.api_backup_restore("usw")
         self.assertEqual(put, [("aa:bb:cc:00:00:01", {"name": "usw", "led": True})])
         self.assertEqual(r["other_files"], ["usw.system.cfg"])
+        ctl.store.upsert_device("aa:bb:cc:00:00:01", name="USW-Lite-8-PoE")    # factory reset: default name again
+        r = ctl.api_backup_restore("usw")                                        # the backup's name still finds it
+        self.assertEqual(put[-1][0], "aa:bb:cc:00:00:01")
         with self.assertRaises(APIError):
             ctl.api_backup_restore("ap")                                         # not in the latest backup
         # settings: checked; the folder only for root
@@ -2475,7 +2478,36 @@ class FirmwareTest(unittest.TestCase):
         self.assertIn("TP-Link", by["sw"]["note"])
         self.assertEqual([a["kind"] for a in ctl.api_alerts()], ["firmware-available"])
         self.assertEqual(ctl.api_firmware_status()["devices"], r["devices"])
+        ctl.store.upsert_device("aa:bb:cc:00:00:01", version="7.6.12.17300")      # upgraded since
+        row = next(d for d in ctl.api_firmware_status()["devices"] if d["name"] == "usw")
+        self.assertFalse(row["available"])
+        self.assertEqual(ctl.api_alerts(), [])                                     # its alert acknowledged
         firmware._unifi.update(at=0.0, by_model={})
+
+
+class ExpectDownTest(unittest.TestCase):
+    def test_no_offline_alert_for_own_restarts(self):
+        import tempfile
+        from unicli import controller
+        from unicli.settings import Settings
+        from unicli.store import Store
+        tmp = tempfile.mkdtemp()
+        ctl = controller.Controller(Settings(state_dir=tmp), Store(os.path.join(tmp, "s.db")))
+        ctl.api_alert_rule("firmware-available", enabled=False)
+        ctl.store.set_setting("backup", {"schedule": "off"})
+        for mac in ("aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"):
+            ctl.store.upsert_device(mac, name=mac[-2:], state="adopted", driver="unifi", last_seen=time.time())
+        ctl.maintenance()                                                        # both online
+        ctl.expect_down("aa:bb:cc:00:00:01", "upgrade")
+        for mac in ("aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"):
+            ctl.store.upsert_device(mac, last_seen=time.time() - 3600)
+        ctl.maintenance()
+        self.assertEqual([a["message"].split()[0] for a in ctl.api_alerts()], ["02"])   # only the other one
+        # a device UniCLI knows is never a "new host"
+        ctl.api_alert_rule("new-host", enabled=True)
+        ctl._alert_new_host({"mac": "aa:bb:cc:00:00:01", "vendor": "Ubiquiti"})
+        ctl._alert_new_host({"mac": "02:00:00:00:fa:01", "vendor": None})
+        self.assertEqual(sorted(a["kind"] for a in ctl.api_alerts()), ["device-offline", "new-host"])
 
 
 class CorrelateGapTest(unittest.TestCase):

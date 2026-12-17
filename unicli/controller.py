@@ -20,7 +20,7 @@ import subprocess
 import threading
 import time
 
-from . import alerts, backup, devcfg, dhcpprobe, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
+from . import alerts, backup, devcfg, firmware, dhcpprobe, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
 from .drivers.base import ACTIONS, Driver, PushDriver
 from .errors import APIError
 from .settings import Settings
@@ -119,6 +119,7 @@ class Controller:
         self.cond = threading.Condition(self.lock)
         self.started = time.time()
         self._online: dict[str, bool] = {}
+        self._expect_down: dict[str, float] = {}   # mac -> until: restarts UniCLI started
         self.site: sitekey.SiteKey | None = (sitekey.SiteKey.load(settings.site_key_file)
                                              if settings.site_key_file else None)
         self.drivers: dict[str, Driver] = {}
@@ -517,7 +518,12 @@ class Controller:
                     self.store.event(d["mac"], "offline", "no status for %ds" % int(time.time() - d["last_seen"]))
                     gone.append(d)
                 self._online[d["mac"]] = online
+        now = time.time()
+        for m in [m for m, t in self._expect_down.items() if t < now]:
+            self._expect_down.pop(m, None)
         for d in gone:
+            if d["mac"] in self._expect_down:   # a reboot, upgrade or reset UniCLI started
+                continue
             self.alert("device-offline", f"{d['name'] or d['mac']} ({d.get('ip') or '-'}) stopped reporting",
                        mac=d["mac"], data={"device": d["name"], "ip": d.get("ip"), "model": d.get("model")})
         for drv in self.drivers.values():
@@ -1252,8 +1258,20 @@ class Controller:
         return out
 
     def api_firmware_status(self) -> dict:
-        """The last firmware check (unicli firmware check runs one)."""
-        return self.store.get_setting("firmware_check") or {"time": None, "devices": []}
+        """The last firmware check (unicli firmware check runs one), against
+        what each device runs now: one upgraded since is up to date, and its
+        firmware-available alert is acknowledged."""
+        r = self.store.get_setting("firmware_check") or {"time": None, "devices": []}
+        for row in r["devices"]:
+            d = self.store.get_device(row["mac"])
+            if not d or not d.get("version"):
+                continue
+            row["current"] = d["version"]
+            if row.get("available") and row.get("latest") and not firmware.newer(row["latest"], d["version"]):
+                row["available"] = False
+                row["note"] = "upgraded since the check"
+                self.api_alert_ack(mac=row["mac"], kinds=["firmware-available"])
+        return r
 
     # -- configuration backups (unicli/backup.py) --------------------------------
     _backup_busy = False
@@ -1387,7 +1405,15 @@ class Controller:
         """Put back UniCLI's configuration of a device from a backup (the
         device then gets it as with unicli config load)."""
         m = self._backup_find(run)
-        d = self.resolve(device)
+        try:
+            d = self.resolve(device)
+        except APIError:
+            # after a factory reset the device has its default name again: the
+            # name it had in the backup still finds it (by its MAC)
+            e = next((e for e in m.get("devices", []) if e["name"].lower() == device.lower()), None)
+            if not e:
+                raise
+            d = self.resolve(e["mac"])
         ent = next((e for e in m.get("devices", []) if e["mac"] == d["mac"]), None)
         if not ent:
             raise APIError(f"backup {m['id']} has nothing of {d['name'] or d['mac']}")
@@ -2533,6 +2559,8 @@ class Controller:
         rule = alerts.config(self.store)["rules"]["new-host"]
         if not rule.get("enabled") or h.get("managed") or h.get("label") or h.get("reserved") or h.get("mac_auth"):
             return   # known: one of UniCLI's devices, named, reserved or allowed by MAC
+        if self.store.get_device(h["mac"]) or h["mac"] in self._expect_down:
+            return   # a device UniCLI knows (also before adoption, or just reset to factory defaults)
         if h.get("random") and not rule.get("random", True):
             return
         nets = rule.get("networks")
@@ -2688,6 +2716,10 @@ class Controller:
         (and the driver, unless it is the default one).  With a template,
         its configuration is applied as soon as the switch has reported its
         ports."""
+        try:   # adopting it makes it known
+            self.api_alert_ack(mac=self.resolve(device)["mac"], kinds=["new-host"])
+        except APIError:
+            pass
         if template:
             self._template(template)
         r = self._adopt(device, username, password, driver)
@@ -2919,7 +2951,14 @@ class Controller:
         drv.changed(d["mac"])
         return r
 
+    # restarts UniCLI starts itself: no device-offline alert while they run
+    EXPECT_DOWN = {"reboot": 600, "upgrade": 1200, "reset": 900}
+
+    def expect_down(self, mac: str, why: str) -> None:
+        self._expect_down[mac] = time.time() + self.EXPECT_DOWN[why]
+
     def api_reboot(self, device: str) -> dict:
+        self.expect_down(self.resolve(device)["mac"], "reboot")
         return self._queue(device, "reboot")
 
     def api_power_cycle(self, device: str, port: int) -> dict:
@@ -2956,6 +2995,7 @@ class Controller:
         if not url:
             raise APIError("give a firmware URL or file")
         self.store.event(d["mac"], "upgrade", f"firmware upgrade requested: {url}")
+        self.expect_down(d["mac"], "upgrade")
         return self._queue(device, "upgrade", url=url, **args)
 
     def api_forget(self, device: str, reset: bool = True) -> dict:
@@ -2966,6 +3006,7 @@ class Controller:
                 self.store.set_setting("pending_templates", pending)
         drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
         if reset and d["state"] == "adopted" and drv and "reset" in drv.caps(d):
+            self.expect_down(d["mac"], "reset")
             r = self._queue(device, "reset")
             if not self.store.get_device(d["mac"]):  # a push driver reset and removed it already
                 return {"mac": d["mac"], "removed": True, "reset": True}
