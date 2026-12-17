@@ -4,6 +4,7 @@ view), sortable and filterable, with actions on the selected host."""
 from __future__ import annotations
 
 import curses
+import re
 import threading
 import time
 
@@ -490,3 +491,94 @@ class ClientsView(ListView):
                 self.s.put(ry, cx, str(text)[:width], attr)
                 cx += width + 1
             self.s.put(ry, cx, _where(hst), dim, maxw=where_w)
+
+
+# ======================================================================
+# Topology map
+# ======================================================================
+class TopologyView:
+    """The topology map (unicli topology --map), scrollable."""
+    name = "Map"
+    hints = [("↑↓←→", "scroll"), ("PgUp/PgDn", "page"), ("f", "fit width"), ("r", "reload")]
+    help = [("↑↓ ←→", "scroll the map"), ("PgUp PgDn Home End", "page / top / bottom"),
+            ("f", "toggle: fit the map to the window width (narrower boxes) / full size"),
+            ("r", "reload now (it reloads every 30 s)"),
+            ("", "● online ○ offline; lines carry the port at each end; ┄ a wireless mesh uplink, "
+                 "╌ a guessed link; wired / Wi-Fi: hosts that are not UniCLI devices")]
+
+    def __init__(self, app):
+        self.app = app
+        self.data = None
+        self.loaded_at, self.loading = 0.0, False
+        self.top = self.left = 0
+        self.fit = True
+
+    @property
+    def s(self):
+        return self.app.s
+
+    def maybe_load(self, force: bool = False) -> None:
+        if self.loading or (not force and time.time() - self.loaded_at < 30):
+            return
+        self.loading = True
+
+        def work():
+            try:
+                self.data = (self.app.call("topology"), self.app.call("devices"),
+                             self.app.call("hosts")["hosts"])
+            except Exception as e:  # noqa: BLE001
+                self.app.say(f"topology: {e}", C.err)
+            finally:
+                self.loaded_at, self.loading = time.time(), False
+        threading.Thread(target=work, daemon=True).start()
+
+    def key(self, ch) -> bool:
+        step = {curses.KEY_DOWN: (1, 0), "j": (1, 0), curses.KEY_UP: (-1, 0), "k": (-1, 0),
+                curses.KEY_RIGHT: (0, 8), "l": (0, 8), curses.KEY_LEFT: (0, -8), "h": (0, -8),
+                curses.KEY_NPAGE: (15, 0), curses.KEY_PPAGE: (-15, 0)}.get(ch)
+        if step:
+            self.top = max(0, self.top + step[0])
+            self.left = max(0, self.left + step[1])
+        elif ch in (curses.KEY_HOME, "g"):
+            self.top = self.left = 0
+        elif ch in (curses.KEY_END, "G"):
+            self.top = 10 ** 6
+        elif ch == "f":
+            self.fit, self.left = not self.fit, 0
+        elif ch == "r":
+            self.maybe_load(force=True)
+        else:
+            return False
+        return True
+
+    def draw(self, y: int, h: int, w: int) -> None:
+        from .. import topomap
+        self.maybe_load()
+        if not self.data:
+            self.s.put(y + 1, 2, "loading…", C.dim)
+            return
+        lines, marks = topomap.render(*self.data, width=w - 3 if self.fit else None)
+        if not lines:
+            self.s.put(y + 1, 2, "no devices placed yet: unicli topology, unicli link add", C.dim)
+            return
+        rows = h - 1
+        self.top = max(0, min(self.top, len(lines) - rows))
+        widest = max(map(len, lines))
+        self.left = max(0, min(self.left, widest - (w - 3)))
+        info = f"{len(lines)} rows" + (f" · {self.top + 1}-{min(len(lines), self.top + rows)}" if len(lines) > rows
+                                       else "") + (f" · column {self.left + 1}" if self.left else "")
+        self.s.put(y, 2, info + ("" if self.fit else " · full size (f: fit)"), C.dim)
+        attr = {"online": C.ok, "offline": C.err, "box": C.text, "line": C.accent, "mesh": C.warn,
+                "guess": C.dim, "title": C.warn}
+        by_row: dict = {}
+        for r, c, n, kind in marks:
+            by_row.setdefault(r, []).append((c, n, kind))
+        for i, line in enumerate(lines[self.top:self.top + rows]):
+            ry, r = y + 1 + i, self.top + i
+            seg = line[self.left:self.left + w - 3]
+            for m in re.finditer(r"[─│┌┐└┘├┤┬┴┄╌]+|[^─│┌┐└┘├┤┬┴┄╌]+", seg):
+                self.s.put(ry, 2 + m.start(), m.group(), C.border if m.group()[0] in "─│┌┐└┘├┤┬┴┄╌" else C.text)
+            for c, n, kind in by_row.get(r, ()):
+                a, b = max(c, self.left), min(c + n, self.left + w - 3)
+                if b > a:
+                    self.s.put(ry, 2 + a - self.left, line[a:b], attr[kind])

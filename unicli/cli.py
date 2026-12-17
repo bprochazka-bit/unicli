@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import sys
 import threading
@@ -352,6 +353,12 @@ VIA = {"manual": "declared", "lldp": "LLDP", "fdb": "MAC table", "counters": "tr
 def cmd_topology(app: App):
     t = app.be.call("topology")
     if app.out(t):
+        return
+    if app.a.map:
+        from . import topomap
+        width = app.a.width or (shutil.get_terminal_size((0, 0)).columns if sys.stdout.isatty() else 0)
+        lines, _ = topomap.render(t, app.be.call("devices"), app.be.call("hosts")["hosts"], width=width or None)
+        print("\n".join(lines) if lines else "no devices placed yet")
         return
     if t["links"]:
         table([[lk["a"]["label"], "──", lk["b"]["label"], _speed(lk["speed"]), VIA.get(lk["via"], lk["via"]),
@@ -2156,8 +2163,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="accounting server (port 1813 by default); repeat for more; 'none' removes them")
     p.add_argument("--secret", help="the shared secret of the servers given ('-' asks)")
 
-    add("topology", cmd_topology, "physical links between devices, found or declared", dev=False,
-        aliases=["topo"])
+    p = add("topology", cmd_topology, "physical links between devices, found or declared", dev=False,
+            aliases=["topo"])
+    p.add_argument("-m", "--map", action="store_true", help="draw a map: boxes and lines, ports, client counts")
+    p.add_argument("-W", "--width", type=int, help="map: fit this many columns (default: the terminal's)")
     p = add("link", cmd_link, "declare (or remove) a cable the controller cannot find itself", dev=False)
     p.add_argument("action", choices=["list", "add", "remove"], help="what to do")
     p.add_argument("a", nargs="?", default="", help="DEVICE:PORT (device 'controller' is this host)")

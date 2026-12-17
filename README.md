@@ -241,6 +241,7 @@ organised in tabs (Tab / Shift-Tab, or F1-F10):
 | Site | every site VLAN and each router, switch and access point's part of it | read-only; change site VLANs with `unicli site` |
 | Templates | the switch templates and what each one sets | Enter applies the template to the selected switch after showing what would change; `s` saves the selected switch as a template; `e` edits the description and name pattern; `x` deletes |
 | Clients | every host on the site networks, as `unicli clients` (reloaded every 15 s) | `s` / `S` sort column / reverse, `/` filter, `o` online only, `w` all / Wi-Fi / wired, `u` unmanaged only, `a` only hosts at one access point or switch (port), picked from a list (again to clear), `n` only hosts new this week, `!` only hosts with an open alert (marked `!`); Enter shows a host's details and recent changes, `h` its history, `e` sets its friendly name, `x` acknowledges its alerts; `d` reserves its address, `D` removes the reservation, `m` allows it by MAC authentication (or changes its VLAN), `M` removes that |
+| Map | the topology map, as `unicli topology --map` (reloaded every 30 s) | arrows / PgUp / PgDn / Home / End scroll, `f` fits the window width or shows full size, `r` reloads |
 
 VLANs, Switch and Security are switch settings: with a router or an access
 point selected they point to the Site tab instead.
@@ -386,7 +387,32 @@ Lock-out guard as for Easy Smart switches, with the management VLAN.
 ### Physical topology
 
 `unicli topology` shows which port of which device is cabled to which,
-and a tree from the router. Links come from (most trusted first):
+and a tree from the router. `unicli topology --map` (and the TUI's Map
+tab) draws it as boxes and lines, left to right from the router:
+
+```
+┌─────────────────────┐              ┌────────────────────────┐
+│ ● gw                │   igc1     p8│ ● core                 │
+│ router · OPNsense   ├──┬───────────┤ switch · USL8LPB       │
+│ 192.168.1.1         │  │           │ 192.168.1.2            │
+│ 3 wired             │  │           │ 5 wired                │
+└─────────────────────┘  │           └────────────────────────┘
+                         │
+                         │           ┌────────────────────────┐
+                         │igc2       │ ● ap-hall              │
+                         └───────────┤ ap · UAP6MP            │
+                                     │ 192.168.1.3            │
+                                     │ 12 Wi-Fi               │
+                                     └────────────────────────┘
+```
+
+Each box shows the device (● online, ○ offline), its role and model, its
+address, and how many hosts that aren't UniCLI devices are on it (wired
+on its ports, or Wi-Fi clients). Each line carries the port at each end;
+`┄` is a wireless mesh uplink and `╌` a guessed link. The map fits the
+terminal width (`-W N` for another, e.g. when piping; boxes narrow
+first, port names are kept); groups not connected to the router and
+devices not placed yet come below. Links come from (most trusted first):
 
 | From | How |
 |---|---|

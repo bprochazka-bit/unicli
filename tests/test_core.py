@@ -2041,6 +2041,81 @@ class TopologyTest(unittest.TestCase):
         self.assertEqual(self.links(topo), [(("ap", 1), ("s1", 1), "manual")])
 
 
+class TopoMapTest(unittest.TestCase):
+    TOPO = {
+        "tree": [
+            {"name": "gw", "role": "router", "depth": 0, "via": None, "island": 0, "from": None, "port": None},
+            {"name": "core", "role": "switch", "depth": 1, "via": "lldp", "island": 0, "from": "gw igc1",
+             "port": "core port 24"},
+            {"name": "ap-hall", "role": "ap", "depth": 2, "via": "fdb", "island": 0, "from": "core port 3",
+             "port": "ap-hall (port unknown)"},
+            {"name": "ap-garden", "role": "ap", "depth": 3, "via": "mesh", "island": 0, "from": "ap-hall",
+             "port": "ap-garden (port unknown)"},
+            {"name": "edge", "role": "switch", "depth": 2, "via": "guess", "island": 0, "from": "core port 5",
+             "port": "edge port 1"},
+            {"name": "gw", "role": "router", "depth": 1, "via": "lldp", "island": 0, "from": "core port 6",
+             "port": "gw igc2"},
+            {"name": "controller", "role": "controller", "depth": 0, "via": None, "island": 1, "from": None,
+             "port": None},
+            {"name": "lab", "role": "switch", "depth": 1, "via": "fdb", "island": 1, "from": "controller enp1s0",
+             "port": "lab port 1"}],
+        "hosts": [{"at": {"name": "core"}, "count": 4}, {"at": {"name": "core"}, "count": 1}],
+        "unplaced": [{"name": "attic", "role": "ap"}]}
+    DEVS = [{"mac": "02:00:00:00:00:01", "name": "core", "model": "USL8LPB", "ip": "10.0.0.2", "online": True},
+            {"mac": "02:00:00:00:00:02", "name": "ap-garden", "model": "UAP6MP", "ip": "10.0.0.5", "online": False}]
+    HOSTS = [{"link": "wifi", "at": "ap-hall"}, {"link": "wifi", "at": "ap-hall"},
+             {"link": "wifi", "at": "ap-hall", "managed": "ap-garden"}]
+
+    def test_render(self):
+        from unicli import topomap
+        lines, marks = topomap.render(self.TOPO, self.DEVS, self.HOSTS)
+        text = "\n".join(lines)
+        self.assertIn("● core", text)
+        self.assertIn("○ ap-garden", text)
+        self.assertIn("5 wired", text)                       # host counts of a device summed
+        self.assertIn("2 Wi-Fi", text)                       # UniCLI's own (mesh) AP is not a client
+        self.assertIn("switch · USL8LPB", text)
+        self.assertIn("this host", text)
+        self.assertIn("igc1", text)
+        self.assertIn("p24", text)                           # 'core port 24' -> p24
+        self.assertIn("┄", text)                             # mesh uplink
+        self.assertIn("mesh", text)
+        self.assertIn("╌", text)                             # guessed link
+        self.assertIn("not connected to the router as far as UniCLI can tell:", text)
+        self.assertTrue(lines[-1].startswith("not placed yet: attic (ap)"))
+        # every child's line enters its box: '┤' right before the child's name row
+        row = next(i for i, ln in enumerate(lines) if "core" in ln and "●" in ln)
+        self.assertIn("┤ switch · USL8LPB", lines[row + 1])
+        self.assertIn("├", lines[row + 1])                   # and leaves the parent's box
+        kinds = {k for *_, k in marks}
+        self.assertTrue({"online", "offline", "line", "mesh", "guess", "title"} <= kinds)
+        for w, fits in ((100, 100), (80, 80), (60, 80)):   # four levels need 80 at least
+            narrow, _ = topomap.render(self.TOPO, self.DEVS, self.HOSTS, width=w)
+            self.assertLessEqual(max(map(len, narrow)), fits)
+            self.assertIn("p24", "\n".join(narrow))       # ports survive narrowing
+        self.assertEqual(topomap.render({"tree": []})[0], [])
+
+    def test_tui_view(self):
+        import curses
+        from types import SimpleNamespace
+        from unicli.tui.clients import TopologyView
+        drawn = []
+        app = SimpleNamespace(s=SimpleNamespace(put=lambda y, x, t, a=0, maxw=None: drawn.append((y, x, t))),
+                              say=lambda *a, **k: None)
+        v = TopologyView(app)
+        v.data, v.loaded_at = (self.TOPO, self.DEVS, self.HOSTS), time.time()
+        v.draw(2, 12, 70)
+        self.assertTrue(any("core" in t for _, _, t in drawn))
+        self.assertTrue(all(x + len(t) <= 70 for _, x, t in drawn))
+        v.key(curses.KEY_NPAGE)
+        v.key(curses.KEY_END)
+        drawn.clear()
+        v.draw(2, 12, 70)
+        self.assertTrue(any("not placed yet" in t for _, _, t in drawn))
+        v.key("f")
+        self.assertFalse(v.fit)
+
+
 class CorrelateGapTest(unittest.TestCase):
     def test_gap_is_not_interpolated(self):
         from unicli.topology import correlate
