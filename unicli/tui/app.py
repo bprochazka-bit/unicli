@@ -206,12 +206,23 @@ class TUI:
     def draw_tabs(self, w: int) -> None:
         self.s.put(0, 0, " " * w, C.tab)
         x = self.s.put(0, 0, " ◆ UniCLI ", C.title)
-        for i, v in enumerate(self.views):
-            label = f" {v.name} "
-            if x + len(label) + 1 >= w:
-                break
-            x = self.s.put(0, x + 1, label, C.tab_active if i == self.tab else C.tab)
         right = f" {self.be.mode} · {time.strftime('%H:%M:%S')} "
+        labels = [f" {v.name} " for v in self.views]
+        room = w - x - 2
+
+        def width(a, b):
+            return sum(len(lb) + 1 for lb in labels[a:b])
+        # the first tab shown: scroll right until the active one fits (with "‹ " in front when scrolled)
+        first = 0
+        while first < self.tab and width(first, self.tab + 1) + (2 if first else 0) > room:
+            first += 1
+        if first:
+            x = self.s.put(0, x + 1, "‹", C.tab)
+        for i in range(first, len(labels)):
+            if x + len(labels[i]) + 1 >= w - (2 if i < len(labels) - 1 else 0):
+                self.s.put(0, min(x + 1, w - 2), "›", C.tab)
+                break
+            x = self.s.put(0, x + 1, labels[i], C.tab_active if i == self.tab else C.tab)
         if x + len(right) + 2 <= w:
             self.s.put(0, w - len(right), right, C.tab)
 
