@@ -2895,6 +2895,8 @@ class UniFiAPTest(unittest.TestCase):
             self.assertIsNone(drv.end_session(dev, "aa:bb:cc:00:00:02", None))  # an AP: hostapd
             self.assertIn("hostapd_cli -p /var/run/hostapd", ran[-1])
             self.assertIn("deauthenticate aa:bb:cc:00:00:02", ran[-1])
+            self.assertIn("pmksa | grep -qi ' aa:bb:cc:00:00:02 ' && $c pmksa_flush", ran[-1])  # no cached re-entry
+            self.assertLess(ran[-1].index("pmksa_flush"), ran[-1].index("deauthenticate"))
             drv.is_ap = lambda d: False
             self.assertEqual(drv.end_session(dev, "aa:bb:cc:00:00:02", "6"), "none")  # a switch: auth manager
             self.assertEqual(ran[-1], 'cli -c "clear authentication sessions mac AA:BB:CC:00:00:02"')

@@ -1374,7 +1374,8 @@ class Controller:
             if not dev or dev["state"] != "adopted":
                 continue
             drv = self.driver_for(dev)
-            where = (dev["name"] or dev["mac"]) + (f" port {x['port']}" if x.get("port") else "")
+            where = (dev["name"] or dev["mac"]) + (f" port {x['port']}" if x.get("port") and drv.role(dev) == "switch"
+                                                   else "")
             who = (name if kind == "user" else f"MAC {name}") + (f" ({station})" if station != name else "")
             try:
                 r = drv.end_session(dev, station, x.get("port"))

@@ -535,8 +535,13 @@ class UniFiDriver(Driver):
         if not re.fullmatch(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}", mac):
             raise APIError(f"bad station MAC {station!r}")
         if self.is_ap(dev):
-            cmd = ("for s in /var/run/hostapd/*; do [ -S \"$s\" ] && "
-                   f"hostapd_cli -p /var/run/hostapd -i \"${{s##*/}}\" deauthenticate {mac.lower()}; done; true")
+            # Drop the station's cached PMK first (hostapd can only flush the whole cache of an
+            # interface; only where it has an entry): else it reconnects with PMKSA caching,
+            # without a new RADIUS login.  Other stations just log in fully next time.
+            m = mac.lower()
+            cmd = ("for s in /var/run/hostapd/*; do [ -S \"$s\" ] || continue; "
+                   "c=\"hostapd_cli -p /var/run/hostapd -i ${s##*/}\"; "
+                   f"$c pmksa | grep -qi ' {m} ' && $c pmksa_flush; $c deauthenticate {m}; done; true")
         else:
             cmd = f'cli -c "clear authentication sessions mac {mac}"'
         err: Exception | None = None
