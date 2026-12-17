@@ -20,7 +20,7 @@ import subprocess
 import threading
 import time
 
-from . import devcfg, dhcpprobe, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
+from . import alerts, devcfg, dhcpprobe, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
 from .drivers.base import ACTIONS, Driver
 from .errors import APIError
 from .settings import Settings
@@ -115,6 +115,7 @@ class Controller:
         self.store = store
         self.service = service
         self.lock = threading.RLock()
+        self.caller = threading.local()   # .uid: the control socket's peer (server.py); unset: this process
         self.cond = threading.Condition(self.lock)
         self.started = time.time()
         self._online: dict[str, bool] = {}
@@ -503,6 +504,7 @@ class Controller:
 
     def maintenance(self) -> None:
         """Service mode, every few seconds."""
+        gone = []
         with self.lock:
             for d in self.store.devices():
                 if not d.get("last_seen"):
@@ -513,7 +515,11 @@ class Controller:
                     continue
                 if self._online.get(d["mac"], online) and not online:
                     self.store.event(d["mac"], "offline", "no status for %ds" % int(time.time() - d["last_seen"]))
+                    gone.append(d)
                 self._online[d["mac"]] = online
+        for d in gone:
+            self.alert("device-offline", f"{d['name'] or d['mac']} ({d.get('ip') or '-'}) stopped reporting",
+                       mac=d["mac"], data={"device": d["name"], "ip": d.get("ip"), "model": d.get("model")})
         for drv in self.drivers.values():
             try:
                 drv.tick()
@@ -1737,7 +1743,7 @@ class Controller:
             r["uplink"] = r["port"] in uplinks.get(r["device"], set())
         return rows
 
-    HOST_FIELDS = ("mac", "ip", "name", "vendor", "vlan", "network", "link", "where", "at", "port", "ssid", "band",
+    HOST_FIELDS = ("mac", "ip", "name", "label", "hostname", "vendor", "vlan", "network", "link", "where", "at", "port", "ssid", "band",
                    "signal",
                    "dhcp", "expire", "reserved", "mac_auth", "managed", "random", "first_seen", "last_seen",
                    "online")
@@ -1750,6 +1756,7 @@ class Controller:
         is online when a device saw it in the last 5 minutes."""
         now = time.time()
         devs = {d["mac"]: d for d in self.store.devices()}
+        labels = self.store.get_setting("host_labels") or {}
         nets = self.networks()
         role, uplinks, own = {}, {}, {}
         for d in devs.values():
@@ -1828,8 +1835,10 @@ class Controller:
         for m, h in hosts.items():
             dev = devs.get(m)
             h["managed"] = (dev.get("name") or m) if dev and dev.get("state") == "adopted" else own.get(m)
-            h["name"] = (h["managed"] or h.pop("_res_name", None) or h.pop("_auth_name", None)
-                         or h.pop("_lease_name", None) or h.pop("_wifi_name", None))
+            h["hostname"] = (h["managed"] or h.pop("_res_name", None) or h.pop("_auth_name", None)
+                             or h.pop("_lease_name", None) or h.pop("_wifi_name", None))
+            h["label"] = None if h["managed"] else labels.get(m)
+            h["name"] = h["label"] or h["hostname"]
             try:
                 first = int(m.split(":")[0], 16)
             except ValueError:
@@ -1946,6 +1955,7 @@ class Controller:
             st = {r["mac"]: r for r in self.store.query("SELECT * FROM host_state")}
             baseline = not st
             ev = []
+            new_hosts = []
 
             def add(mac, kind, old=None, new=None):
                 ev.append((now, mac, kind, None if old is None else str(old), None if new is None else str(new)))
@@ -1959,11 +1969,12 @@ class Controller:
                 online = 1 if h.get("last_seen") and now - h["last_seen"] < 300 else 0
                 where = h.get("where") if h.get("at") else None
                 cur = {"ip": h.get("ip"), "at": h.get("at"), "port": h.get("port"), "ssid": h.get("ssid"),
-                       "vlan": h.get("vlan"), "name": h.get("name")}
+                       "vlan": h.get("vlan"), "name": h.get("hostname")}
                 old = st.get(m)
                 if old is None:
                     if not baseline:
                         add(m, "new", None, " ".join(x for x in (h.get("ip"), where, h.get("name")) if x) or None)
+                        new_hosts.append(h)
                     self.store.execute(
                         "INSERT INTO host_state(mac, first_seen, last_seen, ip, at, port, ssid, vlan, name, online) "
                         "VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -2002,6 +2013,8 @@ class Controller:
                     self.store.execute("UPDATE host_state SET online=0 WHERE mac=?", (m,))
             for e in ev:
                 self.store.execute("INSERT INTO host_history(ts, mac, kind, old, new) VALUES (?,?,?,?,?)", e)
+        for h in new_hosts:
+            self._alert_new_host(h)
 
     def api_host_history(self, mac: str | None = None, since: float | None = None, limit: int = 500,
                          kinds: list | None = None) -> list[dict]:
@@ -2020,15 +2033,194 @@ class Controller:
             q += f" AND kind IN ({','.join('?' * len(kinds))})"
             args += list(kinds)
         rows = self.store.query(q + " ORDER BY ts DESC, id DESC LIMIT ?", (*args, int(limit)))
+        labels = self.store.get_setting("host_labels") or {}
         names = {r["mac"]: r["name"] for r in self.store.query("SELECT mac, name FROM host_state")}
-        return [{**r, "name": names.get(r["mac"])} for r in rows]
+        return [{**r, "name": labels.get(r["mac"]) or names.get(r["mac"])} for r in rows]
+
+    # -- friendly names ------------------------------------------------------
+    def api_host_label(self, mac: str, label: str | None = None) -> dict:
+        """Give a host a friendly name UniCLI shows instead of its own (empty: remove it)."""
+        m = networks.norm_mac(mac)
+        if not m:
+            raise APIError(f"{mac!r} is not a MAC address")
+        label = " ".join((label or "").split())
+        if len(label) > 64 or any(not c.isprintable() for c in label):
+            raise APIError("a friendly name is at most 64 printable characters")
+        d = self.store.get_device(m)
+        if label and d and d.get("state") == "adopted":
+            raise APIError(f"{m} is UniCLI's device {d['name'] or m}: it is named in its configuration "
+                           f"(unicli config set {d['name'] or m} name=...)")
+        with self.lock:
+            labels = self.store.get_setting("host_labels") or {}
+            old = labels.get(m)
+            if label:
+                labels[m] = label
+            else:
+                labels.pop(m, None)
+            self.store.set_setting("host_labels", labels)
+        acked = 0
+        if label:   # named: known now
+            acked = self.api_alert_ack(mac=m, kinds=["new-host"])["acked"]
+        if old != (label or None):
+            self.store.event(None, "clients", f"{m}: friendly name " + (f"{label!r}" if label else "removed")
+                             + (f" (was {old!r})" if old and label else ""))
+        return {"mac": m, "label": label or None, "old": old, "acked": acked}
+
+    # -- alerts (unicli/alerts.py) ----------------------------------------------
+    def alert(self, kind: str, message: str, mac: str | None = None, data: dict | None = None) -> int | None:
+        """Raise an alert if its rule is on and it isn't open already; returns its id."""
+        cfg = alerts.config(self.store)
+        if not cfg["rules"].get(kind, {}).get("enabled"):
+            return None
+        with self.lock:
+            if self.store.query("SELECT id FROM alerts WHERE kind=? AND mac IS ? AND acked IS NULL", (kind, mac)):
+                return None
+            now = time.time()
+            self.store.execute("INSERT INTO alerts(ts, kind, mac, message, data) VALUES (?,?,?,?,?)",
+                               (now, kind, mac, message, json.dumps(data or {})))
+            aid = self.store.query("SELECT max(id) AS id FROM alerts")[0]["id"]
+        self.store.event(mac, "alert", message)
+        log.warning("alert: %s", message)
+        alerts.dispatch(self.store, {"id": aid, "ts": now, "kind": kind, "mac": mac, "message": message,
+                                     "data": data or {}}, cfg["notify"])
+        return aid
+
+    def _alert_new_host(self, h: dict) -> None:
+        rule = alerts.config(self.store)["rules"]["new-host"]
+        if not rule.get("enabled") or h.get("managed") or h.get("label") or h.get("reserved") or h.get("mac_auth"):
+            return   # known: one of UniCLI's devices, named, reserved or allowed by MAC
+        if h.get("random") and not rule.get("random", True):
+            return
+        nets = rule.get("networks")
+        if nets and str(h.get("vlan") if h.get("vlan") is not None else "") not in [str(n) for n in nets]:
+            return
+        where = h.get("where")
+        bits = [h.get("vendor") or None, h.get("ip"), f"on {where}" if where else None,
+                f"network {h['network']}" if h.get("network") else None,
+                f"calls itself {h['hostname']}" if h.get("hostname") else None]
+        self.alert("new-host", f"new device {h['mac']}: " + ", ".join(b for b in bits if b),
+                   mac=h["mac"], data={k: h.get(k) for k in ("ip", "hostname", "vendor", "vlan", "network",
+                                                             "where", "ssid", "random")})
+
+    def api_alerts(self, all: bool = False, limit: int = 200) -> list[dict]:  # noqa: A002
+        q = "SELECT * FROM alerts" + ("" if all else " WHERE acked IS NULL") + " ORDER BY id DESC LIMIT ?"
+        labels = self.store.get_setting("host_labels") or {}
+        return [{**r, "data": json.loads(r["data"] or "{}"), "label": labels.get(r["mac"])}
+                for r in self.store.query(q, (int(limit),))]
+
+    def api_alert_ack(self, ids: list | None = None, mac: str | None = None, all: bool = False,  # noqa: A002
+                      kinds: list | None = None) -> dict:
+        """Acknowledge alerts: by id, every open one of a MAC, or all."""
+        q, args = "UPDATE alerts SET acked=? WHERE acked IS NULL", [time.time()]
+        if kinds:
+            q += f" AND kind IN ({','.join('?' * len(kinds))})"
+            args += list(kinds)
+        if all:
+            pass
+        elif mac:
+            m = networks.norm_mac(mac)
+            if not m:
+                raise APIError(f"{mac!r} is not a MAC address")
+            q += " AND mac=?"
+            args.append(m)
+        elif ids:
+            try:
+                ids = [int(i) for i in ids]
+            except ValueError:
+                raise APIError("alert ids are numbers (see unicli alerts)") from None
+            q += f" AND id IN ({','.join('?' * len(ids))})"
+            args += ids
+        else:
+            raise APIError("acknowledge which alerts? ids, a MAC, or all")
+        with self.lock:
+            before = self.store.query("SELECT count(*) AS n FROM alerts WHERE acked IS NULL")[0]["n"]
+            self.store.execute(q, tuple(args))
+            after = self.store.query("SELECT count(*) AS n FROM alerts WHERE acked IS NULL")[0]["n"]
+        return {"acked": before - after, "open": after}
+
+    def api_alert_config(self) -> dict:
+        cfg = alerts.config(self.store)
+        return {"rules": cfg["rules"], "kinds": alerts.ALERT_KINDS,
+                "notify": [{"index": i + 1, "type": n["type"], "describe": alerts.describe(n)}
+                           for i, n in enumerate(cfg["notify"])],
+                "open": self.store.query("SELECT count(*) AS n FROM alerts WHERE acked IS NULL")[0]["n"]}
+
+    def api_alert_rule(self, kind: str, enabled: bool | None = None, random: bool | None = None,  # noqa: A002
+                       nets: list | None = None) -> dict:
+        if kind not in alerts.ALERT_KINDS:
+            raise APIError(f"alert kinds: {', '.join(alerts.ALERT_KINDS)}")
+        with self.lock:
+            cfg = alerts.config(self.store)
+            r = cfg["rules"][kind]
+            if enabled is not None:
+                r["enabled"] = bool(enabled)
+            if random is not None:
+                if kind != "new-host":
+                    raise APIError("--no-random is for new-host")
+                r["random"] = bool(random)
+            if nets is not None:
+                if kind != "new-host":
+                    raise APIError("networks are for new-host")
+                known = {str(k) for k in self.networks()}
+                bad = [str(n) for n in nets if str(n) not in known and str(n) != "untagged"]
+                if bad:
+                    raise APIError(f"not site networks: {', '.join(bad)}")
+                r["networks"] = ["" if str(n) == "untagged" else str(n) for n in nets] or None
+            alerts.save(self.store, cfg)
+        self.store.event(None, "alert", f"rule {kind} " + ("on" if r["enabled"] else "off"))
+        return {"kind": kind, **r}
+
+    def _caller_is_root(self) -> bool:
+        uid = getattr(self.caller, "uid", None)
+        return (os.geteuid() == 0) if uid is None else uid == 0
+
+    def api_alert_notify_add(self, type: str, target: str, format: str = "json") -> dict:  # noqa: A002
+        if type == "command" and not self._caller_is_root():
+            raise APIError("only root may add a command notifier (the service runs it as root)")
+        n = alerts.check_notifier(type, target, format)
+        with self.lock:
+            cfg = alerts.config(self.store)
+            if n in cfg["notify"]:
+                raise APIError("that notifier is there already")
+            cfg["notify"].append(n)
+            alerts.save(self.store, cfg)
+        self.store.event(None, "alert", f"notifier added: {alerts.describe(n)}")
+        return {"index": len(cfg["notify"]), "describe": alerts.describe(n)}
+
+    def api_alert_notify_remove(self, index: int) -> dict:
+        with self.lock:
+            cfg = alerts.config(self.store)
+            if not 1 <= int(index) <= len(cfg["notify"]):
+                raise APIError(f"no notifier {index} (see unicli alerts notify)")
+            n = cfg["notify"].pop(int(index) - 1)
+            alerts.save(self.store, cfg)
+        self.store.event(None, "alert", f"notifier removed: {alerts.describe(n)}")
+        return {"removed": alerts.describe(n)}
+
+    def api_alert_test(self) -> list[dict]:
+        """Send a test alert through every notifier now; reports each result."""
+        cfg = alerts.config(self.store)
+        if not cfg["notify"]:
+            raise APIError("no notifiers; add one with: unicli alerts notify add webhook URL")
+        a = {"id": 0, "ts": time.time(), "kind": "test", "mac": None, "message": "test alert from UniCLI",
+             "data": {}}
+        out = []
+        for n in cfg["notify"]:
+            try:
+                alerts.send(n, a)
+                out.append({"notifier": alerts.describe(n), "ok": True, "error": None})
+            except Exception as e:  # noqa: BLE001
+                out.append({"notifier": alerts.describe(n), "ok": False, "error": str(e)})
+        return out
 
     def api_hosts_new(self, days: float = 7) -> list[dict]:
         """Hosts UniCLI first saw in the last N days (from the history
         state, so also hosts gone again), newest first."""
         since = time.time() - days * 86400
         rows = self.store.query("SELECT * FROM host_state WHERE first_seen>=? ORDER BY first_seen DESC", (since,))
-        return [{**r, "vendor": oui_vendor(r["mac"]), "online": bool(r["online"])} for r in rows]
+        labels = self.store.get_setting("host_labels") or {}
+        return [{**r, "name": labels.get(r["mac"]) or r["name"], "vendor": oui_vendor(r["mac"]),
+                 "online": bool(r["online"])} for r in rows]
 
     def api_discover(self, timeout: float = 4.0) -> list[dict]:
         start = time.time()

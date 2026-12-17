@@ -74,6 +74,11 @@ CREATE TABLE IF NOT EXISTS host_history (
     ts REAL NOT NULL, mac TEXT NOT NULL, kind TEXT NOT NULL, old TEXT, new TEXT
 );
 CREATE INDEX IF NOT EXISTS host_history_idx ON host_history(mac, ts);
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL, kind TEXT NOT NULL, mac TEXT, message TEXT, data TEXT, acked REAL
+);
+CREATE INDEX IF NOT EXISTS alerts_idx ON alerts(acked, ts);
 """
 
 
@@ -179,6 +184,7 @@ class Store:
                 hcut = time.time() - history_days * 86400
                 self.db.execute("DELETE FROM host_history WHERE ts < ?", (hcut,))
                 self.db.execute("DELETE FROM host_state WHERE last_seen < ?", (hcut,))
+                self.db.execute("DELETE FROM alerts WHERE ts < ?", (hcut,))
             self.db.execute("DELETE FROM port_stats WHERE ts < ?", (cutoff,))
             self.db.execute("DELETE FROM device_stats WHERE ts < ?", (cutoff,))
             self.db.execute("DELETE FROM commands WHERE sent IS NOT NULL AND sent < ?", (cutoff,))

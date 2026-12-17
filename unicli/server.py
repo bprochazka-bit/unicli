@@ -13,6 +13,7 @@ import os
 import signal
 import socket
 import socketserver
+import struct
 import sys
 import threading
 import time
@@ -159,6 +160,11 @@ def dispatch(ctl: Controller, method: str, params: dict):
 
 class _ControlHandler(socketserver.StreamRequestHandler):
     def handle(self):
+        try:   # who is asking: some settings (commands run as root) are for root only
+            self.server.controller.caller.uid = struct.unpack(
+                "3i", self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))[1]
+        except OSError:
+            self.server.controller.caller.uid = -1
         for line in self.rfile:
             try:
                 req = json.loads(line)

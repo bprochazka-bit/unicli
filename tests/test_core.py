@@ -382,6 +382,12 @@ class TuiEditorTest(unittest.TestCase):
                     return {"mac": p["mac"], "name": p["name"], "vlan": p["vlan"], "added": True}
                 if method == "host_history":
                     return [{"ts": 1797500000, "kind": "moved", "old": "ap1", "new": "ap", "mac": p["mac"]}]
+                if method == "host_label":
+                    return {"mac": p["mac"], "label": p["label"] or None, "old": None, "acked": 0}
+                if method == "alerts":
+                    return [{"id": 1, "kind": "new-host", "mac": "02:00:00:00:fa:03", "message": "new device x"}]
+                if method == "alert_ack":
+                    return {"acked": 1, "open": 0}
                 return {}
 
             def say(self, text, attr=0, sticky=False):
@@ -411,7 +417,7 @@ class TuiEditorTest(unittest.TestCase):
         self.assertIsInstance(app.overlay, Form)
         app.overlay.values["ip"] = "192.168.1.50"
         self.assertIsNone(app.overlay.submit_fn(app.overlay.values))
-        acts = lambda: [c for c in calls if c[0] != "hosts"]  # noqa: E731 -- each action also reloads
+        acts = lambda: [c for c in calls if c[0] not in ("hosts", "hosts_new", "alerts")]  # noqa: E731 -- reloads
         self.assertEqual(acts()[-1], ("host_reserve", {"mac": "02:00:00:00:fa:01", "ip": "192.168.1.50",
                                                       "name": "phone", "network": "untagged"}))
         v.key("D")                                                              # phone has no reservation
@@ -455,6 +461,20 @@ class TuiEditorTest(unittest.TestCase):
         v.key("a")
         v.key("n")
         self.assertEqual([h["name"] for h in v.rows()], ["nas"])
+        v.key("n")
+        # alerts: ! filter, k acknowledges; e sets a friendly name
+        v.load_alerts()
+        self.assertEqual(v.open_alerts, 1)
+        v.key("!")
+        self.assertEqual([h["name"] for h in v.rows()], ["nas"])
+        app.overlay = None
+        v.key("x")
+        self.assertEqual(acts()[-1], ("alert_ack", {"mac": "02:00:00:00:fa:03"}))
+        v.key("e")
+        self.assertIsInstance(app.overlay, Form)
+        app.overlay.values["label"] = "NAS in closet"
+        app.overlay.submit_fn(app.overlay.values)
+        self.assertEqual(acts()[-1], ("host_label", {"mac": "02:00:00:00:fa:03", "label": "NAS in closet"}))
 
     def test_templates_view(self):
         from unicli.tui.forms import Confirm, Form
@@ -1431,6 +1451,110 @@ class SiteNetworkTest(unittest.TestCase):
         kinds = [(e["mac"], e["kind"]) for e in ctl.api_host_history(b, since=t)]
         self.assertEqual(sorted(kinds), [(b, "moved"), (b, "online")])
         self.assertEqual([e["kind"] for e in ctl.api_host_history(b, kinds=["moved"])], ["moved"])
+
+    def test_host_labels_and_alerts(self):
+        import http.server
+        import threading as th
+        from unicli import alerts as al
+        from unicli.errors import APIError
+        ctl = self.ctl
+        t = time.time() - 3600
+        old = t - 20 * 86400
+
+        def h(mac, ip, at="sw", port=3, seen=None, first=None, **kw):
+            return {"mac": mac, "ip": ip, "at": at, "port": port, "ssid": None, "vlan": kw.get("vlan", ""),
+                    "name": kw.get("name"), "hostname": kw.get("name"), "where": f"{at} port {port}",
+                    "last_seen": seen, "first_seen": first or seen, "random": kw.get("random", False),
+                    "vendor": "Acme", "network": "lan", "label": kw.get("label"), "reserved": kw.get("reserved"),
+                    "mac_auth": None, "managed": None, "dhcp": None}
+
+        def snap(hosts, now):
+            ctl._history_at = 0
+            ctl._record_history(hosts, now)
+        # friendly names
+        r = ctl.api_host_label("02:00:00:00:fa:01", "  Living   room TV ")
+        self.assertEqual((r["label"], r["old"]), ("Living room TV", None))
+        self.assertEqual(ctl.store.get_setting("host_labels"), {"02:00:00:00:fa:01": "Living room TV"})
+        with self.assertRaises(APIError):
+            ctl.api_host_label("02:00:00:00:fa:01", "x" * 65)
+        with self.assertRaises(APIError):
+            ctl.api_host_label("nonsense", "x")
+        self.assertEqual(ctl.api_host_label("02:00:00:00:fa:01", "")["old"], "Living room TV")
+        self.assertEqual(ctl.store.get_setting("host_labels"), {})
+        # a local webhook receiver
+        got = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                got.append((self.headers["Content-Type"], self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        th.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        url = f"http://127.0.0.1:{srv.server_port}/secret-token/x"
+        # rules: off by default -> nothing raised
+        self.assertIsNone(ctl.alert("new-host", "x", mac="02:00:00:00:fa:09"))
+        ctl.api_alert_rule("new-host", enabled=True, random=False)
+        n = ctl.api_alert_notify_add("webhook", url)
+        self.assertEqual(n["describe"], f"webhook http://127.0.0.1:{srv.server_port}/…")   # no token shown
+        self.assertNotIn("secret-token", json.dumps(ctl.api_alert_config()))
+        with self.assertRaises(APIError):
+            ctl.api_alert_notify_add("webhook", "ftp://x")
+        ctl.caller.uid = 1000                                                   # a socket-group user
+        with self.assertRaises(APIError) as e:
+            ctl.api_alert_notify_add("command", "/bin/true")
+        self.assertIn("only root", str(e.exception))
+        ctl.caller.uid = None
+        snap([h("02:00:00:00:fa:01", "192.168.1.10", seen=t, first=old)], t)  # baseline: no alerts
+        self.assertEqual(ctl.api_alerts(), [])
+        t += 120
+        ctl.api_host_label("02:00:00:00:fa:05", "printer")                    # named before it shows up
+        snap([h("02:00:00:00:fa:01", "192.168.1.10", seen=t, first=old),
+              h("02:00:00:00:fa:02", "192.168.1.20", port=5, seen=t, name="android-1"),
+              h("02:00:00:00:fa:03", "192.168.1.21", seen=t, reserved="192.168.1.21"),   # reserved: known
+              h("02:00:00:00:fa:04", "192.168.1.22", seen=t, random=True),            # random: rule says no
+              h("02:00:00:00:fa:05", "192.168.1.23", seen=t, label="printer")], t)
+        a = ctl.api_alerts()
+        self.assertEqual([x["mac"] for x in a], ["02:00:00:00:fa:02"])
+        self.assertEqual(a[0]["message"], "new device 02:00:00:00:fa:02: Acme, 192.168.1.20, on sw port 5, "
+                                          "network lan, calls itself android-1")
+        for _ in range(50):
+            if got:
+                break
+            time.sleep(0.05)
+        ctype, body = got[0]
+        self.assertEqual(ctype, "application/json")
+        self.assertEqual(json.loads(body)["kind"], "new-host")
+        self.assertEqual(json.loads(body)["data"]["ip"], "192.168.1.20")
+        self.assertIsNone(ctl.alert("new-host", "again", mac="02:00:00:00:fa:02"))     # still open: not twice
+        # naming it acknowledges its new-device alert
+        self.assertEqual(ctl.api_host_label("02:00:00:00:fa:02", "Bob's phone")["acked"], 1)
+        self.assertEqual(ctl.api_alerts(), [])
+        self.assertEqual(len(ctl.api_alerts(all=True)), 1)
+        # device-offline, text format, ack by id and all, test
+        ctl.api_alert_rule("device-offline", enabled=True)
+        ctl.api_alert_notify_remove(1)
+        ctl.api_alert_notify_add("webhook", url, "text")
+        got.clear()
+        i = ctl.alert("device-offline", "usw stopped reporting", mac="aa:bb:cc:00:00:01")
+        ctl.alert("device-offline", "ap stopped reporting", mac="aa:bb:cc:00:00:02")
+        self.assertEqual(ctl.api_alert_ack(ids=[i]), {"acked": 1, "open": 1})
+        self.assertEqual(ctl.api_alert_ack(all=True), {"acked": 1, "open": 0})
+        r = ctl.api_alert_test()
+        self.assertTrue(r[0]["ok"], r)
+        for _ in range(50):
+            if len(got) >= 3:
+                break
+            time.sleep(0.05)
+        self.assertIn(("text/plain; charset=utf-8", b"UniCLI: test alert from UniCLI"), got)
+        with self.assertRaises(APIError):
+            ctl.api_alert_rule("new-host", nets=["999"])
+        self.assertEqual(ctl.api_alert_rule("new-host", nets=["untagged"])["networks"], [""])
+        self.assertEqual(al.mask_url("https://ntfy.sh/"), "https://ntfy.sh/")
 
     def test_oui_vendor(self):
         from unicli import controller

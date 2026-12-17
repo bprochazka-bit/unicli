@@ -895,7 +895,7 @@ def _sort_hosts(hosts: list[dict], keys: str, reverse: bool) -> list[dict]:
     return out
 
 
-CLIENT_ACTIONS = ("reserve", "unreserve", "mac-auth", "no-mac-auth", "history", "new")
+CLIENT_ACTIONS = ("reserve", "unreserve", "mac-auth", "no-mac-auth", "history", "new", "name", "unname")
 HISTORY_TEXT = {"new": "first seen", "ip": "address", "moved": "moved", "network": "network", "name": "name",
                 "online": "online", "offline": "offline"}
 
@@ -946,6 +946,17 @@ def _client_action(app: App) -> None:
         return _client_history(app)
     if act == "new":
         return _clients_new(app)
+    if act in ("name", "unname"):
+        if len(args) < (2 if act == "name" else 1) or (act == "unname" and len(args) > 1):
+            sys.exit('usage: unicli clients name MAC "FRIENDLY NAME" | unicli clients unname MAC')
+        r = app.be.call("host_label", mac=args[0], label=" ".join(args[1:]) if act == "name" else None)
+        if not app.out(r):
+            if r["label"]:
+                print(f"{r['mac']}: friendly name {r['label']!r}" + (f" (was {r['old']!r})" if r["old"] else "")
+                      + (f"; {r['acked']} new-device alert(s) acknowledged" if r.get("acked") else ""))
+            else:
+                print(f"{r['mac']}: " + ("friendly name removed" if r["old"] else "had no friendly name"))
+        return
     usage = {"reserve": "reserve MAC [IP] [--name NAME] [-n VLAN|untagged]", "unreserve": "unreserve MAC",
              "mac-auth": "mac-auth MAC [--vlan N|none] [--name NAME]", "no-mac-auth": "no-mac-auth MAC"}[act]
     if not args or len(args) > (2 if act == "reserve" else 1):
@@ -1825,6 +1836,97 @@ def cmd_events(app: App):
               f"{e['kind']:12} {e['message'] or ''}")
 
 
+def cmd_alerts(app: App):
+    """unicli alerts [list|ack|rules|enable|disable|notify|test] ..."""
+    a = app.a
+    act, rest = a.action, a.rest
+    if act == "list":
+        r = app.be.call("alerts", all=a.all, limit=a.limit)
+        if app.out(r):
+            return
+        if not r:
+            cfg = app.be.call("alert_config")
+            on = [k for k, v in cfg["rules"].items() if v.get("enabled")]
+            print("no open alerts" + ("" if a.all else "") + (f" (rules on: {', '.join(on)})" if on else
+                  "; no rule is on: unicli alerts enable new-host"), file=sys.stderr)
+            return
+        table([[x["id"], time.strftime("%Y-%m-%d %H:%M", time.localtime(x["ts"])), x["kind"],
+                ("acked" if x["acked"] else "open"), x["message"] + (f" [{x['label']}]" if x.get("label") else "")]
+               for x in r], ["ID", "TIME", "KIND", "STATE", "ALERT"])
+        if not a.all and r:
+            app.note("acknowledge: unicli alerts ack ID... | --mac MAC | all; "
+                     "name a host to make it known: unicli clients name MAC NAME")
+    elif act == "ack":
+        if not rest and not a.mac:
+            sys.exit("usage: unicli alerts ack ID... | all | --mac MAC")
+        r = app.be.call("alert_ack", all=rest == ["all"], mac=a.mac, ids=None if rest == ["all"] else rest)
+        if not app.out(r):
+            print(f"acknowledged {r['acked']}; {r['open']} open")
+    elif act == "rules":
+        r = app.be.call("alert_config")
+        if app.out(r):
+            return
+        rows = []
+        for k, v in r["rules"].items():
+            opts = []
+            if k == "new-host":
+                opts.append("random MACs too" if v.get("random", True) else "no random MACs")
+                opts.append("networks " + ", ".join(n or "untagged" for n in v["networks"]) if v.get("networks")
+                            else "every network")
+            rows.append([k, "on" if v.get("enabled") else "off", "; ".join(opts) or "-", r["kinds"][k]])
+        table(rows, ["RULE", "STATE", "OPTIONS", "ALERTS WHEN"])
+        print()
+        if r["notify"]:
+            table([[n["index"], n["describe"]] for n in r["notify"]], ["#", "NOTIFIER"])
+        else:
+            print("no notifiers: alerts go to the event log, the service log and unicli alerts only")
+        print(f"\n{r['open']} open alert(s)")
+    elif act in ("enable", "disable"):
+        if len(rest) != 1:
+            sys.exit(f"usage: unicli alerts {act} new-host|device-offline")
+        kw = {"kind": rest[0], "enabled": act == "enable"}
+        if a.no_random:
+            kw["random"] = False
+        if a.random:
+            kw["random"] = True
+        if a.network:
+            kw["nets"] = [] if a.network == ["all"] else a.network
+        r = app.be.call("alert_rule", **kw)
+        if not app.out(r):
+            print(f"{r['kind']}: {'on' if r['enabled'] else 'off'}")
+            if r["kind"] == "new-host" and r["enabled"]:
+                app.note("hosts already seen count as known; alerts are for MACs first seen from now on")
+    elif act == "notify":
+        sub = rest[0] if rest else "list"
+        if sub == "list":
+            r = app.be.call("alert_config")["notify"]
+            if app.out(r):
+                return
+            if r:
+                table([[n["index"], n["describe"]] for n in r], ["#", "NOTIFIER"])
+            else:
+                print("no notifiers; add one: unicli alerts notify add webhook URL [--text] | command PATH")
+        elif sub == "add" and len(rest) == 3:
+            r = app.be.call("alert_notify_add", type=rest[1], target=rest[2], format="text" if a.text else "json")
+            if not app.out(r):
+                print(f"notifier {r['index']}: {r['describe']}")
+                app.note("try it: unicli alerts test")
+        elif sub == "remove" and len(rest) == 2:
+            r = app.be.call("alert_notify_remove", index=int(rest[1]) if rest[1].isdigit() else 0)
+            if not app.out(r):
+                print(f"removed {r['removed']}")
+        else:
+            sys.exit("usage: unicli alerts notify [list] | add webhook URL [--text] | add command PATH | remove N")
+    elif act == "test":
+        r = app.be.call("alert_test")
+        if app.out(r):
+            return
+        for x in r:
+            print(f"{x['notifier']}: " + ("sent" if x["ok"] else f"FAILED: {x['error']}"))
+        if not all(x["ok"] for x in r):
+            sys.exit(3)
+
+
 def cmd_ssh_creds(app: App):
     r = app.be.call("ssh_creds", username=app.a.username, password=app.a.password)
     if app.out(r):
@@ -1867,7 +1969,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("clients", cmd_clients, "every host on the network, managed or not (one row per MAC)", dev=False)
     p.add_argument("device", nargs="?", help="only hosts this device saw (MAC, IP, name or unique prefix); "
                    "or an action: reserve MAC [IP], unreserve MAC, mac-auth MAC, no-mac-auth MAC, "
-                   "history [MAC], new")
+                   "history [MAC], new, name MAC \"FRIENDLY NAME\", unname MAC")
     p.add_argument("rest", nargs="*", metavar="ARG", help="the action's MAC (and for reserve an address)")
     p.add_argument("--name", dest="host_name", help="reserve / mac-auth: a name (default: the host's)")
     p.add_argument("--at", metavar="DEVICE[:PORT]", help="only hosts connected there now: an access point, or a "
@@ -2093,6 +2195,21 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("shell", cmd_shell, "interactive shell with tab completion (default on a terminal)", dev=False)
     p.add_argument("-f", "--file", help="run the commands in FILE ('-' for stdin) instead")
     p.add_argument("-e", "--exit-on-error", action="store_true", help="with --file: stop at the first failure")
+    p = add("alerts", cmd_alerts, "alerts (e.g. new unknown devices): list, acknowledge, rules, notifiers",
+            dev=False)
+    p.add_argument("action", nargs="?", default="list",
+                   choices=("list", "ack", "rules", "enable", "disable", "notify", "test"))
+    p.add_argument("rest", nargs="*", help="ack: IDs or all; enable/disable: a rule (new-host, device-offline); "
+                   "notify: add webhook URL | add command PATH | remove N")
+    p.add_argument("--all", action="store_true", help="list: also acknowledged alerts")
+    p.add_argument("-n", "--limit", type=int, default=100)
+    p.add_argument("--mac", help="ack: every open alert of this MAC")
+    p.add_argument("--no-random", action="store_true", help="enable new-host: leave out random (private) MACs")
+    p.add_argument("--random", action="store_true", help="enable new-host: include random MACs again")
+    p.add_argument("--network", action="append", metavar="VLAN|untagged|all",
+                   help="enable new-host: only on this site network (repeat; 'all' clears)")
+    p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
+                   "instead of JSON")
     p = add("ssh-creds", cmd_ssh_creds, "show or change the SSH login pushed to devices", dev=False)
     p.add_argument("--username")
     p.add_argument("--password")

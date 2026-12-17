@@ -92,14 +92,14 @@ class HostDetails(Message):
 
     def key(self, ch) -> None:
         self.closed = True
-        if ch in ("d", "D", "m", "M", "h"):
+        if ch in ("d", "D", "m", "M", "h", "e", "x"):
             self.view.act(ch, self.host)
 
 
 class ClientsView(ListView):
     name = "Clients"
-    hints = [("↑↓", "host"), ("⏎", "details"), ("a", "at device"), ("/", "filter"), ("s", "sort"),
-             ("h", "history"), ("d", "reserve"), ("m", "mac auth")]
+    hints = [("↑↓", "host"), ("⏎", "details"), ("a", "at device"), ("/", "filter"), ("e", "name"),
+             ("h", "history"), ("x", "ack alert"), ("d", "reserve"), ("m", "mac auth")]
     help = [("↑↓ PgUp PgDn", "select a host"), ("Enter", "details of the host"),
             ("s / S", "next sort column / reverse the sort"), ("/", "filter by text (empty: all)"),
             ("o", "toggle: online hosts only"), ("w", "cycle: all / Wi-Fi / wired"),
@@ -108,6 +108,9 @@ class ClientsView(ListView):
                   "decommissioning it; again to clear"),
             ("n", "toggle: only hosts first seen in the last 7 days"),
             ("h", "the host's history: first seen, address and place changes, online / offline"),
+            ("e", "give the host a friendly name (shown instead of its own; makes it known)"),
+            ("x", "acknowledge the host's open alerts (! before its name)"),
+            ("!", "toggle: only hosts with an open alert"),
             ("d", "reserve the host's address on its network's DHCP server"),
             ("D", "remove the host's DHCP reservation"),
             ("m", "allow the host by MAC authentication (RADIUS MAC rule), or change its VLAN"),
@@ -124,6 +127,9 @@ class ClientsView(ListView):
         self.filter, self.online, self.link, self.unmanaged = "", False, 0, False
         self.at: tuple | None = None   # (device name, port or None)
         self.new_only, self.new_macs = False, set()
+        self.alerts: dict = {}   # MAC -> its open alerts
+        self.alert_only = False
+        self.open_alerts = 0
 
     # -- data -----------------------------------------------------------
     def maybe_load(self, force: bool = False) -> None:
@@ -139,6 +145,7 @@ class ClientsView(ListView):
                     self.new_macs = {x["mac"] for x in self.app.call("hosts_new", days=7)}
                 except Exception:  # noqa: BLE001 -- an older service without history
                     self.new_macs = set()
+                self.load_alerts()
             except Exception as e:  # noqa: BLE001
                 self.app.say(f"clients: {e}", C.err)
             finally:
@@ -158,6 +165,8 @@ class ClientsView(ListView):
             hs = [h for h in hs if h.get("at") == self.at[0] and (self.at[1] is None or h.get("port") == self.at[1])]
         if self.new_only:
             hs = [h for h in hs if h["mac"] in self.new_macs]
+        if self.alert_only:
+            hs = [h for h in hs if h["mac"] in self.alerts]
         if self.filter:
             hs = [h for h in hs if matches(h, self.filter)]
         return _sort_hosts(hs, SORTS[self.sort], self.reverse)
@@ -195,14 +204,16 @@ class ClientsView(ListView):
                 self.pick_at()
         elif ch == "n":
             self.new_only, self.sel = not self.new_only, 0
+        elif ch == "!":
+            self.alert_only, self.sel = not self.alert_only, 0
         elif ch == "r":
             self.maybe_load(force=True)
             self.app.say("reloading clients…", C.dim)
         elif h is None:
-            return ch in ENTER or ch in ("d", "D", "m", "M", "h")
+            return ch in ENTER or ch in ("d", "D", "m", "M", "h", "e", "x")
         elif ch in ENTER:
             self.details(h)
-        elif ch in ("d", "D", "m", "M", "h"):
+        elif ch in ("d", "D", "m", "M", "h", "e", "x"):
             self.act(ch, h)
         else:
             return False
@@ -210,7 +221,7 @@ class ClientsView(ListView):
 
     def act(self, ch, h: dict) -> None:
         {"d": self.form_reserve, "D": self.confirm_unreserve, "m": self.form_mac_auth,
-         "M": self.confirm_no_mac_auth, "h": self.history}[ch](h)
+         "M": self.confirm_no_mac_auth, "h": self.history, "e": self.form_label, "x": self.ack}[ch](h)
 
     def pick_at(self) -> None:
         """Choose an access point or switch (then a port) the hosts are connected to now."""
@@ -269,9 +280,52 @@ class ClientsView(ListView):
             Field("text", "contains", self.filter, help="MAC, IP, name, vendor, where, SSID or network"),
         ], submit, width=60, submit_label="filter")
 
+    def load_alerts(self) -> None:
+        try:
+            al = self.app.call("alerts")
+        except Exception:  # noqa: BLE001 -- an older service without alerts
+            al = []
+        self.open_alerts = len(al)
+        self.alerts = {}
+        for x in al:
+            if x.get("mac"):
+                self.alerts.setdefault(x["mac"], []).append(x)
+
+    def form_label(self, h: dict) -> None:
+        if h.get("managed"):
+            self.app.say(f"{h['mac']} is UniCLI's device {h['managed']}: name it in its configuration", C.warn)
+            return
+
+        def submit(v):
+            try:
+                r = self.app.call("host_label", mac=h["mac"], label=v["label"])
+            except Exception as e:  # noqa: BLE001
+                return str(e)
+            self._done(f"{r['mac']}: " + (f"friendly name {r['label']!r}" if r["label"] else
+                                          "friendly name removed"))
+            return None
+        self.app.overlay = Form(f"friendly name for {h['mac']}", [
+            info("its own name: " + (h.get("hostname") or "none")),
+            Field("label", "friendly name", h.get("label") or "", help="empty: remove it"),
+            info("Shown instead of its own name everywhere in UniCLI; only UniCLI knows it "
+                 "(not DHCP or DNS). Naming a host makes it known: its new-device alerts are acknowledged."),
+        ], submit, width=66)
+
+    def ack(self, h: dict) -> None:
+        if not self.alerts.get(h["mac"]):
+            self.app.say(f"{h['mac']} has no open alert", C.dim)
+            return
+        try:
+            r = self.app.call("alert_ack", mac=h["mac"])
+        except Exception as e:  # noqa: BLE001
+            self.app.say(f"acknowledge: {e}", C.err)
+            return
+        self.load_alerts()
+        self.app.say(f"{h['mac']}: {r['acked']} alert(s) acknowledged; {r['open']} open", C.ok)
+
     def details(self, h: dict) -> None:
         rows = [("MAC", h["mac"] + ("  (random)" if h.get("random") else "")), ("IP", h.get("ip")),
-                ("name", h.get("name")), ("vendor", h.get("vendor")),
+                ("name", h.get("label")), ("host name", h.get("hostname")), ("vendor", h.get("vendor")),
                 ("network", f"{_vlan(h)} {h.get('network') or ''}".strip()), ("where", _where(h)),
                 ("DHCP", _dhcp(h) + (f", expires {time.strftime('%Y-%m-%d %H:%M', time.localtime(h['expire']))}"
                                      if h.get("expire") else "")),
@@ -285,9 +339,11 @@ class ClientsView(ListView):
             ev = self.app.call("host_history", mac=h["mac"], limit=5)
         except Exception:  # noqa: BLE001
             ev = []
+        if self.alerts.get(h["mac"]):
+            lines += [("", 0)] + [(f"! {x['message']}", C.warn) for x in self.alerts[h["mac"]]]
         if ev:
             lines += [("", 0), ("recent changes", C.heading)] + [(history_line(e), C.text) for e in ev]
-        lines += [("", 0), ("d reserve · D unreserve · m MAC auth · M remove MAC auth · h history", C.dim)]
+        lines += [("", 0), ("e friendly name · h history · x acknowledge alert · d/D reserve · m/M MAC auth", C.dim)]
         self.app.overlay = HostDetails(self, h, h.get("name") or h["mac"], lines, width=72)
 
     def form_reserve(self, h: dict) -> None:
@@ -381,11 +437,16 @@ class ClientsView(ListView):
             flt.append(f"at {self.at[0]}" + (f" port {self.at[1]}" if self.at[1] is not None else ""))
         if self.new_only:
             flt.append("new this week")
+        if self.alert_only:
+            flt.append("open alerts")
         if self.filter:
             flt.append(f"/{self.filter}")
         status = "loading…" if not self.loaded_at else f"{len(rows)} of {len(self.hosts)} hosts"
         x = self.s.put(y, 2, status, C.text)
         x = self.s.put(y, x + 2, " · ".join(flt), C.dim)
+        if self.open_alerts:
+            x = self.s.put(y, x + 2, f"! {self.open_alerts} open alert{'s' if self.open_alerts != 1 else ''}"
+                           " (! to show, x to acknowledge)", C.warn)
         if self.warnings:
             self.s.put(y, x + 2, "⚠ " + self.warnings[0], C.warn, maxw=max(0, w - x - 4))
         wide = w >= 150  # the vendor column only when WHERE keeps ~30 columns
@@ -412,6 +473,8 @@ class ClientsView(ListView):
             base = C.sel if sel else C.text
             dim = C.sel if sel else C.dim
             self.s.put(ry, 0, "●" if hst.get("online") else " ", base if sel else C.ok)
+            if hst["mac"] in self.alerts:
+                self.s.put(ry, 1, "!", base if sel else C.warn)
             seen = hst.get("last_seen")
             vals = [(hst["mac"], dim if hst.get("random") else base), (hst.get("ip") or "-", base),
                     ((hst.get("managed") and "◆ " or "") + (hst.get("name") or "-"),

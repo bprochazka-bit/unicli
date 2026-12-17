@@ -240,7 +240,7 @@ organised in tabs (Tab / Shift-Tab, or F1-F10):
 | Events | the full event log | `a` toggles this device / all devices |
 | Site | every site VLAN and each router, switch and access point's part of it | read-only; change site VLANs with `unicli site` |
 | Templates | the switch templates and what each one sets | Enter applies the template to the selected switch after showing what would change; `s` saves the selected switch as a template; `e` edits the description and name pattern; `x` deletes |
-| Clients | every host on the site networks, as `unicli clients` (reloaded every 15 s) | `s` / `S` sort column / reverse, `/` filter, `o` online only, `w` all / Wi-Fi / wired, `u` unmanaged only, `a` only hosts at one access point or switch (port), picked from a list (again to clear), `n` only hosts new this week; Enter shows a host's details and recent changes, `h` its history; `d` reserves its address, `D` removes the reservation, `m` allows it by MAC authentication (or changes its VLAN), `M` removes that |
+| Clients | every host on the site networks, as `unicli clients` (reloaded every 15 s) | `s` / `S` sort column / reverse, `/` filter, `o` online only, `w` all / Wi-Fi / wired, `u` unmanaged only, `a` only hosts at one access point or switch (port), picked from a list (again to clear), `n` only hosts new this week, `!` only hosts with an open alert (marked `!`); Enter shows a host's details and recent changes, `h` its history, `e` sets its friendly name, `x` acknowledges its alerts; `d` reserves its address, `D` removes the reservation, `m` allows it by MAC authentication (or changes its VLAN), `M` removes that |
 
 VLANs, Switch and Security are switch settings: with a router or an access
 point selected they point to the Site tab instead.
@@ -692,6 +692,46 @@ unicli clients history 02:00:00:00:fa:01 # one host's changes, the last year
 unicli clients new                       # hosts first seen in the last 7 days (--days N), also gone ones
 ```
 
+### Alerts
+
+Rules turn what UniCLI notices into alerts; an alert stays open until it
+is acknowledged, and the same open alert (kind and MAC) is not raised
+twice. Every alert goes to the event log, the service log and `unicli
+alerts`, and to each notifier. Rules are off until enabled:
+
+| Rule | Alerts when |
+|---|---|
+| `new-host` | a host UniCLI has never seen joins and nothing makes it known: no friendly name, DHCP reservation or MAC authentication entry. Hosts seen before the rule was enabled are known. Options: `--no-random` (leave out private / random MACs), `--network VLAN\|untagged` (repeat; `all` clears) |
+| `device-offline` | a device UniCLI manages stops reporting |
+
+New hosts are found by the client history snapshot, so an alert comes
+within about two minutes (in service mode).
+
+```sh
+unicli alerts enable new-host [--no-random] [--network 20]
+unicli alerts disable device-offline
+unicli alerts rules                      # rules, notifiers, open count
+unicli alerts                            # open alerts (--all: also acknowledged)
+unicli alerts ack 3 4 | all | --mac 02:00:00:00:fa:01
+unicli alerts notify add webhook https://ntfy.example/unicli --text   # plain text body
+unicli alerts notify add webhook https://hooks.example/abc            # JSON (below)
+unicli alerts notify add command /usr/local/sbin/unicli-alert         # root only
+unicli alerts notify remove 2
+unicli alerts test                       # sends a test alert through each notifier now
+```
+
+A webhook gets a POST with JSON `{"id", "kind", "message", "text", "mac",
+"time", "data", "controller"}` (`text` is the message with a "UniCLI:"
+prefix; `data` has the host's IP, own name, vendor, VLAN, network, place
+and SSID), or with `--text` the text alone (and a `Title` header, as ntfy
+uses). Webhook URLs are shown without their path, which often holds a
+token. A command runs as root without a shell, with the same JSON on
+stdin and in `UNICLI_ALERT_JSON`, plus `UNICLI_ALERT_KIND`,
+`UNICLI_ALERT_MESSAGE` and `UNICLI_ALERT_MAC`; it must be an absolute path
+owned by root and not writable by others, and only root may add one
+(members of `socket_group` may not). A failed delivery is logged as an
+event. Alerts are kept for `history_retention_days`.
+
 Actions on one host, by MAC; UniCLI looks the rest up in the same view:
 
 ```sh
@@ -700,7 +740,17 @@ unicli clients reserve 02:00:00:00:fa:01 192.168.1.50 --name printer -n untagged
 unicli clients unreserve 02:00:00:00:fa:01          # from whichever network has it
 unicli clients mac-auth 02:00:00:00:fa:01 [--vlan 20|none] [--name NAME]   # RADIUS MAC rule
 unicli clients no-mac-auth 02:00:00:00:fa:01        # also ends its sessions
+unicli clients name 02:00:00:00:fa:01 Living room TV  # a friendly name
+unicli clients unname 02:00:00:00:fa:01
 ```
+
+A friendly name is UniCLI's own label for a MAC (up to 64 characters,
+spaces allowed): it is shown instead of the host's own name in the
+clients view, its history, alerts and the TUI, and the host's own name
+stays visible in its details. It isn't sent to DHCP or DNS (use
+`reserve --name` for that). Naming a host makes it known: its open
+new-device alert is acknowledged. UniCLI's own devices are named in their
+configuration instead.
 
 `reserve` uses the DHCP reservations of the site networks (as `unicli dhcp
 reserve`), so the router serving that network gets it; the address must be
