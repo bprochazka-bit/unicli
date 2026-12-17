@@ -283,6 +283,25 @@ class TuiTabsTest(unittest.TestCase):
             m.mac = "aa:bb:cc:00:00:01"                                # the poller picked a device: still Devices
             self.assertEqual(TUI(None, be, None, m, None).view.name, "Devices")
             self.assertEqual(TUI(None, be, None, m, None, on_device=True).view.name, "Ports")   # unicli tui DEVICE
+            # narrow windows: the active tab is always in the bar, within it
+            labels = [f" {v.name} " for v in t.views]
+            x0 = len(" ◆ UniCLI ")
+            for w in range(80, 161):
+                for badge in (0, len(" ! 2 alerts · A ")):
+                    end = w - badge
+                    for tab in range(len(labels)):
+                        t.tab = tab
+                        first = t._first_tab(labels, x0, end)
+                        shown, more = t._tab_layout(labels, x0, end, first)
+                        hit = [tx for i, tx, _ in shown if i == tab]
+                        self.assertTrue(hit, (w, badge, tab))
+                        last_i, last_x, _ = shown[-1]
+                        self.assertLessEqual(last_x + len(labels[last_i]) + (2 if more else 0), end, (w, tab))
+            # A opens the alerts from any tab
+            t.tab = 9
+            t.show_alerts()
+            self.assertEqual(t.view.name, "Events")
+            self.assertTrue(t.view.alerts_mode)
 
 
 class TuiEditorTest(unittest.TestCase):

@@ -240,7 +240,7 @@ DEVICE`.
 | Clients | every host on the site networks, as `unicli clients` (reloaded every 15 s) | `s` / `S` sort column / reverse, `/` filter, `o` online only, `w` all / Wi-Fi / wired, `u` unmanaged only, `a` only hosts at one access point or switch (port), picked from a list (again to clear), `n` only hosts new this week, `!` only hosts with an open alert (marked `!`); Enter shows a host's details and recent changes, `h` its history, `e` sets its friendly name, `x` acknowledges its alerts; `d` reserves its address, `D` removes the reservation, `m` allows it by MAC authentication (or changes its VLAN), `M` removes that |
 | Networks | every site VLAN and each router, switch and access point's part of it | read-only; change site VLANs with `unicli site` |
 | Templates | the switch templates and what each one sets | Enter applies the template to the selected switch after showing what would change; `s` saves the selected switch as a template; `e` edits the description and name pattern; `x` deletes |
-| Events | the full event log, or the open alerts | `a` toggles this device / all devices; `!` toggles the open alerts, where `x` acknowledges one and `X` all |
+| Events | the full event log, or the open alerts | `a` toggles this device / all devices; `!` toggles the open alerts (`A` opens them from any tab), where `x` acknowledges one and `X` all |
 | Backups | the schedule and the backups kept, with what each holds | `b` backs up now, `u` restores a device's configuration from the selected backup (picked from a list, then confirmed), `c` sets the schedule, how many to keep, which devices and whether UniCLI's database is included |
 | Ports | front panel, port table, details, events | Enter edits the port: name, enabled, PoE, speed, isolation, 802.1X mode, and VLANs (per VLAN untagged / tagged / not a member, or "tag all"). `L` locate, `p` PoE power-cycle, `c` clear counters, `i` details on small screens |
 | VLANs | VLAN list and a VLAN × port membership grid | `a` add, Enter rename, `x` delete, `m` move management to the VLAN |
@@ -799,9 +799,9 @@ owned by root and not writable by others, and only root may add one
 (members of `socket_group` may not). A failed delivery is logged as an
 event. Alerts are kept for `history_retention_days`.
 
-In the TUI the top bar shows `! N alerts` on every tab while any are
-open; on the Events tab `!` lists them, `x` acknowledges the selected one
-and `X` all of them.
+In the TUI the top bar shows `! N alerts · A` on every tab while any are
+open: `A` (from any tab) lists them, `x` acknowledges the selected one,
+`X` all of them, and `!` goes back to the event log.
 
 #### Firmware updates
 

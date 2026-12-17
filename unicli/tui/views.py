@@ -1041,7 +1041,8 @@ class EventsView(ListView):
 
     def draw_alerts(self, y: int, h: int, w: int) -> None:
         n = len(self.alerts)
-        self.s.put(y, 2, f"{n} open alert{'s' if n != 1 else ''} · x acknowledge · X all · ! back to events",
+        self.s.put(y, 2, f"{n} open alert{'s' if n != 1 else ''} · x acknowledge the selected one · X all · "
+                         "! back to the event log",
                    C.warn if n else C.dim)
         if not n:
             self.s.put(y + 2, 4, "nothing open (rules and notifiers: unicli alerts rules)", C.dim)

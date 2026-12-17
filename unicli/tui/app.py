@@ -22,7 +22,8 @@ GLOBAL_HELP = [("Tab / Shift-Tab", "next / previous tab"), ("F1-F12", "jump to a
                "network (Devices Map Clients Networks Templates Events Backups), F8-F12 the selected device (Ports "
                "VLANs Switch Security Stats)"),
                ("[ ]", "previous / next device"),
-               ("! N alerts", "top bar: open alerts; the Events tab lists them (!) and acknowledges (x)"), ("r", "refresh now"), ("?", "this help"),
+               ("A", "the open alerts (counted in the top bar as '! N alerts · A'), from any tab: x acknowledges "
+                     "the selected one, X all, ! back to the event log"), ("r", "refresh now"), ("?", "this help"),
                ("q", "quit"), ("Esc", "close a dialog")]
 
 
@@ -51,6 +52,14 @@ class TUI:
         return self.views[self.tab]
 
     # -- open alerts, counted in the top bar ----------------------------
+    def show_alerts(self) -> None:
+        """A, from any tab: the open alerts (the Events tab's alert list)."""
+        i = next(i for i, v in enumerate(self.views) if type(v) is EventsView)
+        v = self.views[i]
+        self.tab = i
+        v.alerts_mode, v.sel, v.loaded_at = True, 0, 0
+
+
     def refresh_alerts(self) -> None:
         self._alerts_at = time.time()
 
@@ -178,6 +187,8 @@ class TUI:
                 self.say(f"now showing {self.m.mac}", C.accent)
             else:
                 self.say("only one device to show; adopt more in the Devices tab", C.dim)
+        elif ch == "A":
+            self.show_alerts()
         elif ch == "r":
             self.say("refreshing...", C.dim)
             if self.be.mode == "on-demand" and self.m.mac:
@@ -228,34 +239,56 @@ class TUI:
         if time.time() - self._alerts_at > 20:
             self.refresh_alerts()
         right = f" {self.be.mode} · {time.strftime('%H:%M:%S')} "
-        badge = (f" ! {self.open_alerts} alert{'s' if self.open_alerts != 1 else ''} "
+        badge = (f" ! {self.open_alerts} alert{'s' if self.open_alerts != 1 else ''} · A "
                  if self.open_alerts else "")
         room_right = len(right) + len(badge)
         labels = [f" {v.name} " for v in self.views]
-        room = w - x - 2 - len(badge)
-
-        def width(a, b):
-            return sum(len(lb) + 1 for lb in labels[a:b]) + (2 if a < self.device_tabs < b else 0)
-        # the first tab shown: scroll right until the active one fits (with "‹ " in front when scrolled)
-        first = 0
-        while first < self.tab and width(first, self.tab + 1) + (2 if first else 0) > room:
-            first += 1
-        if first:
-            x = self.s.put(0, x + 1, "‹", C.tab)
-        for i in range(first, len(labels)):
-            end = w - len(badge)   # the alert badge keeps its place
-            if x + len(labels[i]) + 1 >= end - (2 if i < len(labels) - 1 else 0):
-                self.s.put(0, min(x + 1, end - 2), "›", C.tab)
-                break
-            if i == self.device_tabs and i != first:
-                x = self.s.put(0, x + 1, "│", C.tab)   # network-wide tabs │ the selected device's
-            x = self.s.put(0, x + 1, labels[i], C.tab_active if i == self.tab else C.tab)
+        end = w - len(badge)   # the alert badge keeps its place
+        x0 = x
+        x = self._draw_tab_labels(labels, x0, end, self._first_tab(labels, x0, end))
         if x + room_right + 2 <= w:
             self.s.put(0, w - len(right), right, C.tab)
             if badge:
                 self.s.put(0, w - room_right, badge, C.warn | curses.A_BOLD)
         elif badge:   # too narrow for the clock: the alerts still show
             self.s.put(0, w - len(badge), badge, C.warn | curses.A_BOLD)
+
+    def _tab_layout(self, labels: list[str], x: int, end: int, first: int) -> tuple[list, bool]:
+        """Where each tab goes when the bar starts at tab `first`: ([(i, x,
+        separator before it)], more tabs to the right).  The one place that
+        decides what fits: scrolling and drawing both use it."""
+        out = []
+        if first:
+            x += 2                                   # "‹ "
+        for i in range(first, len(labels)):
+            sep = i == self.device_tabs and i != first
+            need = (2 if sep else 0) + 1 + len(labels[i])
+            last = i == len(labels) - 1
+            if x + need > end - (0 if last else 2):  # room for " ›" unless it's the last tab
+                return out, True
+            out.append((i, x + (2 if sep else 0) + 1, sep))
+            x += need
+        return out, False
+
+    def _first_tab(self, labels: list[str], x: int, end: int) -> int:
+        """The first tab shown: the smallest scroll that shows the active one."""
+        for first in range(0, self.tab + 1):
+            shown, _ = self._tab_layout(labels, x, end, first)
+            if any(i == self.tab for i, _, _ in shown):
+                return first
+        return self.tab
+
+    def _draw_tab_labels(self, labels: list[str], x: int, end: int, first: int) -> int:
+        shown, more = self._tab_layout(labels, x, end, first)
+        if first:
+            self.s.put(0, x + 1, "‹", C.tab)
+        for i, tx, sep in shown:
+            if sep:
+                self.s.put(0, tx - 2, "│", C.tab)   # network-wide tabs │ the selected device's
+            x = self.s.put(0, tx, labels[i], C.tab_active if i == self.tab else C.tab)
+        if more:
+            x = self.s.put(0, x + 1, "›", C.tab)
+        return x
 
     def draw_devline(self, y: int, w: int) -> None:
         d = self.m.device
