@@ -250,7 +250,7 @@ class App:
             if not results.get(d["mac"], {}).get("ok"):
                 self.note(f"  {d['name'] or d['mac']}: no response, showing data from {fmt_ago(d['last_seen'])}")
 
-    def deliver(self, mac: str, what: str, timeout: float | None = None) -> str:
+    def deliver(self, mac: str, what: str, timeout: float | None = None, done: str = "done") -> str:
         """Wait until the device has received queued work.
 
         Returns "done", "queued" (--no-wait) or "unconfirmed"; the last
@@ -262,7 +262,7 @@ class App:
         self.note(f"{what}: waiting for device {mac} (up to {timeout:.0f}s)...")
         r = self.be.call("wait", device=mac, timeout=timeout, kick=True)
         if r["ok"]:
-            self.note(f"{what}: done")
+            self.note(f"{what}: {done}")
             return "done"
         self.rc = EXIT_UNCONFIRMED
         if self.ondemand:
@@ -505,7 +505,7 @@ def _radius_user(app: App):
     r = app.be.call("radius_user_set", **kw)
     if not app.out(r):
         u = r[a.arg]
-        print(f"user {a.arg}: " + (f"VLAN {u['vlan']}" if u["vlan"] else "the SSID's VLAN"))
+        print(f"user {a.arg}: " + (f"VLAN {u['vlan']}" if u["vlan"] else "the port's or SSID's own VLAN"))
 
 
 def _radius_mac(app: App):
@@ -570,7 +570,7 @@ def _radius_cert(app: App):
             raise APIError("give --vlan N or --vlan none")
         r = app.be.call("radius_cert_set", name=a.arg, vlan=None if a.vlan == "none" else a.vlan)
         if not app.out(r):
-            print(f"certificate for {a.arg}: " + (f"VLAN {a.vlan}" if a.vlan != "none" else "the SSID's VLAN"))
+            print(f"certificate for {a.arg}: " + (f"VLAN {a.vlan}" if a.vlan != "none" else "the port's or SSID's own VLAN"))
         return
     import base64
     fmt = a.format or "p12"
@@ -1288,9 +1288,48 @@ def cmd_upgrade(app: App):
     if bool(app.a.url) == bool(app.a.file):
         raise APIError("give exactly one of --url or --file")
     f = os.path.abspath(app.a.file) if app.a.file else None
+    before = app.be.call("device", device=app.a.device)
+    start = time.time()
     r = app.be.call("upgrade", device=app.a.device, url=app.a.url, file=f, sha256=app.a.sha256)
     app.note("the device downloads and flashes the firmware, then reboots (several minutes)")
-    app.finish(r, "upgrade", max(app.a.timeout, 600))
+    timeout = max(app.a.timeout, 600)
+    res = app.deliver(r["mac"], "upgrade", timeout, done="the device has the image")
+    if res == "done":
+        res = _upgrade_settle(app, r["mac"], before.get("version"), start, start + timeout)
+    if app.a.json:
+        print(json.dumps({**r, "result": res}, indent=2, default=str))
+
+
+def _upgrade_settle(app: App, mac: str, old: str | None, start: float, end: float) -> str:
+    """After the device took the image: wait until it runs again.
+
+    Delivering the command only means the device has the image; it still
+    has to flash it and restart. Done when it reports another firmware
+    version, or (same version flashed again, or an image it refused) when
+    it reports a restart after the upgrade was asked for."""
+    app.note(f"upgrade: waiting for it to flash and restart (now {old or 'unknown version'})...")
+    restarted = False
+    while True:
+        cur = app.be.call("device", device=mac)
+        if cur.get("version") and cur["version"] != old:
+            app.note(f"upgrade: done, now running {cur['version']}")
+            return "done"
+        if not restarted:
+            restarted = any(e["kind"] == "restarted" and e["ts"] >= start
+                            for e in app.be.call("events", device=mac, limit=20))
+        if restarted and cur.get("online"):
+            app.note(f"upgrade: the device restarted but still reports {old}; "
+                     f"it may have refused the image (see unicli events {mac})")
+            app.rc = EXIT_UNCONFIRMED
+            return "unchanged"
+        if time.time() >= end:
+            app.note(f"upgrade: the device has not come back with new firmware yet (still {cur.get('version')}); "
+                     f"check unicli devices")
+            app.rc = EXIT_UNCONFIRMED
+            return "unconfirmed"
+        # also asks for fresh status, so on-demand mode sees the restart too
+        app.be.call("wait", device=mac, timeout=min(10, max(1, end - time.time())),
+                    inform_after=time.time(), kick=True)
 
 
 def _apply(app: App, r: dict, what: str):

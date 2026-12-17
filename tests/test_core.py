@@ -454,6 +454,54 @@ class ShellTest(unittest.TestCase):
         self.assertEqual(sh.execute("'unterminated"), 2)
 
 
+class UpgradeWaitTest(unittest.TestCase):
+    """unicli upgrade waits until the device runs again, not just until it has the image."""
+    MAC = "02:00:00:00:fa:01"
+
+    class Backend:
+        mode = "service"
+
+        def __init__(self, versions, restart_at=None):
+            self.versions, self.restart_at, self.calls = list(versions), restart_at, 0
+
+        def call(self, method, **kw):
+            if method == "device":
+                self.calls += 1
+                v = self.versions.pop(0) if len(self.versions) > 1 else self.versions[0]
+                return {"mac": UpgradeWaitTest.MAC, "version": v, "online": True}
+            if method == "upgrade":
+                return {"mac": UpgradeWaitTest.MAC}
+            if method == "wait":
+                return {"ok": True, "status": "in sync"}
+            if method == "events":
+                ts = 1e12 if self.restart_at is not None and self.calls >= self.restart_at else 0
+                return [{"kind": "restarted", "ts": ts}]
+            raise AssertionError(method)
+
+    def run_cli(self, be):
+        import io
+        from contextlib import redirect_stderr
+        from unicli import cli
+        a = cli.build_parser().parse_args(["upgrade", self.MAC, "--url", "http://x/fw.bin"])
+        app = cli.App(a, be, None)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            cli.cmd_upgrade(app)
+        return app.rc, err.getvalue()
+
+    def test_waits_for_new_version(self):
+        # before, then still old twice while it flashes, then the new version
+        rc, out = self.run_cli(self.Backend(["1.0", "1.0", "1.0", "1.1"]))
+        self.assertEqual(rc, 0)
+        self.assertIn("now running 1.1", out)
+        self.assertNotIn("upgrade: done\n", out.replace("now running", ""))
+
+    def test_restart_without_new_version(self):
+        rc, out = self.run_cli(self.Backend(["1.0"], restart_at=3))
+        self.assertEqual(rc, 3)
+        self.assertIn("still reports 1.0", out)
+
+
 class SiteKeyTest(unittest.TestCase):
     MAC = "ac:8b:a9:00:00:42"
 

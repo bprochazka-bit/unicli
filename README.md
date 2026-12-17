@@ -872,14 +872,23 @@ unicli radius ca > unicli-radius-ca.pem       # for devices that check the serve
   accepted with its VLAN, rejected after revocation, and rejected with
   another identity.
 * Switch ports: users log in with 802.1X (PEAP/TTLS as above) on ports in
-  `auto` or `multi_host` mode (not yet tested with a wired 802.1X
-  client). On `mac_based` ports the switch
+  `auto` or `multi_host` mode. Tested on a USW-Lite-8-PoE (7.6.11) with a
+  wired wpa_supplicant client (PEAP/MSCHAPv2, server checked against
+  `unicli radius ca`): blocked (no DHCP) until it logged in, accepted,
+  rejected with a wrong password, and moved to its RADIUS VLAN with
+  `--dynamic-vlan on`. Right after 802.1X is switched on, the switch's
+  authenticator can take a minute before it forwards logins; the first
+  attempt may fail and the client's retry succeeds. On `mac_based` ports the switch
   authenticates the client's MAC address at once (UniFi switches send it
   as user name and password, `AABBCCDDEEFF`, with PAP): a MAC added with
   `radius mac add` is accepted, with its VLAN if it has one (and the
   switch has `--dynamic-vlan on`); any other is rejected and the port
   stays closed to it. Tested on a USW-Lite-8-PoE (7.6.11) with an access
   point on the port: accepted, moved to VLAN 20, and rejected once removed.
+* Removing a user or MAC does not end a session the switch already
+  authorized: the port has re-authentication off, so the client stays
+  in until its link drops or it is idle for 5 minutes (the switch's
+  inactive timeout), then is asked again and rejected.
 * Also tested through an Omada EAP670 (firmware 1.0.9, WPA2/WPA3-Enterprise
   pointed at the built-in server): PEAP and EAP-TLS clients accepted.
 * Wi-Fi MAC authentication (`--mac-auth`, see above) uses the same list.
@@ -1072,8 +1081,8 @@ disassembling `mcad`/`ubntconf` (MIPS16):
   UniFi gateways are not supported.
 * Link aggregation always uses LACP active mode (the firmware's only
   option). There is one mirror session with one source port.
-* 802.1X configuration was verified on the switch, but not with a real
-  supplicant and RADIUS server. ACLs were verified against real traffic.
+* 802.1X was verified with real clients (wired and Wi-Fi) against the
+  built-in RADIUS server. ACLs were verified against real traffic.
 * Going from a static address back to DHCP needs working device SSH (see
   above).
 * The control socket is local only; there is no web UI or remote API.
