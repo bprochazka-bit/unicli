@@ -645,12 +645,20 @@ stopped or disabled, or Kea not listening on that interface).
 `dhcp_server` picks the router's DHCP server for UniCLI's ranges and
 fixed addresses. Changing it migrates them: UniCLI removes its own from
 the old server first, then makes them on the new one, so two servers
-never hand out the same pool. Kea gets the router address and DNS from the
-interface. UniCLI enables Kea when it first needs it, and disables it
-again only if UniCLI enabled it and no subnet is left. Leases are not
-copied; clients renew from the new server, which offers the address they
-ask for if it is free. Only Kea and dnsmasq are supported. ISC DHCP is
+never hand out the same pool: UniCLI first saves its ranges on the new
+server, so if the router refuses them the old one keeps serving. Then it
+stops the old server and starts the new one, a gap of a few seconds. Kea
+subnets offer the router's address as gateway and DNS, as dnsmasq does,
+and ping an address before offering it. Leases are not copied, and the
+ping keeps Kea from offering an address a client still holds from
+dnsmasq. Kea's lease time is its own setting (4000 s by default; UniCLI's
+dnsmasq ranges use dnsmasq's default of one day). UniCLI enables Kea when
+it first needs it, and disables it again only if UniCLI enabled it and no
+subnet is left. Only Kea and dnsmasq are supported. ISC DHCP is
 end-of-life.
+
+Tested on OPNsense 26.7 with the LAN: takeover on dnsmasq, then to Kea
+(offers with gateway and DNS, fixed addresses, a full lease) and back.
 
 `takeover` brings a range the router serves on a site network under
 UniCLI, keeping its pool (clients keep their addresses) and its fixed

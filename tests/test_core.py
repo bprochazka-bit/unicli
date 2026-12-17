@@ -806,6 +806,12 @@ class FakeOPNsense:
                 ["lan", "opt1"] + list(self.assigned)}}}}
         if path == "kea/service/status":
             return {"status": "running" if self.kea["enabled"] == "1" else "disabled"}
+        if path.startswith("kea/dhcpv4/getSubnet/"):
+            x = next(x for x in self.kea["subnets"] if x["uuid"] == path.split("/")[-1])
+            od = x.get("option_data") or {}
+            return {"subnet4": {"ping_check": x.get("ping_check", "0"), "option_data": {
+                k: {v: {"value": v, "selected": 1}} if v else {"": {"value": "", "selected": 0}}
+                for k, v in (("routers", od.get("routers")), ("domain_name_servers", od.get("domain_name_servers")))}}}
         if path == "kea/dhcpv4/searchSubnet":
             return {"rows": [dict(x) for x in self.kea["subnets"]]}
         if path == "kea/dhcpv4/searchReservation":
@@ -1010,8 +1016,14 @@ class SiteNetworkTest(unittest.TestCase):
         (sub,) = opn.kea["subnets"]
         ifn = next(k for k, v in opn.assigned.items() if v["ipaddr"] == "10.20.0.1")
         self.assertNotIn("interface", sub)
-        self.assertEqual((sub["subnet"], sub["pools"], sub["option_data_autocollect"], sub["description"]),
-                         ("10.20.0.0/24", "10.20.0.100-10.20.0.199", "1", "unicli vlan 20"))
+        self.assertEqual((sub["subnet"], sub["pools"], sub["option_data"], sub["ping_check"], sub["description"]),
+                         ("10.20.0.0/24", "10.20.0.100-10.20.0.199",
+                          {"routers": "10.20.0.1", "domain_name_servers": "10.20.0.1"}, "1", "unicli vlan 20"))
+        # a subnet without the options (made by an older UniCLI) is corrected
+        sub["option_data"] = {}
+        opn.calls.clear()
+        ctl.api_provision(self.fw)
+        self.assertEqual(sub["option_data"]["routers"], "10.20.0.1")
         self.assertEqual([(r["hw_address"], r["ip_address"], r["hostname"], r["subnet"]) for r in opn.kea["reservations"]],
                          [("02:00:00:00:fa:01", "10.20.0.20", "printer", sub["uuid"])])
         self.assertEqual((opn.kea["enabled"], opn.kea["interfaces"]), ("1", [ifn]))

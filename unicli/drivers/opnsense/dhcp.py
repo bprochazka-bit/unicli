@@ -16,8 +16,11 @@ enabled when UniCLI first gives it a subnet, on the interfaces UniCLI
 serves; UniCLI turns it off again only if it turned it on and no subnet is
 left.  Kea picks a subnet by the address of the interface a request comes
 in on, so UniCLI's subnets name no interface (on OPNsense that field is
-for client matching); they take the router address and DNS from that
-interface (option_data_autocollect).
+for client matching); the router address and DNS are the
+interface's address in the subnet: UniCLI sets the router and DNS options
+to it explicitly (OPNsense's autocollect needs the interface field), as
+dnsmasq hands them out, and turns on Kea's ping check, so an address a
+client still holds from the previous server is not offered again.
 """
 
 from __future__ import annotations
@@ -169,7 +172,8 @@ def host_reservations(d: dict, network: ipaddress.IPv4Network) -> list[dict]:
 def apply(api, backend: str, want: dict, takeover: dict, state: dict) -> dict:
     """Converge UniCLI's DHCP scopes.
 
-    want: {vid: {"interface", "network" (CIDR), "start", "end", "reservations"}}
+    want: {vid: {"interface", "network" (CIDR), "router" (address), "start", "end",
+    "reservations"}}
     for every site network that has DHCP; takeover: {vid: {"dnsmasq_ranges",
     "dnsmasq_hosts", "kea_subnets", "kea_reservations"}} objects of the
     router's own to replace; state: what UniCLI did to Kea's general
@@ -313,13 +317,16 @@ def _kea(api, d: dict, want: dict, state: dict, gone: dict, nets: dict) -> bool:
     uuid = {vid: s["uuid"] for vid, s in keep_sub.items()}
     for vid, w in want.items():
         body = {"subnet4": {"subnet": w["network"], "pools": f"{w['start']}-{w['end']}",
-                            "option_data_autocollect": "1", "description": desc(vid)}}
+                            "option_data_autocollect": "0", "ping_check": "1",
+                            "option_data": {"routers": w["router"], "domain_name_servers": w["router"]},
+                            "description": desc(vid)}}
         if vid not in uuid:
             r = api.change("kea/dhcpv4/addSubnet", body)
             uuid[vid] = r.get("uuid") or next(
                 s["uuid"] for s in api.rows("kea/dhcpv4/searchSubnet") if s.get("description") == desc(vid))
             dirty = True
-        elif _pool(keep_sub[vid].get("pools")) != (w["start"], w["end"]):
+        elif _pool(keep_sub[vid].get("pools")) != (w["start"], w["end"]) or \
+                _kea_options(api, uuid[vid]) != (w["router"], w["router"], "1"):
             api.change(f"kea/dhcpv4/setSubnet/{uuid[vid]}", body)
             dirty = True
     for k in sorted(wanted_res - set(have_res)):
@@ -330,6 +337,18 @@ def _kea(api, d: dict, want: dict, state: dict, gone: dict, nets: dict) -> bool:
     if not want:
         dirty |= _kea_general(api, kea, want, state, gone, nets)
     return dirty
+
+
+def _kea_options(api, uuid: str) -> tuple:
+    """(routers, dns, ping_check) of a Kea subnet."""
+    s = api.call(f"kea/dhcpv4/getSubnet/{uuid}").get("subnet4") or {}
+    od = s.get("option_data") or {}
+
+    def val(v):
+        if isinstance(v, dict):  # a list field: the selected options
+            return ",".join(k for k, x in v.items() if isinstance(x, dict) and str(x.get("selected")) == "1" and k)
+        return str(v or "")
+    return val(od.get("routers")), val(od.get("domain_name_servers")), str(s.get("ping_check") or "0")
 
 
 def _kea_general(api, kea: dict, want: dict, state: dict, gone: dict, nets: dict) -> bool:

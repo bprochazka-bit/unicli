@@ -452,6 +452,7 @@ class OPNsenseDriver(PushDriver):
         # 3. DHCP (dnsmasq or Kea, see dhcp.py)
         want = {vid: {"interface": ifname[vid],
                       "network": str(ipaddress.IPv4Interface(n["subnet"]).network),
+                      "router": str(ipaddress.IPv4Interface(n["subnet"]).ip),
                       "start": n["dhcp"]["start"], "end": n["dhcp"]["end"],
                       "reservations": n.get("reservations") or []}
                 for vid, n in dnets.items() if n["dhcp"]}
