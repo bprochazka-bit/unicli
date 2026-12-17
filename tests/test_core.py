@@ -2572,6 +2572,8 @@ class RouterMacsTest(unittest.TestCase):
         self.assertEqual(_port_media({"supported_media": ["autoselect", "2500Base-T", "1000baseT"]}), "RJ45")
         self.assertEqual(_port_media({"media": "1000baseSX <full-duplex>"}), "SFP")
         self.assertEqual(_port_media({"supported_media": ["10Gbase-Twinax"]}), "SFP+")
+        self.assertEqual(_port_media({"macaddr": "00:00:00:00:00:00", "supported_media": [], "media": None}),
+                         "virtual")                                               # Zenarmor's zen0
         m = drv.macs({"mac": "02:00:00:00:fa:01"})
         self.assertEqual(m, {"02:00:00:00:fa:01": None, "02:00:00:00:fa:10": 1, "02:00:00:00:fa:11": 2,
                              "02:00:00:00:fa:12": None})

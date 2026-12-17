@@ -254,7 +254,8 @@ class PortsView:
             else:
                 self.s.put(cy + 3, rx, f"{used:.1f} W", C.text)
         up = sum(1 for p in ports if p.get("up"))
-        self.s.put(cy + 5, rx, f"{up}/{n} links up", C.text)
+        real = sum(1 for p in ports if p.get("media") != "virtual")   # not counting virtual interfaces
+        self.s.put(cy + 5, rx, f"{up}/{real} links up", C.text)
         ly = y + body_h + 2
         x = 2
         for sym, attr, label in (("●", C.g1000, "1G"), ("●", C.g100, "100M"), ("●", C.g10, "10M"),
@@ -275,6 +276,18 @@ class PortsView:
         if p.get("poe_capable"):
             powered = p.get("poe_enable") and float(p.get("poe_power") or 0) > 0
             self.s.put(y, x + jw - 3, "ϟ" if powered else "·", C.poe if powered else C.down)
+        if p.get("media") == "virtual":   # no hardware: a dashed outline, no pins
+            self.s.put(y + 1, x, "┌" + "╌" * (jw - 2) + "┐", frame)
+            for r in (2, 3):
+                self.s.put(y + r, x, "╎", frame)
+                self.s.put(y + r, x + jw - 1, "╎", frame)
+            self.s.put(y + 2, x + 1, "virt".center(jw - 2)[:jw - 2], C.dim)
+            self.s.put(y + 4, x, "└" + "╌" * (jw - 2) + "┘", frame)
+            num = str(p["port"])
+            self.s.put(y + 5, x + (jw - 1 - len(num)) // 2, num, C.accent if selected else C.text)
+            if selected:
+                self.s.put(y + 6, x + (jw - 2) // 2, "▲", C.accent)
+            return
         self.s.put(y + 1, x, "┌" + "─" * (jw - 2) + "┐", frame)
         self.s.put(y + 2, x, "│", frame)
         if p.get("enabled") is False:

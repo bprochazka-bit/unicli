@@ -59,7 +59,10 @@ _SFP_MEDIA = re.compile(r"(?i)\b\d+G?base-?(SR|LR|ER|LRM|SX|LX|ZR|CX|CR|SFI|AOC|
 
 def _port_media(r: dict) -> str:
     """'SFP+' / 'SFP' for a cage (also an empty one: its supported media),
-    'RJ45' for copper."""
+    'RJ45' for copper, 'virtual' for an interface with no hardware behind it."""
+    if (r.get("macaddr") or "00:00:00:00:00:00") == "00:00:00:00:00:00" and not r.get("supported_media") \
+            and not r.get("media"):
+        return "virtual"   # listed as physical but no hardware address or media: e.g. Zenarmor's zen0
     kinds = list(r.get("supported_media") or []) + [r.get("media") or ""]
     if any(_SFP_MEDIA.search(k) for k in kinds):
         fast = any(re.search(r"(?i)\b(10|25|40|100)Gbase", k) for k in kinds)
