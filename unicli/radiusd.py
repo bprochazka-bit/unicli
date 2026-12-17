@@ -521,6 +521,33 @@ _LOGIN = re.compile(r"Auth: \(\d+\) +(Login OK|Login incorrect)(?: \((.*?)\))?: 
 _CN_MISMATCH = re.compile(r"Certificate CN \((.*?)\) does not match specified value \((.*?)\)")
 
 
+SESSION_DAYS = 30  # accepted logins remembered this long (to end them on removal)
+
+
+def record_session(store, station: str, kind: str, name: str, device: str, port: str | None) -> None:
+    """Remember where a login was accepted: removing the user or MAC can
+    then end the session on that device (a switch keeps an authorized port
+    open until the link drops; an AP keeps the station)."""
+    now = int(time.time())
+    sess = {m: x for m, x in (store.get_setting("radius_sessions") or {}).items()
+            if now - x.get("ts", 0) < SESSION_DAYS * 86400}
+    sess[station] = {"kind": kind, "name": name, "device": device,
+                     "port": port if port not in (None, "", "0") else None, "ts": now}
+    store.set_setting("radius_sessions", sess)
+
+
+def sessions_of(store, kind: str, name: str) -> dict[str, dict]:
+    """Remembered sessions of one user / MAC / certificate name, by station MAC."""
+    return {m: x for m, x in (store.get_setting("radius_sessions") or {}).items()
+            if x.get("kind") == kind and x.get("name") == name}
+
+
+def forget_session(store, station: str) -> None:
+    sess = dict(store.get_setting("radius_sessions") or {})
+    if sess.pop(station, None) is not None:
+        store.set_setting("radius_sessions", sess)
+
+
 class Supervisor:
     def __init__(self, store, run_dir: str = RUN_DIR, exe: str | None = None):
         self.store = store
@@ -605,6 +632,7 @@ class Supervisor:
     def _read(self, proc) -> None:
         names = {c["ip"]: c for c in clients(self.store.devices())}
         inner: dict[str, str] = {}  # user -> why the inner (tunneled) login failed
+        inner_ok: tuple[str, str, float] | None = None  # (client, inner user, when): PEAP/TTLS
         for line in proc.stdout:
             line = line.rstrip()
             if line:
@@ -620,6 +648,8 @@ class Supervisor:
             if "via TLS tunnel" in line:
                 if ok != "Login OK" and why:
                     inner[user] = why
+                elif ok == "Login OK":
+                    inner_ok = (client, user, time.monotonic())
                 continue
             if ok != "Login OK":
                 why = inner.pop(user, why) or ""
@@ -627,6 +657,11 @@ class Supervisor:
                        "wrong password" if "Response is incorrect" in why else
                        "certificate revoked" if "revoked" in why.lower() else why)
             short = client
+            # PEAP/TTLS: the outer identity may be anonymous; the inner login just before names the user
+            who = user
+            if ok == "Login OK" and inner_ok and inner_ok[0] == client and time.monotonic() - inner_ok[2] < 10:
+                who = inner_ok[1]
+            inner_ok = None
             ap = next((c for c in names.values() if c["name"] == client or f"ap_{c['mac'].replace(':', '')}" == client),
                       None)
             mac = norm_mac(user) if "via TLS tunnel" not in line and norm_mac(user) == norm_mac(station or "") else None
@@ -637,10 +672,17 @@ class Supervisor:
                        + (f" on {ap['name'] if ap else short} port {port}" if port not in ("0", "") else
                           f" via {ap['name'] if ap else short}"))
             else:
-                msg = f"{'accepted' if ok == 'Login OK' else 'rejected'} {user}" + (
+                msg = f"{'accepted' if ok == 'Login OK' else 'rejected'} {who}" + (
+                    f" (as {user})" if who != user else "") + (
                     f" ({station.lower().replace('-', ':')})" if station else "") + f" via {ap['name'] if ap else short}"
             if why and ok != "Login OK":
                 msg += f": {why}"
+            if ok == "Login OK" and ap and norm_mac(station or ""):
+                try:
+                    record_session(self.store, norm_mac(station), "mac" if mac else "user",
+                                   mac or who, ap["mac"], port)
+                except Exception:  # noqa: BLE001
+                    log.exception("radius: could not record session")
             try:
                 self.store.event(ap["mac"] if ap else None, "radius", msg)
             except Exception:  # noqa: BLE001 -- the store may be busy; the journal has it

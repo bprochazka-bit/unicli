@@ -492,10 +492,12 @@ def _radius_user(app: App):
     if sub not in ("add", "set", "remove") or not a.arg:
         raise APIError("unicli radius user list | add NAME [--vlan N] | set NAME [--vlan N|none] [--password] "
                        "| remove NAME")
+    since = time.time() - 1
     if sub == "remove":
         r = app.be.call("radius_user_remove", name=a.arg)
         if not app.out(r):
             print(f"removed user {a.arg}")
+        _session_notes(app, since)
         return
     kw = {"name": a.arg, "create": sub == "add"}
     if a.vlan is not None:
@@ -506,6 +508,17 @@ def _radius_user(app: App):
     if not app.out(r):
         u = r[a.arg]
         print(f"user {a.arg}: " + (f"VLAN {u['vlan']}" if u["vlan"] else "the port's or SSID's own VLAN"))
+    _session_notes(app, since)
+
+
+def _session_notes(app: App, since: float) -> None:
+    """Print what happened to the sessions of a removed / changed login."""
+    sys.stdout.flush()
+    for e in app.be.call("events", limit=50):
+        m = e["message"] or ""
+        if e["kind"] == "radius" and e["ts"] >= since and (
+                m.startswith(("ended the session", "could not end", "no session")) or "cannot end" in m):
+            app.note(m)
 
 
 def _radius_mac(app: App):
@@ -524,10 +537,12 @@ def _radius_mac(app: App):
     if sub not in ("add", "set", "remove") or not a.arg:
         raise APIError("unicli radius mac list | add MAC [--name NAME] [--vlan N] | set MAC [--name NAME] "
                        "[--vlan N|none] | remove MAC")
+    since = time.time() - 1
     if sub == "remove":
         r = app.be.call("radius_mac_remove", mac=a.arg)
         if not app.out(r):
             print(f"removed MAC {a.arg}")
+        _session_notes(app, since)
         return
     kw = {"mac": a.arg, "create": sub == "add"}
     if a.vlan is not None:
@@ -540,6 +555,7 @@ def _radius_mac(app: App):
         x = r[m]
         print(f"MAC {m}" + (f" ({x['name']})" if x["name"] else "") + ": "
               + (f"VLAN {x['vlan']}" if x["vlan"] else "the port's or SSID's own VLAN"))
+    _session_notes(app, since)
 
 
 def _radius_cert(app: App):
@@ -560,10 +576,12 @@ def _radius_cert(app: App):
     if sub not in ("issue", "set", "revoke") or not a.arg:
         raise APIError("unicli radius cert list | issue NAME [--vlan N] [--days N] [--format p12|pem] [-o FILE] "
                        "| set NAME --vlan N|none | revoke NAME")
+    since = time.time() - 1
     if sub == "revoke":
         r = app.be.call("radius_cert_revoke", name=a.arg)
         if not app.out(r):
             print(f"certificate for {a.arg} revoked")
+        _session_notes(app, since)
         return
     if sub == "set":
         if a.vlan is None:
@@ -571,6 +589,7 @@ def _radius_cert(app: App):
         r = app.be.call("radius_cert_set", name=a.arg, vlan=None if a.vlan == "none" else a.vlan)
         if not app.out(r):
             print(f"certificate for {a.arg}: " + (f"VLAN {a.vlan}" if a.vlan != "none" else "the port's or SSID's own VLAN"))
+        _session_notes(app, since)
         return
     import base64
     fmt = a.format or "p12"

@@ -239,6 +239,13 @@ class Driver:
         """Ask the device to catch up now. Returns whether that was possible."""
         return False
 
+    def end_session(self, dev: dict, station: str, port: str | None) -> str | None:
+        """End a RADIUS-authorized session (802.1X / MAC authentication)
+        of station on this device, so it has to log in again.  Returns
+        None when ended, "none" when the device had no such session; raises
+        on failure; NotImplementedError when the device cannot do it."""
+        raise NotImplementedError
+
     def clients(self, dev: dict, ports: list[dict]) -> list[dict]:
         """Learned clients: dicts with mac, port, vlan, ip; access points
         add ssid, band (2g, 5g, 6g), signal (dBm) and hostname where they

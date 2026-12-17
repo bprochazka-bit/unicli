@@ -527,6 +527,31 @@ class UniFiDriver(Driver):
                 break
         return False
 
+    def end_session(self, dev: dict, station: str, port: str | None) -> str | None:
+        """Switch: clear the authentication session (the port closes to the
+        station until it logs in again).  AP: deauthenticate the station on
+        every hostapd interface; it reconnects and logs in again."""
+        mac = station.upper()
+        if not re.fullmatch(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}", mac):
+            raise APIError(f"bad station MAC {station!r}")
+        if self.is_ap(dev):
+            cmd = ("for s in /var/run/hostapd/*; do [ -S \"$s\" ] && "
+                   f"hostapd_cli -p /var/run/hostapd -i \"${{s##*/}}\" deauthenticate {mac.lower()}; done; true")
+        else:
+            cmd = f'cli -c "clear authentication sessions mac {mac}"'
+        err: Exception | None = None
+        for u, p in self.ssh_candidates(dev):
+            try:
+                with DeviceSSH(dev["ip"], u, p, timeout=8) as s:
+                    rc, out = s.run(cmd, timeout=20)
+            except SSHError as e:
+                err = e
+                continue
+            if rc != 0:
+                raise APIError(f"{dev.get('name') or dev['mac']}: {out.strip() or f'exit {rc}'}")
+            return "none" if "No Auth Manager sessions" in out else None
+        raise APIError(f"{dev.get('name') or dev['mac']}: SSH failed ({err})")
+
     # ------------------------------------------------------------------
     # adoption
     # ------------------------------------------------------------------

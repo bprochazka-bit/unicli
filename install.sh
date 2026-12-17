@@ -28,3 +28,4 @@ systemctl daemon-reload
 echo "installed. Service mode:   systemctl enable --now unicli"
 echo "           DHCP only:      systemctl enable --now unicli-dhcp"
 echo "           RADIUS server:  apt install freeradius; unicli radius server enable"
+echo "after an update, restart what runs: systemctl try-restart unicli unicli-dhcp unicli-radius"

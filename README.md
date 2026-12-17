@@ -885,10 +885,19 @@ unicli radius ca > unicli-radius-ca.pem       # for devices that check the serve
   switch has `--dynamic-vlan on`); any other is rejected and the port
   stays closed to it. Tested on a USW-Lite-8-PoE (7.6.11) with an access
   point on the port: accepted, moved to VLAN 20, and rejected once removed.
-* Removing a user or MAC does not end a session the switch already
-  authorized: the port has re-authentication off, so the client stays
-  in until its link drops or it is idle for 5 minutes (the switch's
-  inactive timeout), then is asked again and rejected.
+* Removing a user or MAC, revoking a certificate, or changing its VLAN
+  ends its sessions: UniCLI remembers where each login was accepted (for
+  30 days) and clears it there over device SSH: on a UniFi switch the
+  port's authentication session (`clear authentication sessions mac`),
+  so the port closes to the client until it logs in again; on a UniFi AP
+  the station is deauthenticated and reconnects. The command reports it
+  ("ended the session of bob (aa:bb:…) on usw port 6 (user removed)"),
+  and so do the events. Without that (no SSH, or other vendors) the switch
+  keeps the client in until its link drops or it is idle for 5 minutes,
+  as port re-authentication is off. A changed password does not end
+  sessions. Tested on the USW-Lite-8-PoE: a MAC and a PEAP user were cut
+  off within two seconds of removal. With PEAP/TTLS the events name the
+  inner user ("accepted bob (as anonymous) …").
 * Also tested through an Omada EAP670 (firmware 1.0.9, WPA2/WPA3-Enterprise
   pointed at the built-in server): PEAP and EAP-TLS clients accepted.
 * Wi-Fi MAC authentication (`--mac-auth`, see above) uses the same list.

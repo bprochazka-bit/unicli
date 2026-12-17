@@ -2643,6 +2643,88 @@ class UniFiAPTest(unittest.TestCase):
         self.assertNotIn("local", ctl.radius_profiles())
         self.assertEqual(sup.wanted(), (None, {}))
 
+    def test_radius_removal_ends_sessions(self):
+        import io
+        from unicli import radiusd
+        ctl, store, drv = self.ctl, self.store, self.drv
+        ctl._systemctl = lambda *a: "inactive"
+        ctl.route_source = lambda ip: "10.0.0.1"
+        self._adopted()
+        ctl.api_radius_server(enable=True)
+        ctl.api_radius_user_set("bob", password="bobs-password", create=True)
+        ctl.api_radius_mac_set("aa:bb:cc:00:00:09", name="printer", create=True)
+        ended = []
+
+        def end(dev, station, port):
+            ended.append((dev["mac"], station, port))
+            if station == "aa:bb:cc:00:00:07":
+                raise RuntimeError("SSH failed")
+            return "none" if station == "aa:bb:cc:00:00:08" else None
+        drv.end_session = end
+        sup = radiusd.Supervisor(store, run_dir=self.tmp.name)
+        sup._read(type("P", (), {"stdout": io.StringIO(
+            # PEAP with an anonymous outer identity: the inner login names the user
+            "Auth: (9) Login OK: [bob] (from client ap_ac8ba9000077 port 0 via TLS tunnel)\n"
+            "Auth: (10) Login OK: [anonymous] (from client ap_ac8ba9000077 port 0 cli AA-BB-CC-00-00-02)\n"
+            "Auth: (11) Login OK: [bob] (from client ap_ac8ba9000077 port 6 cli AA-BB-CC-00-00-07)\n"
+            "Auth: (12) Login OK: [AABBCC000009] (from client ap_ac8ba9000077 port 5 cli AA:BB:CC:00:00:09)\n"
+            "Auth: (13) Login OK: [bob] (from client unknown-nas port 1 cli AA-BB-CC-00-00-03)\n")})())
+        self.assertEqual(set(radiusd.sessions_of(store, "user", "bob")), {"aa:bb:cc:00:00:02", "aa:bb:cc:00:00:07"})
+        self.assertIn("accepted bob (as anonymous) (aa:bb:cc:00:00:02) via U6-Pro",
+                      [e["message"] for e in store.events(20)])
+        # a password change keeps the sessions; a VLAN change ends them (the VLAN is given at login)
+        ctl.api_radius_user_set("bob", password="bobs-new-password")
+        self.assertEqual(ended, [])
+        ctl.api_radius_mac_set("aa:bb:cc:00:00:09", vlan=20)
+        self.assertEqual(ended, [(self.MAC, "aa:bb:cc:00:00:09", "5")])
+        ctl.api_radius_user_remove("bob")
+        self.assertEqual(sorted(ended[1:]), [(self.MAC, "aa:bb:cc:00:00:02", None),
+                                             (self.MAC, "aa:bb:cc:00:00:07", "6")])
+        ev = [e["message"] for e in store.events(10) if e["kind"] == "radius"]
+        self.assertIn("ended the session of MAC aa:bb:cc:00:00:09 on U6-Pro port 5 "
+                      "(VLAN changed)", ev)
+        self.assertIn("ended the session of bob (aa:bb:cc:00:00:02) on U6-Pro (user removed)", ev)
+        self.assertIn("could not end the session of bob (aa:bb:cc:00:00:07) on U6-Pro port 6: SSH failed", ev)
+        self.assertEqual(radiusd.sessions_of(store, "user", "bob"), {})
+        # removing again finds nothing left to end; a device that cannot end sessions says so
+        del drv.end_session
+        ctl.api_radius_mac_remove("aa:bb:cc:00:00:09")  # its session was ended with the VLAN change
+        self.assertEqual(len(ended), 3)
+
+    def test_unifi_end_session_commands(self):
+        from unicli.drivers import unifi
+        drv = self.drv
+        dev = self._adopted()
+        ran = []
+
+        class SSH:
+            def __init__(self, host, u, p, timeout=None):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def run(self, cmd, timeout=30):
+                ran.append(cmd)
+                return 0, "No Auth Manager sessions currently exist\n" if "cli -c" in cmd else ""
+        old = unifi.DeviceSSH
+        unifi.DeviceSSH = SSH
+        try:
+            self.assertIsNone(drv.end_session(dev, "aa:bb:cc:00:00:02", None))  # an AP: hostapd
+            self.assertIn("hostapd_cli -p /var/run/hostapd", ran[-1])
+            self.assertIn("deauthenticate aa:bb:cc:00:00:02", ran[-1])
+            drv.is_ap = lambda d: False
+            self.assertEqual(drv.end_session(dev, "aa:bb:cc:00:00:02", "6"), "none")  # a switch: auth manager
+            self.assertEqual(ran[-1], 'cli -c "clear authentication sessions mac AA:BB:CC:00:00:02"')
+            from unicli.controller import APIError
+            with self.assertRaises(APIError):
+                drv.end_session(dev, "aa:bb:cc:00:00:02; reboot", None)
+        finally:
+            unifi.DeviceSSH = old
+
     def _adopted(self):
         self.inform(inform.DEFAULT_KEY)
         self.store.upsert_device(self.MAC, state="adopting", authkey="11" * 16, baseline_cfg=self.base)

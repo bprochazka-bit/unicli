@@ -1248,6 +1248,33 @@ class Controller:
             raise APIError("the built-in RADIUS server has no certificate yet: unicli radius server enable")
         return {"ca": cur["ca"], **radiusd.cert_info(cur["ca"])}
 
+    def _end_sessions(self, kind: str, name: str, why: str) -> None:
+        """End the sessions RADIUS accepted for a user / MAC (kind "user" or
+        "mac") on the devices where they were accepted: switches keep an
+        authorized port open until the link drops, APs keep the station.
+        Outcomes are events ("ended the session of ...")."""
+        for station, x in radiusd.sessions_of(self.store, kind, name).items():
+            dev = self.store.get_device(x["device"])
+            radiusd.forget_session(self.store, station)
+            if not dev or dev["state"] != "adopted":
+                continue
+            drv = self.driver_for(dev)
+            where = (dev["name"] or dev["mac"]) + (f" port {x['port']}" if x.get("port") else "")
+            who = (name if kind == "user" else f"MAC {name}") + (f" ({station})" if station != name else "")
+            try:
+                r = drv.end_session(dev, station, x.get("port"))
+            except NotImplementedError:
+                self.store.event(dev["mac"], "radius", f"{who} {why}: {drv.title} devices cannot end "
+                                 f"its session on {where}; it stays connected until it logs in again")
+                continue
+            except Exception as e:  # noqa: BLE001 -- one device failing must not stop the rest
+                self.store.event(dev["mac"], "radius", f"could not end the session of {who} "
+                                 f"on {where}: {e}")
+                continue
+            self.store.event(dev["mac"], "radius",
+                             f"no session of {who} left on {where}" if r == "none" else
+                             f"ended the session of {who} on {where} ({why})")
+
     def api_radius_user_list(self) -> dict:
         return {n: {"vlan": u.get("vlan")} for n, u in sorted((self.store.get_setting("radius_users") or {}).items())}
 
@@ -1275,10 +1302,13 @@ class Controller:
         u = dict(users.get(name) or {})
         if password is not None:
             u["nt"] = radiusd.nt_hash(password)
+        moved = name in users and users[name].get("vlan") != vlan
         u["vlan"] = vlan
         with self.lock:
             self.store.set_setting("radius_users", {**users, name: u})
             self.store.event(None, "radius", f"user {name} {'changed' if name in users else 'added'}")
+        if moved:  # the VLAN is given at login: log in again to get the new one
+            self._end_sessions("user", name, "VLAN changed")
         return self.api_radius_user_list()
 
     def api_radius_user_remove(self, name: str) -> dict:
@@ -1289,6 +1319,7 @@ class Controller:
         with self.lock:
             self.store.set_setting("radius_users", users)
             self.store.event(None, "radius", f"user {name} removed")
+        self._end_sessions("user", name, "user removed")
         return self.api_radius_user_list()
 
     def api_radius_mac_list(self) -> dict:
@@ -1318,6 +1349,8 @@ class Controller:
         with self.lock:
             self.store.set_setting("radius_macs", {**macs, m: {"name": name, "vlan": vlan}})
             self.store.event(None, "radius", f"MAC {m} {'changed' if m in macs else 'added'}")
+        if m in macs and old.get("vlan") != vlan:
+            self._end_sessions("mac", m, "VLAN changed")
         return self.api_radius_mac_list()
 
     def api_radius_mac_remove(self, mac: str) -> dict:
@@ -1329,6 +1362,7 @@ class Controller:
         with self.lock:
             self.store.set_setting("radius_macs", macs)
             self.store.event(None, "radius", f"MAC {m} removed")
+        self._end_sessions("mac", m, "MAC removed")
         return self.api_radius_mac_list()
 
     # -- EAP-TLS client certificates ------------------------------------------
@@ -1391,10 +1425,13 @@ class Controller:
                 except (TypeError, ValueError):
                     raise APIError("VLAN must be a number") from None
                 radiusd.check_user(name, None, vlan)
+            moved = vlan is not self._KEEP and certs[name].get("vlan") != vlan
             if vlan is not self._KEEP:
                 certs[name] = {**certs[name], "vlan": vlan}
             self.store.set_setting("radius_certs", certs)
             self.store.event(None, "radius", f"certificate for {name} changed")
+        if moved:
+            self._end_sessions("user", name, "VLAN changed")
         return self.api_radius_cert_list()
 
     def api_radius_cert_revoke(self, name: str) -> dict:
@@ -1410,6 +1447,7 @@ class Controller:
             self.store.set_setting("radius_server", srv)
             self.store.set_setting("radius_certs", certs)
             self.store.event(None, "radius", f"certificate for {name} revoked")
+        self._end_sessions("user", name, "certificate revoked")
         return self.api_radius_cert_list()
 
     def _resync_radius(self) -> None:
