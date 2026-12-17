@@ -30,9 +30,15 @@ ALERT_KINDS = {
     "new-host": "a host UniCLI has never seen joins, and nothing makes it known: no friendly name, "
                 "DHCP reservation or MAC authentication entry",
     "device-offline": "a device UniCLI manages stops reporting",
+    "rogue-dhcp": "a DHCP server UniCLI does not know answers on a site network (checked every few minutes "
+                  "with unicli dhcp probe)",
+    "dhcp-down": "the DHCP server a site network should have stops answering (same check)",
 }
 DEFAULT_RULES = {"new-host": {"enabled": False, "random": True, "networks": None},
-                 "device-offline": {"enabled": False}}
+                 "device-offline": {"enabled": False},
+                 "rogue-dhcp": {"enabled": False, "interval": 15},
+                 "dhcp-down": {"enabled": False, "interval": 15}}
+DHCP_KINDS = ("rogue-dhcp", "dhcp-down")
 NOTIFY_TYPES = ("webhook", "command")
 
 

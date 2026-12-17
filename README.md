@@ -227,24 +227,28 @@ mirror and 802.1X roles), details and connected clients for the selected
 port, and recent events.
 
 Everything the CLI can change can also be done from the TUI. It is
-organised in tabs (Tab / Shift-Tab, or F1-F10):
+organised in tabs (Tab / Shift-Tab, or F1-F11): first the whole network
+(F1-F6: Devices, Map, Clients, Networks, Templates, Events), then, after a
+`│` in the tab bar, the selected device (F7-F11: Ports, VLANs, Switch,
+Security, Stats). It opens on Devices, or on Ports with `unicli tui
+DEVICE`.
 
 | Tab | Shows | Does |
 |---|---|---|
+| Devices | every device the controller knows, adopted or not | Enter manages an adopted device or adopts a new one (optionally with a template); `s` scans the network |
+| Map | the topology map, as `unicli topology --map` (reloaded every 30 s) | arrows / PgUp / PgDn / Home / End scroll, `t` layout (auto / across / down), `f` fits the window width or shows full size, `r` reloads |
+| Clients | every host on the site networks, as `unicli clients` (reloaded every 15 s) | `s` / `S` sort column / reverse, `/` filter, `o` online only, `w` all / Wi-Fi / wired, `u` unmanaged only, `a` only hosts at one access point or switch (port), picked from a list (again to clear), `n` only hosts new this week, `!` only hosts with an open alert (marked `!`); Enter shows a host's details and recent changes, `h` its history, `e` sets its friendly name, `x` acknowledges its alerts; `d` reserves its address, `D` removes the reservation, `m` allows it by MAC authentication (or changes its VLAN), `M` removes that |
+| Networks | every site VLAN and each router, switch and access point's part of it | read-only; change site VLANs with `unicli site` |
+| Templates | the switch templates and what each one sets | Enter applies the template to the selected switch after showing what would change; `s` saves the selected switch as a template; `e` edits the description and name pattern; `x` deletes |
+| Events | the full event log | `a` toggles this device / all devices |
 | Ports | front panel, port table, details, events | Enter edits the port: name, enabled, PoE, speed, isolation, 802.1X mode, and VLANs (per VLAN untagged / tagged / not a member, or "tag all"). `L` locate, `p` PoE power-cycle, `c` clear counters, `i` details on small screens |
 | VLANs | VLAN list and a VLAN × port membership grid | `a` add, Enter rename, `x` delete, `m` move management to the VLAN |
 | Switch | each setting with its current value | edit name/LEDs, management address (DHCP/static), STP, LLDP/jumbo, SNMP, syslog/NTP, LAGs, mirroring; actions: locate, re-send configuration, reboot, firmware upgrade (file or URL), show the SSH login, forget |
 | Security | 802.1X and the ACL rules | edit 802.1X and its RADIUS profile or servers; `a` add an IP or MAC rule, Enter edit, `x` delete, `+`/`-` reorder |
-| Devices | every device the controller knows, adopted or not | Enter manages an adopted device or adopts a new one (optionally with a template); `s` scans the network |
 | Stats | stored history for 1h/6h/24h/7d (←→) | CPU, memory, PoE, and per-port uptime, average/peak rates, errors |
-| Events | the full event log | `a` toggles this device / all devices |
-| Site | every site VLAN and each router, switch and access point's part of it | read-only; change site VLANs with `unicli site` |
-| Templates | the switch templates and what each one sets | Enter applies the template to the selected switch after showing what would change; `s` saves the selected switch as a template; `e` edits the description and name pattern; `x` deletes |
-| Clients | every host on the site networks, as `unicli clients` (reloaded every 15 s) | `s` / `S` sort column / reverse, `/` filter, `o` online only, `w` all / Wi-Fi / wired, `u` unmanaged only, `a` only hosts at one access point or switch (port), picked from a list (again to clear), `n` only hosts new this week, `!` only hosts with an open alert (marked `!`); Enter shows a host's details and recent changes, `h` its history, `e` sets its friendly name, `x` acknowledges its alerts; `d` reserves its address, `D` removes the reservation, `m` allows it by MAC authentication (or changes its VLAN), `M` removes that |
-| Map | the topology map, as `unicli topology --map` (reloaded every 30 s) | arrows / PgUp / PgDn / Home / End scroll, `t` layout (auto / across / down), `f` fits the window width or shows full size, `r` reloads |
 
 VLANs, Switch and Security are switch settings: with a router or an access
-point selected they point to the Site tab instead.
+point selected they point to the Networks tab instead.
 
 **Several devices.** The TUI shows one device at a time; its name is on the
 second line, with `(2/3 [ ])` when more are adopted. Press `[` and `]` on
@@ -758,12 +762,15 @@ alerts`, and to each notifier. Rules are off until enabled:
 |---|---|
 | `new-host` | a host UniCLI has never seen joins and nothing makes it known: no friendly name, DHCP reservation or MAC authentication entry. Hosts seen before the rule was enabled are known. Options: `--no-random` (leave out private / random MACs), `--network VLAN\|untagged` (repeat; `all` clears) |
 | `device-offline` | a device UniCLI manages stops reporting |
+| `rogue-dhcp` | a DHCP server UniCLI does not know answers on a site network. The service runs `unicli dhcp probe` every `--interval` minutes (default 15, 5-1440) on the site networks this host has an address on; any offer from a server that isn't the network's expected one is an alert (with its MAC, vendor, the address and router it offered) |
+| `dhcp-down` | the DHCP server a site network should have doesn't answer that check |
 
 New hosts are found by the client history snapshot, so an alert comes
 within about two minutes (in service mode).
 
 ```sh
 unicli alerts enable new-host [--no-random] [--network 20]
+unicli alerts enable rogue-dhcp [--interval 15]     # and dhcp-down
 unicli alerts disable device-offline
 unicli alerts rules                      # rules, notifiers, open count
 unicli alerts                            # open alerts (--all: also acknowledged)
@@ -835,14 +842,19 @@ stopped or disabled, or Kea not listening on that interface).
 
 That is what the routers are configured to do; `unicli dhcp probe` checks
 what actually answers. From this host's interface on each site network
-it sends one DHCPDISCOVER from a made-up, locally administered MAC and
+it sends one DHCPDISCOVER from a made-up, locally administered MAC (the
+same one each time, so switches learn one MAC; it is left out of the
+clients view) and
 lists every offer (server, its MAC, the address, router, DNS and lease
 time) for 5 seconds (`--wait`). It never sends a REQUEST, so no lease is
 taken. It warns about a server UniCLI does not know of (a forgotten or
 rogue one), several answering, an expected one that stays silent, no
 answer at all, and networks this host has no address on (probe those
 with `--interface`, e.g. a VLAN interface). Exit status 3 with warnings.
-Tested on the home LAN (only the router answered) and the lab interfaces.
+Tested on the home LAN (only the router answered) and the lab interfaces. The
+`rogue-dhcp` and `dhcp-down` alerts run it on a schedule. Tested live with
+a throwaway dnsmasq on this host answering only the probe's MAC: alerted
+on the first check.
 
 `dhcp_server` picks the router's DHCP server for UniCLI's ranges and
 fixed addresses. Changing it migrates them: UniCLI removes its own from
@@ -1076,7 +1088,7 @@ unicli radius ca > unicli-radius-ca.pem       # for devices that check the serve
 
 `site add/set/remove` wait until every device has applied the change and
 then print the status; the exit status is 3 if something did not converge.
-The TUI's Site tab shows the same status.
+The TUI's Networks tab shows the same status.
 
 ### Shared site key (optional)
 

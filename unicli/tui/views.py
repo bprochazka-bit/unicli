@@ -1011,7 +1011,7 @@ class EventsView(ListView):
 class SiteView(EventsView):
     """Site networks: each VLAN and every device's part of it (read-only;
     change them with `unicli site`)."""
-    name = "Site"
+    name = "Networks"
     hints = [("↑↓", "scroll")]
     help = [("↑↓ PgUp PgDn", "scroll"),
             ("", "site VLANs are changed with: unicli site add|set|remove VLAN ...")]

@@ -1911,6 +1911,8 @@ def cmd_alerts(app: App):
                 opts.append("random MACs too" if v.get("random", True) else "no random MACs")
                 opts.append("networks " + ", ".join(n or "untagged" for n in v["networks"]) if v.get("networks")
                             else "every network")
+            if k in ("rogue-dhcp", "dhcp-down"):
+                opts.append(f"every {v.get('interval') or 15} min")
             rows.append([k, "on" if v.get("enabled") else "off", "; ".join(opts) or "-", r["kinds"][k]])
         table(rows, ["RULE", "STATE", "OPTIONS", "ALERTS WHEN"])
         print()
@@ -1921,7 +1923,7 @@ def cmd_alerts(app: App):
         print(f"\n{r['open']} open alert(s)")
     elif act in ("enable", "disable"):
         if len(rest) != 1:
-            sys.exit(f"usage: unicli alerts {act} new-host|device-offline")
+            sys.exit(f"usage: unicli alerts {act} new-host|device-offline|rogue-dhcp|dhcp-down")
         kw = {"kind": rest[0], "enabled": act == "enable"}
         if a.no_random:
             kw["random"] = False
@@ -1929,11 +1931,16 @@ def cmd_alerts(app: App):
             kw["random"] = True
         if a.network:
             kw["nets"] = [] if a.network == ["all"] else a.network
+        if a.interval is not None:
+            kw["interval"] = a.interval
         r = app.be.call("alert_rule", **kw)
         if not app.out(r):
             print(f"{r['kind']}: {'on' if r['enabled'] else 'off'}")
             if r["kind"] == "new-host" and r["enabled"]:
                 app.note("hosts already seen count as known; alerts are for MACs first seen from now on")
+            if r["kind"] in ("rogue-dhcp", "dhcp-down") and r["enabled"]:
+                app.note(f"the service runs unicli dhcp probe every {r.get('interval') or 15} minutes on the site "
+                         "networks this host has an address on; try it now: unicli dhcp probe")
     elif act == "notify":
         sub = rest[0] if rest else "list"
         if sub == "list":
@@ -2246,7 +2253,8 @@ def build_parser() -> argparse.ArgumentParser:
             dev=False)
     p.add_argument("action", nargs="?", default="list",
                    choices=("list", "ack", "rules", "enable", "disable", "notify", "test"))
-    p.add_argument("rest", nargs="*", help="ack: IDs or all; enable/disable: a rule (new-host, device-offline); "
+    p.add_argument("rest", nargs="*", help="ack: IDs or all; enable/disable: a rule (new-host, device-offline, "
+                   "rogue-dhcp, dhcp-down); "
                    "notify: add webhook URL | add command PATH | remove N")
     p.add_argument("--all", action="store_true", help="list: also acknowledged alerts")
     p.add_argument("-n", "--limit", type=int, default=100)
@@ -2255,6 +2263,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--random", action="store_true", help="enable new-host: include random MACs again")
     p.add_argument("--network", action="append", metavar="VLAN|untagged|all",
                    help="enable new-host: only on this site network (repeat; 'all' clears)")
+    p.add_argument("--interval", type=int, metavar="MIN", help="enable rogue-dhcp / dhcp-down: minutes between "
+                   "DHCP checks (5-1440, default 15)")
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
                    "instead of JSON")
     p = add("ssh-creds", cmd_ssh_creds, "show or change the SSH login pushed to devices", dev=False)

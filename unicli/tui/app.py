@@ -17,26 +17,30 @@ from .templates import TemplatesView
 from .views import DevicesView, EventsView, SecurityView, SiteView, StatsView, SwitchView, VlansView
 
 MIN_W, MIN_H = 80, 24
-GLOBAL_HELP = [("Tab / Shift-Tab", "next / previous tab"), ("F1-F11", "jump to a tab"),
+GLOBAL_HELP = [("Tab / Shift-Tab", "next / previous tab"), ("F1-F11", "jump to a tab: F1-F6 the whole "
+               "network (Devices Map Clients Networks Templates Events), F7-F11 the selected device (Ports "
+               "VLANs Switch Security Stats)"),
                ("[ ]", "previous / next device"), ("r", "refresh now"), ("?", "this help"),
                ("q", "quit"), ("Esc", "close a dialog")]
 
 
 class TUI:
-    def __init__(self, win, be, settings, model: Model, poller: Poller):
+    def __init__(self, win, be, settings, model: Model, poller: Poller, on_device: bool = False):
         self.s = Screen(win)
         self.win, self.be, self.settings, self.m, self.poller = win, be, settings, model, poller
         self.frame = 0
         self.status = ("", 0, 0.0, False)  # text, attr, time, sticky
         self.overlay = None
-        self.views = [PortsView(self), VlansView(self), SwitchView(self), SecurityView(self),
-                      DevicesView(self), StatsView(self), EventsView(self), SiteView(self), TemplatesView(self),
-                      ClientsView(self), TopologyView(self)]
+        # the whole network first, then the selected device (a │ between them in the tab bar)
+        self.views = [DevicesView(self), TopologyView(self), ClientsView(self), SiteView(self),
+                      TemplatesView(self), EventsView(self),
+                      PortsView(self), VlansView(self), SwitchView(self), SecurityView(self), StatsView(self)]
+        self.device_tabs = 6          # index of the first per-device tab
         try:
             self.roles = {d["name"]: d["role"] for d in be.call("drivers")}
         except Exception:  # noqa: BLE001 - older service
             self.roles = {}
-        self.tab = 0
+        self.tab = self.device_tabs if on_device else 0   # unicli tui DEVICE: start on its ports
 
     @property
     def view(self):
@@ -188,7 +192,7 @@ class TUI:
                     self.s.put(3, 2, f"{self.view.name}: switch settings; this device is a"
                                      f"{'n' if role[:1] in 'aeiou' else ''} {role or 'device'} "
                                      f"({self.m.device.get('model_display') or ''}).", C.dim, maxw=w - 4)
-                    self.s.put(4, 2, "Its VLANs come from the site networks: see the Site tab (F8).", C.dim,
+                    self.s.put(4, 2, "Its VLANs come from the site networks: see the Networks tab (F4).", C.dim,
                                maxw=w - 4)
                 else:
                     self.view.draw(2, h - 3, w)
@@ -211,7 +215,7 @@ class TUI:
         room = w - x - 2
 
         def width(a, b):
-            return sum(len(lb) + 1 for lb in labels[a:b])
+            return sum(len(lb) + 1 for lb in labels[a:b]) + (2 if a < self.device_tabs < b else 0)
         # the first tab shown: scroll right until the active one fits (with "‹ " in front when scrolled)
         first = 0
         while first < self.tab and width(first, self.tab + 1) + (2 if first else 0) > room:
@@ -222,6 +226,8 @@ class TUI:
             if x + len(labels[i]) + 1 >= w - (2 if i < len(labels) - 1 else 0):
                 self.s.put(0, min(x + 1, w - 2), "›", C.tab)
                 break
+            if i == self.device_tabs and i != first:
+                x = self.s.put(0, x + 1, "│", C.tab)   # network-wide tabs │ the selected device's
             x = self.s.put(0, x + 1, labels[i], C.tab_active if i == self.tab else C.tab)
         if x + len(right) + 2 <= w:
             self.s.put(0, w - len(right), right, C.tab)
@@ -309,7 +315,7 @@ def run(be, settings, device: str | None = None, interval: float = 2.0) -> int:
         init_colors()
         win.keypad(True)
         win.timeout(250)
-        ui = TUI(win, be, settings, model, poller)
+        ui = TUI(win, be, settings, model, poller, on_device=bool(device))
         while True:
             ui.draw()
             try:

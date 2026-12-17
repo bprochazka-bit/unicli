@@ -537,6 +537,13 @@ class Controller:
                 self._enforce_paths(self.networks())
             except Exception:
                 log.exception("VLAN path check failed")
+        rules = alerts.config(self.store)["rules"]
+        on = [rules[k] for k in alerts.DHCP_KINDS if rules[k].get("enabled")]
+        if on and not self._dhcp_watch_busy:
+            every = max(5, min(int(r.get("interval") or 15) for r in on)) * 60
+            if time.time() - self._dhcp_watch_at >= every:
+                self._dhcp_watch_at, self._dhcp_watch_busy = time.time(), True
+                threading.Thread(target=self._dhcp_watch, name="dhcp-watch", daemon=True).start()
         if time.time() - max(self._history_at, self._history_try) > self.HISTORY_EVERY:
             self._history_try = time.time()
             try:
@@ -1145,6 +1152,51 @@ class Controller:
                                          f"unicli dhcp takeover {'untagged' if vid == '0' else vid}")
         return {"networks": res, "other": other}
 
+    def dhcp_probe_mac(self) -> str:
+        """The made-up MAC the DHCP probe asks from: one per controller, so
+        switches learn one MAC (left out of the clients view), not a new
+        one every run."""
+        m = self.store.get_setting("dhcp_probe_mac")
+        if not m:
+            m = dhcpprobe.probe_mac()
+            self.store.set_setting("dhcp_probe_mac", m)
+        return m
+
+    _dhcp_watch_at = 0.0
+    _dhcp_watch_busy = False
+
+    def _dhcp_watch(self) -> None:
+        """The scheduled DHCP check behind the rogue-dhcp and dhcp-down alerts."""
+        try:
+            res = self.api_dhcp_probe()
+        except Exception as e:  # noqa: BLE001
+            log.warning("scheduled DHCP probe failed: %s", e)
+            return
+        finally:
+            self._dhcp_watch_busy = False
+        for key, e in res.items():
+            if not e.get("interface") or e.get("error"):
+                continue   # this host is not on that network: nothing to say
+            label = networks.label(e["network"]) + (f" ({e['name']})" if e.get("name") else "")
+            for o in e["offers"]:
+                if o.get("known"):
+                    continue
+                srv = o.get("server") or o.get("from")
+                self.alert("rogue-dhcp", f"unknown DHCP server {srv}"
+                           + (" (this host)" if o.get("from_mac") == "this host" else
+                              f" ({o['from_mac']}, {oui_vendor(o['from_mac']) or 'unknown vendor'})"
+                              if o.get("from_mac") else "")
+                           + f" on {label} offered {o['ip']}"
+                           + (f" with router {o['router']}" if o.get("router") else ""),
+                           mac=o.get("from_mac") if o.get("from_mac") not in (None, "this host") else srv,
+                           data={"network": e["network"], "server": srv, "server_mac": o.get("from_mac"),
+                                 "offered": o["ip"], "router": o.get("router"), "dns": o.get("dns")})
+            for x in e["expected"]:
+                if not any(o.get("known") == x["device_name"] for o in e["offers"]):
+                    self.alert("dhcp-down", f"{x['device_name']} ({x['backend']}) did not answer DHCP on {label}",
+                               mac=x.get("device"), data={"network": e["network"], "device": x["device_name"],
+                                                          "backend": x["backend"]})
+
     def api_dhcp_probe(self, network=None, interface: str | None = None, timeout: float = 5.0) -> dict:
         """Ask each site network (or one, or one interface) which DHCP
         servers answer: a DISCOVER from a made-up MAC on this host's
@@ -1184,9 +1236,11 @@ class Controller:
                 jobs[vid] = (vid, iface)
         results: dict = {}
 
+        pmac = self.dhcp_probe_mac()
+
         def one(key, vid, iface):
             try:
-                results[key] = dhcpprobe.probe(iface, timeout) if iface else None
+                results[key] = dhcpprobe.probe(iface, timeout, mac=pmac) if iface else None
             except OSError as e:
                 results[key] = {"error": str(e)}
         th = [threading.Thread(target=one, args=(k, v, i)) for k, (v, i) in jobs.items()]
@@ -1208,7 +1262,7 @@ class Controller:
                         if nets[vid].get("subnet"):
                             cand.add(str(ipaddress.IPv4Interface(nets[vid]["subnet"]).ip))
                         e["expected"].append({"device_name": sc["device_name"], "backend": sc["backend"],
-                                              "ips": sorted(x for x in cand if x)})
+                                              "device": sc["device"], "ips": sorted(x for x in cand if x)})
             if r is None:
                 e["warnings"].append(f"{label}: this host has no address on it, so it cannot be probed "
                                      f"(probe another interface with --interface)")
@@ -2035,6 +2089,9 @@ class Controller:
             if network not in (None, "") and h["vlan"] != str(networks.parse_vid(network)):
                 continue
             out.append({k: v for k, v in h.items() if not k.startswith("_")})
+        pm = self.store.get_setting("dhcp_probe_mac")
+        if pm:
+            out = [h for h in out if h["mac"] != pm]   # UniCLI's own DHCP probe
         if network in (None, "") and leases and max_age >= 86400:
             try:
                 self._record_history(out, now)
@@ -2329,7 +2386,7 @@ class Controller:
                 "open": self.store.query("SELECT count(*) AS n FROM alerts WHERE acked IS NULL")[0]["n"]}
 
     def api_alert_rule(self, kind: str, enabled: bool | None = None, random: bool | None = None,  # noqa: A002
-                       nets: list | None = None) -> dict:
+                       nets: list | None = None, interval: int | None = None) -> dict:
         if kind not in alerts.ALERT_KINDS:
             raise APIError(f"alert kinds: {', '.join(alerts.ALERT_KINDS)}")
         with self.lock:
@@ -2341,6 +2398,12 @@ class Controller:
                 if kind != "new-host":
                     raise APIError("--no-random is for new-host")
                 r["random"] = bool(random)
+            if interval is not None:
+                if kind not in alerts.DHCP_KINDS:
+                    raise APIError("--interval is for rogue-dhcp and dhcp-down")
+                if not 5 <= int(interval) <= 1440:
+                    raise APIError("the interval is 5 to 1440 minutes")
+                r["interval"] = int(interval)
             if nets is not None:
                 if kind != "new-host":
                     raise APIError("networks are for new-host")

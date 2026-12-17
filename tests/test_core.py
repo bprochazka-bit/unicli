@@ -4,6 +4,8 @@ import json
 import os
 import re
 import unittest
+import unittest.mock
+from types import SimpleNamespace
 import time
 
 from unicli import devcfg
@@ -261,6 +263,25 @@ class TuiTest(unittest.TestCase):
         self.assertEqual(len(sparkline(list(range(50)), 10)), 10)
         self.assertEqual(sparkline([], 5), "")
         self.assertEqual((fmt_rate(None), fmt_rate(950), fmt_rate(2500), fmt_rate(1.5e9)), ("-", "950", "2.5k", "1.5G"))
+
+
+class TuiTabsTest(unittest.TestCase):
+    def test_order_and_start(self):
+        from types import SimpleNamespace
+        from unicli.tui.app import TUI
+        from unicli.tui.model import Model
+        be = SimpleNamespace(mode="service", call=lambda *a, **k: [])
+        m = Model()
+        import unicli.tui.app as appmod
+        with unittest.mock.patch.object(appmod, "Screen", lambda win: None):
+            t = TUI(None, be, None, m, None)
+            self.assertEqual([v.name for v in t.views], ["Devices", "Map", "Clients", "Networks", "Templates",
+                                                         "Events", "Ports", "VLANs", "Switch", "Security", "Stats"])
+            self.assertEqual(t.view.name, "Devices")                   # the whole network first
+            self.assertEqual(t.views[t.device_tabs].name, "Ports")
+            m.mac = "aa:bb:cc:00:00:01"                                # the poller picked a device: still Devices
+            self.assertEqual(TUI(None, be, None, m, None).view.name, "Devices")
+            self.assertEqual(TUI(None, be, None, m, None, on_device=True).view.name, "Ports")   # unicli tui DEVICE
 
 
 class TuiEditorTest(unittest.TestCase):
@@ -1555,6 +1576,56 @@ class SiteNetworkTest(unittest.TestCase):
             ctl.api_alert_rule("new-host", nets=["999"])
         self.assertEqual(ctl.api_alert_rule("new-host", nets=["untagged"])["networks"], [""])
         self.assertEqual(al.mask_url("https://ntfy.sh/"), "https://ntfy.sh/")
+
+    def test_dhcp_watch_alerts(self):
+        from unicli.errors import APIError
+        ctl = self.ctl
+        res = {"0": {"network": "0", "name": "lan", "interface": "eth0", "warnings": [],
+                     "expected": [{"device_name": "gw", "backend": "dnsmasq", "device": "aa:bb:cc:00:00:01",
+                                   "ips": ["192.168.1.1"]}],
+                     "offers": [{"ip": "192.168.1.50", "server": "192.168.1.1", "from": "192.168.1.1",
+                                 "from_mac": "aa:bb:cc:00:00:01", "router": "192.168.1.1", "known": "gw"},
+                                {"ip": "192.168.0.10", "server": "192.168.0.1", "from": "192.168.0.1",
+                                 "from_mac": "02:00:00:00:fa:66", "router": "192.168.0.1", "known": None}]},
+               "20": {"network": "20", "name": "iot", "interface": None, "warnings": [], "expected": [
+                   {"device_name": "gw", "backend": "dnsmasq", "device": "aa:bb:cc:00:00:01", "ips": []}],
+                      "offers": []}}
+        ctl.api_dhcp_probe = lambda **k: res
+        ctl._dhcp_watch()
+        self.assertEqual(ctl.api_alerts(), [])                                  # rules off: nothing
+        ctl.api_alert_rule("rogue-dhcp", enabled=True, interval=10)
+        ctl.api_alert_rule("dhcp-down", enabled=True)
+        with self.assertRaises(APIError):
+            ctl.api_alert_rule("rogue-dhcp", interval=2)
+        with self.assertRaises(APIError):
+            ctl.api_alert_rule("new-host", interval=10)
+        ctl._dhcp_watch()
+        a = ctl.api_alerts()
+        self.assertEqual([(x["kind"], x["mac"]) for x in a], [("rogue-dhcp", "02:00:00:00:fa:66")])
+        self.assertEqual(a[0]["message"], "unknown DHCP server 192.168.0.1 (02:00:00:00:fa:66, unknown vendor) "
+                                          "on untagged (lan) offered 192.168.0.10 with router 192.168.0.1")
+        ctl._dhcp_watch()
+        self.assertEqual(len(ctl.api_alerts()), 1)                                # still open: not again
+        res["0"]["offers"] = res["0"]["offers"][1:]                               # the router went quiet
+        ctl._dhcp_watch()
+        down = [x for x in ctl.api_alerts() if x["kind"] == "dhcp-down"]
+        self.assertEqual([x["message"] for x in down], ["gw (dnsmasq) did not answer DHCP on untagged (lan)"])
+        # VLAN 20: no address here: no dhcp-down for it
+        self.assertEqual(len(down), 1)
+        # the schedule: maintenance starts it once per interval
+        started = []
+        ctl._dhcp_watch = lambda: started.append(1)
+        ctl._dhcp_watch_at, ctl._dhcp_watch_busy = 0.0, False
+        with unittest.mock.patch("threading.Thread") as T:
+            T.side_effect = lambda target, **k: SimpleNamespace(start=target)
+            ctl.maintenance()
+            ctl._dhcp_watch_busy = False
+            ctl.maintenance()                                                     # not due again yet
+        self.assertEqual(len(started), 1)
+        # the probe's MAC is stable and is not a client
+        m = ctl.dhcp_probe_mac()
+        self.assertEqual(m, ctl.dhcp_probe_mac())
+        self.assertTrue(int(m[:2], 16) & 2)
 
     def test_oui_vendor(self):
         from unicli import controller
