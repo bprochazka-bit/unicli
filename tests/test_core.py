@@ -1617,6 +1617,8 @@ class SiteNetworkTest(unittest.TestCase):
         started = []
         ctl._dhcp_watch = lambda: started.append(1)
         ctl._dhcp_watch_at, ctl._dhcp_watch_busy = 0.0, False
+        ctl.api_alert_rule("firmware-available", enabled=False)                # no lookups online in tests
+        ctl.store.set_setting("backup", {"schedule": "off"})
         with unittest.mock.patch("threading.Thread") as T:
             T.side_effect = lambda target, **k: SimpleNamespace(start=target)
             ctl.maintenance()
@@ -2408,6 +2410,11 @@ class BackupTest(unittest.TestCase):
 
 
 class FirmwareTest(unittest.TestCase):
+    def test_default_rules(self):
+        from unicli import alerts
+        on = {k for k, v in alerts.DEFAULT_RULES.items() if v["enabled"]}
+        self.assertEqual(on, {"device-offline", "backup-failed", "firmware-available"})
+
     def test_versions_and_unifi_list(self):
         from unicli import firmware
         self.assertTrue(firmware.newer("8.8.16.20189", "6.6.73.15340"))
@@ -2955,6 +2962,8 @@ class TemplateControllerTest(unittest.TestCase):
         mac = "ac:8b:a9:00:00:03"
         self.store.upsert_device(mac, state="pending")
         self.store.set_setting("pending_templates", {mac: "wg"})
+        ctl.api_alert_rule("firmware-available", enabled=False)                # no lookups online in tests
+        self.store.set_setting("backup", {"schedule": "off"})
         ctl.maintenance()
         self.assertEqual(self.store.get_setting("pending_templates"), {mac: "wg"})
         self.store.upsert_device(mac, state="adopted", last_inform=self.inf)

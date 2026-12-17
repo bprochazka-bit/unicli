@@ -757,8 +757,9 @@ unicli clients new                       # hosts first seen in the last 7 days (
 Rules turn what UniCLI notices into alerts; an alert stays open until it
 is acknowledged, and the same open alert (kind and MAC) is not raised
 twice. Every alert goes to the event log, the service log and `unicli
-alerts`, and to each notifier. `device-offline` is on from the start;
-the other rules are off until enabled:
+alerts`, and to each notifier. `device-offline`, `backup-failed` and
+`firmware-available` are on from the start (`unicli alerts disable KIND`
+turns one off); the others are off until enabled:
 
 | Rule | Alerts when |
 |---|---|
@@ -822,7 +823,8 @@ command that installs it. It installs nothing itself. Where it looks:
 | RTLPlayground | none: a local build |
 
 UniCLI looks things up online only when you run `unicli firmware check`
-or the `firmware-available` rule is on, and sends nothing about the
+or the `firmware-available` rule is on (it is by default: `unicli alerts
+disable firmware-available` keeps UniCLI offline), and sends nothing about the
 network (a plain GET of the public list). Tested: it found 8.8.16 for the
 lab's U6-Pros (running 6.6.73) and the USW-Lite-8-PoE up to date.
 

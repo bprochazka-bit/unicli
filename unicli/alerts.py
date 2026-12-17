@@ -40,8 +40,8 @@ DEFAULT_RULES = {"new-host": {"enabled": False, "random": True, "networks": None
                  "device-offline": {"enabled": True},    # UniCLI's own devices only, not clients
                  "rogue-dhcp": {"enabled": False, "interval": 15},
                  "dhcp-down": {"enabled": False, "interval": 15},
-                 "backup-failed": {"enabled": False},
-                 "firmware-available": {"enabled": False}}
+                 "backup-failed": {"enabled": True},
+                 "firmware-available": {"enabled": True}}    # a daily lookup online (unicli/firmware.py)
 DHCP_KINDS = ("rogue-dhcp", "dhcp-down")
 NOTIFY_TYPES = ("webhook", "command")
 
