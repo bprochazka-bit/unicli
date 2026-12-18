@@ -507,7 +507,7 @@ class SwitchView(ListView):
                 return "cooldown, days and GB are numbers"
             try:
                 self.app.call("alert_rule", kind="camera-motion", enabled=v["motion"], cooldown=cd,
-                              person=v["person"])
+                              person=v["person"], image=v["image"])
                 ch = {k: v[k] for k in ("enabled", "dir") if v[k] != ac[k]}
                 ch.update({k: x for k, x in (("keep_days", keep), ("min_free_gb", free)) if x != ac[k]})
                 if ch:
@@ -525,6 +525,8 @@ class SwitchView(ListView):
                   visible=lambda v: v["motion"], help="per camera; 0: every clip"),
             Field("person", "only when a person is seen", bool(rule.get("person")), "bool",
                   visible=lambda v: v["motion"], help="the camera's person detection (on the camera)"),
+            Field("image", "send a picture", bool(rule.get("image")), "bool", visible=lambda v: v["motion"],
+                  help="the clip's busiest moment, as an ntfy attachment (needs ffmpeg)"),
             heading("Clip archive"),
             Field("enabled", "save every clip here", ac["enabled"], "bool",
                   help="the service downloads each finished clip (from the last day on)"),

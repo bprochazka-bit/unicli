@@ -1958,6 +1958,8 @@ def cmd_alerts(app: App):
             if k == "camera-motion":
                 opts.append(f"cooldown {v.get('cooldown', 10)} min")
                 opts.append("people only" if v.get("person") else "any motion")
+                if v.get("image"):
+                    opts.append("with a picture")
             if k == "device-offline":
                 opts.append("tells when it is back" if v.get("recovery", True) else "no back-online message")
             if k == "config-drift":
@@ -1994,6 +1996,8 @@ def cmd_alerts(app: App):
             kw["recovery"] = a.recovery
         if a.person is not None:
             kw["person"] = a.person
+        if a.image is not None:
+            kw["image"] = a.image
         r = app.be.call("alert_rule", **kw)
         if not app.out(r):
             print(f"{r['kind']}: {'on' if r['enabled'] else 'off'}")
@@ -2286,6 +2290,25 @@ def _camera_download(app: App, device: str, clips: list, fmt) -> None:
                  "(both together: mpv FILE.ts --audio-file=FILE.wav)")
 
 
+def _camera_picture(app: App, device: str, clips: list, fmt) -> None:
+    """The picture a motion alert would send for clip --clip N (default: the latest), saved here (or --dir)."""
+    a = app.a
+    if not clips:
+        sys.exit("no recordings in that time (see: unicli camera clips DEVICE --since 3d)")
+    if a.clip and (len(a.clip) > 1 or not 1 <= a.clip[0] <= len(clips)):
+        sys.exit(f"--clip: one of 1 .. {len(clips)} (unicli camera clips lists them)")
+    c = clips[a.clip[0] - 1] if a.clip else clips[-1]
+    app.note(f"picture of {fmt(c['start'])} ({c['seconds']} s)...")
+    r = app.be.call("camera_picture", device=device, start=c["start"], end=c["end"])
+    import base64
+    name = re.sub(r"[^\w.-]+", "_", device) + time.strftime("-%Y%m%d-%H%M%S.jpg", time.localtime(c["start"]))
+    path = os.path.join(os.path.abspath(a.dir or "."), name)
+    with open(path, "xb") as f:
+        f.write(base64.b64decode(r["jpeg"]))
+    if not app.out({"file": path, "start": c["start"]}):
+        print(path)
+
+
 def _camera_delete(app: App, device: str, clips: list, fmt) -> None:
     """Delete the downloaded copies (.ts and .wav) of --clip N or --all; the camera keeps its recordings."""
     a = app.a
@@ -2342,11 +2365,11 @@ def cmd_camera(app: App):
                                                                   "   (RTSP is OFF: unicli config set DEVICE rtsp=on)"))
         if a.user or a.rotate:
             app.note("the camera gets the new account at its next provisioning (seconds)")
-    elif a.action in ("clips", "download", "delete"):
+    elif a.action in ("clips", "download", "delete", "picture"):
         if len(rest) != 1:
             sys.exit(f"usage: unicli camera {a.action} DEVICE [--date YYYY-MM-DD | --since 2h]"
                      + {"download": " [--clip N]... [--all] [--dir DIR]",
-                        "delete": " --clip N... | --all"}.get(a.action, ""))
+                        "delete": " --clip N... | --all", "picture": " [--clip N] [--dir DIR]"}.get(a.action, ""))
         if a.action == "delete" and not (a.clip or a.all):
             sys.exit("delete: say which: --clip N (numbers as camera clips lists them) or --all")
         if a.date:
@@ -2364,6 +2387,9 @@ def cmd_camera(app: App):
             return
         if a.action == "delete":
             _camera_delete(app, rest[0], r["clips"], fmt)
+            return
+        if a.action == "picture":
+            _camera_picture(app, rest[0], r["clips"], fmt)
             return
         if app.out(r):
             return
@@ -2727,14 +2753,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="enable camera-motion: minutes between two alerts of one camera (0-1440, default 10)")
     p.add_argument("--person", type=parse_bool, metavar="on|off",
                    help="enable camera-motion: only clips in which the camera saw a person (default off)")
+    p.add_argument("--image", type=parse_bool, metavar="on|off",
+                   help="enable camera-motion: send a picture of the clip's busiest moment with the alert "
+                        "(ntfy: an attachment; needs ffmpeg; default off)")
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
                    "instead of JSON")
     p.add_argument("--show", action="store_true", help="rules / notify list: the full notifier URLs (the ntfy "
                    "topic to subscribe to)")
     p = add("camera", cmd_camera, "Tapo cameras without the cloud: set one up, its RTSP/ONVIF stream", dev=False)
-    p.add_argument("action", choices=("onboard", "rtsp", "clips", "download", "delete", "archive", "sd",
+    p.add_argument("action", choices=("onboard", "rtsp", "clips", "download", "delete", "picture", "archive", "sd",
                                       "adopt-onboarded"))
-    p.add_argument("rest", nargs="*", help="onboard: [NAME]; rtsp / clips / download / delete / sd: DEVICE; "
+    p.add_argument("rest", nargs="*", help="onboard: [NAME]; rtsp / clips / download / delete / picture / sd: DEVICE; "
                    "archive: [on|off]; adopt-onboarded: MAC")
     p.add_argument("--date", help="clips / download / delete: one day, YYYY-MM-DD (default: the last 24 hours)")
     p.add_argument("--since", help="clips / download / delete: from this long ago (e.g. 2h, 3d)")

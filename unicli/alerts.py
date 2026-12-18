@@ -126,26 +126,68 @@ def payload(a: dict) -> dict:
             "controller": socket.gethostname(), "text": f"UniCLI: {a['message']}"}
 
 
+def is_ntfy(n: dict) -> bool:
+    """A webhook to an ntfy server (it takes a picture as an attachment)."""
+    return n.get("type") == "webhook" and subscribe(n) is not None and "ntfy" in (urllib.parse.urlsplit(
+        n["url"]).hostname or "")
+
+
+def _header(v: str) -> str:
+    """An HTTP header value: RFC 2047 when it is not plain ASCII (ntfy decodes it)."""
+    if v.isascii():
+        return v
+    import base64
+    return "=?UTF-8?B?" + base64.b64encode(v.encode()).decode() + "?="
+
+
+def _post(url: str, body: bytes, headers: dict, timeout: float, method: str = "POST") -> None:
+    req = urllib.request.Request(url, data=body, method=method, headers={"User-Agent": "UniCLI-alerts", **headers})
+    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 -- the admin's URL
+        if r.status >= 300:
+            raise OSError(f"HTTP {r.status}")
+
+
 def send(n: dict, a: dict, timeout: float = 10.0) -> None:
-    """Deliver one alert through one notifier; raises on failure."""
+    """Deliver one alert through one notifier; raises on failure. An alert with a
+    picture (a["image"], JPEG): ntfy gets it as an attachment, JSON webhooks as
+    base64 in "image", commands as a file (UNICLI_ALERT_IMAGE); when sending the
+    picture fails, the alert goes without it."""
     p = payload(a)
+    img = a.get("image")
+    title = f"UniCLI {a['kind']}"
     if n["type"] == "webhook":
+        if img and is_ntfy(n):
+            try:
+                _post(n["url"], img, {"Title": title, "Message": _header(p["text"]), "Content-Type": "image/jpeg",
+                                      "Filename": f"{a['kind']}-{a.get('id') or 0}.jpg"}, timeout * 3, "PUT")
+                return
+            except Exception as e:  # noqa: BLE001
+                log.warning("alert picture via %s refused (%s): sending the text", describe(n), e)
         if n.get("format") == "text":
             body, ctype = p["text"].encode(), "text/plain; charset=utf-8"
         else:
+            if img:
+                import base64
+                p["image"] = {"type": "image/jpeg", "base64": base64.b64encode(img).decode()}
             body, ctype = json.dumps(p).encode(), "application/json"
-        req = urllib.request.Request(n["url"], data=body, method="POST",
-                                     headers={"Content-Type": ctype, "User-Agent": "UniCLI-alerts",
-                                              "Title": f"UniCLI {a['kind']}"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 -- the admin's URL
-            if r.status >= 300:
-                raise OSError(f"HTTP {r.status}")
+        _post(n["url"], body, {"Content-Type": ctype, "Title": title}, timeout)
         return
     env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "UNICLI_ALERT_KIND": a["kind"],
            "UNICLI_ALERT_MESSAGE": a["message"], "UNICLI_ALERT_MAC": a.get("mac") or "",
            "UNICLI_ALERT_JSON": json.dumps(p)}
-    r = subprocess.run([n["path"]], env=env, input=json.dumps(p), text=True, capture_output=True,
-                       timeout=30, check=False)
+    path = None
+    try:
+        if img:
+            import tempfile
+            fd, path = tempfile.mkstemp(prefix="unicli-alert-", suffix=".jpg")
+            with os.fdopen(fd, "wb") as f:
+                f.write(img)
+            env["UNICLI_ALERT_IMAGE"] = path
+        r = subprocess.run([n["path"]], env=env, input=json.dumps(p), text=True, capture_output=True,
+                           timeout=30, check=False)
+    finally:
+        if path:
+            os.unlink(path)
     if r.returncode:
         raise OSError(f"exit {r.returncode}: {(r.stderr or r.stdout).strip()[:200]}")
 

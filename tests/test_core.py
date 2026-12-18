@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shutil
 import unittest
 import unittest.mock
 from types import SimpleNamespace
@@ -3480,6 +3481,27 @@ class TapoTest(unittest.TestCase):
         ctl.api_alert_rule("camera-motion", person=False)
         with self.assertRaises(APIError):
             ctl.api_alert_rule("new-host", person=True)
+        # a picture with the alert (the clip's busiest moment), and without one when that fails
+        sent = []
+        ctl.api_alert_rule("camera-motion", cooldown=0)
+        with unittest.mock.patch("unicli.snapshot.available", lambda: True):
+            ctl.api_alert_rule("camera-motion", image=True)
+        with unittest.mock.patch("unicli.snapshot.available", lambda: False):
+            with self.assertRaises(APIError):
+                ctl.api_alert_rule("camera-motion", image=True)
+        got = []
+        with unittest.mock.patch.object(drv, "picture", lambda dev, a, b: got.append((a, b)) or b"\xff\xd8pic"), \
+                unittest.mock.patch("unicli.alerts.dispatch", lambda store, a, n: sent.append(a)):
+            st["clips"].append((now - 1, now, 2))
+            ctl._camera_watch_one(d, ac)
+        self.assertEqual((got, sent[-1]["image"]), ([(now - 1, now)], b"\xff\xd8pic"))
+        with unittest.mock.patch.object(drv, "picture", unittest.mock.Mock(side_effect=APIError("no ffmpeg"))), \
+                unittest.mock.patch("unicli.alerts.dispatch", lambda store, a, n: sent.append(a)):
+            st["clips"].append((now, now + 1, 2))
+            ctl._camera_watch_one(d, ac)
+        self.assertEqual((len(sent), sent[-1]["image"]), (2, None))
+        self.assertTrue(any("no picture" in e["message"] for e in ctl.store.events(limit=20)))
+        ctl.api_alert_rule("camera-motion", image=False)
         # the clip archive
         arch = tempfile.mkdtemp()
         with unittest.mock.patch.object(ctl, "_caller_is_root", lambda: False):
@@ -3741,7 +3763,7 @@ class TuiApTest(unittest.TestCase):
         f.values.update(enabled=True, keep_days="14", cooldown="5")
         f.key(10)
         self.assertIsNone(f.error or None)
-        self.assertIn(("alert_rule", {"kind": "camera-motion", "enabled": True, "cooldown": 5, "person": False}), sent)
+        self.assertIn(("alert_rule", {"kind": "camera-motion", "enabled": True, "cooldown": 5, "person": False, "image": False}), sent)
         self.assertEqual(sent[-1], ("camera_archive", {"enabled": True, "keep_days": 14}))
         t.tab = 0
         t.select_device = lambda mac: None
@@ -3938,6 +3960,74 @@ class BackOnlineTest(unittest.TestCase):
         self.assertEqual([a["kind"] for a in ctl.api_alerts()], ["device-offline"])
         with self.assertRaises(controller.APIError):
             ctl.api_alert_rule("new-host", recovery=True)
+
+
+class AlertImageTest(unittest.TestCase):
+    def test_busiest_frame(self):
+        from unicli import snapshot
+        bg = bytes(100)
+        person = bytes([0] * 40 + [200] * 20 + [0] * 40)
+        self.assertEqual(snapshot.busiest([bg, bg, person, bg, bytes([1] * 100)]), 2)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
+    def test_picture(self):
+        import subprocess
+        from unicli import snapshot
+        ts = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=10",
+                             "-t", "3", "-c:v", "libx264", "-f", "mpegts", "pipe:1"], capture_output=True,
+                            check=True).stdout
+        with unittest.mock.patch("os.geteuid", lambda: 1000):     # (in a test namespace there is no nobody)
+            j = snapshot.picture(ts)
+        self.assertEqual(j[:2], b"\xff\xd8")
+
+    def test_send_with_picture(self):
+        import http.server
+        import tempfile
+        import threading as th
+        from unicli import alerts
+        got, status = [], [200]
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def handle_one(self):
+                got.append((self.command, dict(self.headers), self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(status[0])
+                self.end_headers()
+            do_POST = do_PUT = handle_one
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        th.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        url = f"http://127.0.0.1:{srv.server_port}/topic123"
+        a = {"id": 7, "ts": time.time(), "kind": "camera-motion", "mac": None, "message": "Café: person at 10:00",
+             "data": {}, "image": b"\xff\xd8pic"}
+        with unittest.mock.patch.object(alerts, "is_ntfy", lambda n: True):
+            alerts.send({"type": "webhook", "url": url, "format": "text"}, a)
+            self.assertEqual((got[-1][0], got[-1][2], got[-1][1]["Filename"], got[-1][1]["Content-Type"]),
+                             ("PUT", b"\xff\xd8pic", "camera-motion-7.jpg", "image/jpeg"))
+            self.assertTrue(got[-1][1]["Message"].startswith("=?UTF-8?B?"))          # not ASCII: encoded
+            status[0] = 413                                                          # attachment refused
+            with self.assertRaises(OSError):
+                alerts.send({"type": "webhook", "url": url, "format": "text"}, a)   # the text went, refused too
+            self.assertEqual([g[0] for g in got[-2:]], ["PUT", "POST"])
+            self.assertEqual(got[-1][2].decode(), "UniCLI: Café: person at 10:00")
+            status[0] = 200
+        alerts.send({"type": "webhook", "url": url, "format": "json"}, a)            # JSON: base64
+        self.assertEqual(json.loads(got[-1][2])["image"], {"type": "image/jpeg", "base64": "/9hwaWM="})
+        alerts.send({"type": "webhook", "url": url, "format": "text"}, a)            # plain text webhook: text only
+        self.assertEqual((got[-1][0], got[-1][2]), ("POST", "UniCLI: Café: person at 10:00".encode()))
+        out = tempfile.mkdtemp()
+        sh = os.path.join(out, "n.sh")
+        with open(sh, "w") as f:
+            f.write(f"#!/bin/sh\ncp \"$UNICLI_ALERT_IMAGE\" {out}/got.jpg\n")
+        os.chmod(sh, 0o755)
+        alerts.send({"type": "command", "path": sh}, a)
+        with open(os.path.join(out, "got.jpg"), "rb") as f:
+            self.assertEqual(f.read(), b"\xff\xd8pic")
+        self.assertEqual([x for x in os.listdir(tempfile.gettempdir()) if x.startswith("unicli-alert-")], [])
+        self.assertFalse(alerts.is_ntfy({"type": "webhook", "url": url, "format": "text"}))
+        self.assertTrue(alerts.is_ntfy({"type": "webhook", "url": "https://ntfy.sh/abc", "format": "text"}))
 
 
 class FormReplaceTest(unittest.TestCase):

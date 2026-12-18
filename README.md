@@ -899,6 +899,8 @@ Device tab, "Motion alerts & archive"):
 ```sh
 unicli alerts enable camera-motion --cooldown 10   # on by default: an alert per new motion clip
 unicli alerts enable camera-motion --person on     # only clips in which the camera saw a person
+unicli alerts enable camera-motion --image on      # send a picture with the alert (needs ffmpeg)
+unicli camera picture CAM [--clip N] [--dir DIR]   # the picture an alert would send, as a .jpg here
 sudo unicli camera archive on [--dir /var/lib/unicli/clips] [--keep 30] [--min-free 2]
 unicli camera archive                              # settings, clips and GB per camera
 ```
@@ -910,7 +912,17 @@ not news). The camera must record on motion. The camera's detection log
 tells which clips had a person in view: `camera clips` and the TUI show
 them as `person` instead of `motion`, the alert says "person at", and
 `--person on` alerts only for those (person detection must be on in the
-camera; it is by default). With the archive on, each
+camera; it is by default).
+
+With `--image on` the service fetches the first 20 seconds of the clip and
+sends the frame that differs most from the scene's background (where
+someone walks through, not the empty room the clip ends on): to ntfy as an
+attachment, to JSON webhooks as base64 in `image`, and to a command as a
+file named in `UNICLI_ALERT_IMAGE`. Other text webhooks get the text only,
+and so does any notifier when the picture fails. It needs `ffmpeg` on the
+controller, which the root service runs as `nobody` with the clip on a pipe.
+The picture leaves your network: on ntfy.sh, anyone with the topic can
+open it while the server keeps it (a few hours). With the archive on, each
 finished clip is downloaded to `DIR/CAMERA/YYYY-MM-DD/` (from the day before
 it was turned on; after a service outage it catches up to 7 days back),
 and deleted after `--keep` days. It pauses while the disk has less than

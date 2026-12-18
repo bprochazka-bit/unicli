@@ -20,7 +20,7 @@ import subprocess
 import threading
 import time
 
-from . import alerts, backup, camwatch, devcfg, firmware, dhcpprobe, metrics, drivers, networks, radius, radiusd, safedir, sitekey, sshutil, templates, topology
+from . import alerts, backup, camwatch, devcfg, firmware, dhcpprobe, metrics, drivers, networks, radius, radiusd, safedir, sitekey, snapshot, sshutil, templates, topology
 from .drivers.base import ACTIONS, Driver, PushDriver
 from .errors import APIError
 from .settings import Settings
@@ -1375,10 +1375,17 @@ class Controller:
         if rule.get("enabled") and motion and now - st.get("alerted", 0) >= int(rule.get("cooldown", 10)) * 60:
             c, name = motion[-1], d.get("name") or d["mac"]
             what = "person" if c.get("person") else "motion"
+            image = None
+            if rule.get("image"):
+                try:
+                    with self._cam_locks.setdefault(d["mac"], threading.Lock()):
+                        image = drv.picture(d, c["start"], c["end"])
+                except APIError as e:
+                    self.store.event(d["mac"], "camera", f"no picture for the motion alert: {e}")
             self.alert("camera-motion", f"{name}: {what} at {time.strftime('%H:%M:%S', time.localtime(c['start']))}"
                        + (f" (and {len(motion) - 1} more clip(s))" if len(motion) > 1 else ""), mac=d["mac"],
                        data={"camera": name, "start": c["start"], "clips": [m["start"] for m in motion]},
-                       repeat=True)
+                       repeat=True, image=image)
             st["alerted"] = now
         self.store.set_setting(key, st)
         return clips
@@ -2997,7 +3004,7 @@ class Controller:
 
     # -- alerts (unicli/alerts.py) ----------------------------------------------
     def alert(self, kind: str, message: str, mac: str | None = None, data: dict | None = None,
-              repeat: bool = False) -> int | None:
+              repeat: bool = False, image: bytes | None = None) -> int | None:
         """Raise an alert if its rule is on and it isn't open already (repeat: even
         then, for events that are each news); returns its id."""
         cfg = alerts.config(self.store)
@@ -3013,7 +3020,7 @@ class Controller:
         self.store.event(mac, "alert", message)
         log.warning("alert: %s", message)
         alerts.dispatch(self.store, {"id": aid, "ts": now, "kind": kind, "mac": mac, "message": message,
-                                     "data": data or {}}, cfg["notify"])
+                                     "data": data or {}, "image": image}, cfg["notify"])
         return aid
 
     def _device_back(self, d: dict) -> None:
@@ -3123,7 +3130,8 @@ class Controller:
                        nets: list | None = None, interval: int | None = None, wired: bool | None = None,
                        wifi: bool | None = None, network: bool | None = None, settle: int | None = None,
                        fix: bool | None = None, cooldown: int | None = None,
-                       recovery: bool | None = None, person: bool | None = None) -> dict:
+                       recovery: bool | None = None, person: bool | None = None,
+                       image: bool | None = None) -> dict:
         if kind not in alerts.ALERT_KINDS:
             raise APIError(f"alert kinds: {', '.join(alerts.ALERT_KINDS)}")
         with self.lock:
@@ -3156,6 +3164,12 @@ class Controller:
                 if kind != "device-offline":
                     raise APIError("--recovery is for device-offline")
                 r["recovery"] = bool(recovery)
+            if image is not None:
+                if kind != "camera-motion":
+                    raise APIError("--image is for camera-motion")
+                if image and not snapshot.available():
+                    raise APIError("pictures need ffmpeg on the controller (apt install ffmpeg)")
+                r["image"] = bool(image)
             if person is not None:
                 if kind != "camera-motion":
                     raise APIError("--person is for camera-motion")
@@ -3724,6 +3738,20 @@ class Controller:
         if not os.path.isabs(dir) or not os.path.isdir(dir):
             raise APIError(f"{dir}: not a directory (give an absolute path)")
         return {"mac": d["mac"], **self._camera_save(d, drv, start, end, dir, owner=owner)}
+
+    def api_camera_picture(self, device: str, start: float, end: float) -> dict:
+        """The picture a motion alert sends for a recording (base64 JPEG): its
+        busiest moment in the first seconds. Needs ffmpeg."""
+        d, drv = self._camera(device)
+        start, end = int(start), int(end)
+        if not 0 < end - start <= 6 * 3600:
+            raise APIError("give a recording of up to 6 hours")
+        if not snapshot.available():
+            raise APIError("pictures need ffmpeg on the controller (apt install ffmpeg)")
+        import base64
+        with self._cam_locks.setdefault(d["mac"], threading.Lock()):
+            j = drv.picture(d, start, end)
+        return {"mac": d["mac"], "start": start, "jpeg": base64.b64encode(j).decode()}
 
     def _caller_owner(self) -> int | None:
         """None for root (anywhere), else the caller's uid: files only in what they own."""

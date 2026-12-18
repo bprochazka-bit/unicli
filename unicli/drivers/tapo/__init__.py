@@ -448,6 +448,26 @@ class TapoDriver(PushDriver):
         return sd
 
     media_port = media.PORT
+    PICTURE_SECONDS = 20   # a clip's start is where the motion is
+
+    def picture(self, dev: dict, start: int, end: int) -> bytes:
+        """A JPEG of the busiest moment of the recording's first seconds (needs ffmpeg)."""
+        import io
+        from ... import snapshot
+        buf = io.BytesIO()
+        try:
+            c = self.client(dev)
+            with media.MediaSession(dev["ip"], c.password, port=self.media_port) as m:
+                m.download(c.user_id(), start, min(int(end), int(start) + self.PICTURE_SECONDS), buf)
+        except TapoError as e:
+            raise APIError(str(e)) from None
+        data = buf.getvalue()
+        if not data:
+            raise APIError("the camera sent no video for that time")
+        try:
+            return snapshot.picture(data[:len(data) // 188 * 188])
+        except (OSError, subprocess.SubprocessError) as e:
+            raise APIError(str(e)) from None
 
     def download(self, dev: dict, start: int, end: int, base: str, progress=None, owner: int | None = None) -> dict:
         """Download the recording [start, end] to base + ".ts" (MPEG-TS as the camera
