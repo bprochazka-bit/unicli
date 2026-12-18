@@ -1955,6 +1955,8 @@ def cmd_alerts(app: App):
                 opts.append(f"settle {v.get('settle', 60)} min")
             if k == "camera-motion":
                 opts.append(f"cooldown {v.get('cooldown', 10)} min")
+            if k == "device-offline":
+                opts.append("tells when it is back" if v.get("recovery", True) else "no back-online message")
             if k == "config-drift":
                 opts.append(f"every {v.get('interval') or 60} min")
                 opts.append("re-sends UniCLI's configuration" if v.get("fix") else "alert only")
@@ -1985,6 +1987,8 @@ def cmd_alerts(app: App):
             kw["settle"] = a.settle
         if a.cooldown is not None:
             kw["cooldown"] = a.cooldown
+        if a.recovery is not None:
+            kw["recovery"] = a.recovery
         r = app.be.call("alert_rule", **kw)
         if not app.out(r):
             print(f"{r['kind']}: {'on' if r['enabled'] else 'off'}")
@@ -2711,6 +2715,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="enable host-moved: minutes a host must have been at its old place (default 60)")
     p.add_argument("--fix", type=parse_bool, metavar="on|off",
                    help="enable config-drift: re-send UniCLI's configuration when a device drifts (default off)")
+    p.add_argument("--recovery", type=parse_bool, metavar="on|off",
+                   help="enable device-offline: also notify when the device is back, and acknowledge the alert "
+                        "(default on)")
     p.add_argument("--cooldown", type=int, metavar="MIN",
                    help="enable camera-motion: minutes between two alerts of one camera (0-1440, default 10)")
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "

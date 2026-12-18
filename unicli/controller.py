@@ -109,6 +109,21 @@ def oui_vendor(mac: str) -> str | None:
     return None
 
 
+def _dur(s: float) -> str:
+    """A rough length of time: 45 s, 12 min, 3 h 5 min, 2 d 4 h."""
+    s = int(max(0, s))
+    if s < 90:
+        return f"{s} s"
+    m = round(s / 60)
+    if m < 90:
+        return f"{m} min"
+    h, m = divmod(m, 60)
+    if h < 48:
+        return f"{h} h {m} min" if m else f"{h} h"
+    d, h = divmod(h, 24)
+    return f"{d} d {h} h" if h else f"{d} d"
+
+
 class Controller:
     def __init__(self, settings: Settings, store: Store, service: bool = False):
         self.s = settings
@@ -570,7 +585,7 @@ class Controller:
 
     def maintenance(self) -> None:
         """Service mode, every few seconds."""
-        gone = []
+        gone, back = [], []
         with self.lock:
             for d in self.store.devices():
                 if not d.get("last_seen"):
@@ -582,6 +597,8 @@ class Controller:
                 if self._online.get(d["mac"], online) and not online:
                     self.store.event(d["mac"], "offline", "no status for %ds" % int(time.time() - d["last_seen"]))
                     gone.append(d)
+                if online and not self._online.get(d["mac"], False):    # came back, or first look after a start
+                    back.append(d)
                 self._online[d["mac"]] = online
         now = time.time()
         for m in [m for m, t in self._expect_down.items() if t < now]:
@@ -590,7 +607,10 @@ class Controller:
             if d["mac"] in self._expect_down:   # a reboot, upgrade or reset UniCLI started
                 continue
             self.alert("device-offline", f"{d['name'] or d['mac']} ({d.get('ip') or '-'}) stopped reporting",
-                       mac=d["mac"], data={"device": d["name"], "ip": d.get("ip"), "model": d.get("model")})
+                       mac=d["mac"], data={"device": d["name"], "ip": d.get("ip"), "model": d.get("model"),
+                                           "last_seen": d.get("last_seen")})
+        for d in back:
+            self._device_back(d)
         for drv in self.drivers.values():
             try:
                 drv.tick()
@@ -2969,6 +2989,40 @@ class Controller:
                                      "data": data or {}}, cfg["notify"])
         return aid
 
+    def _device_back(self, d: dict) -> None:
+        """A device reports again: if its latest device-offline alert has not heard
+        that yet, tell the notifiers it is back and acknowledge the alert."""
+        rows = self.store.query("SELECT id, ts, data, acked FROM alerts WHERE kind='device-offline' AND mac=? "
+                                "ORDER BY id DESC LIMIT 1", (d["mac"],))
+        if not rows:
+            return
+        a = rows[0]
+        data = json.loads(a["data"] or "{}")
+        if data.get("back"):
+            return
+        now = time.time()
+        data["back"] = now
+        cfg = alerts.config(self.store)
+        rule = cfg["rules"]["device-offline"]
+        recovery = bool(rule.get("enabled") and rule.get("recovery", True))
+        if "last_seen" not in data:     # raised before UniCLI told recoveries: long over, no news now
+            with self.lock:
+                self.store.execute("UPDATE alerts SET data=? WHERE id=?", (json.dumps(data), a["id"]))
+            return
+        with self.lock:      # recovery off: the alert stays open until acknowledged
+            self.store.execute("UPDATE alerts SET data=?, acked=CASE WHEN ? THEN COALESCE(acked, ?) ELSE acked "
+                               "END WHERE id=?", (json.dumps(data), recovery, now, a["id"]))
+        down = now - float(data.get("last_seen") or a["ts"])
+        name = d.get("name") or d["mac"]
+        msg = f"{name} ({d.get('ip') or '-'}) is back online (offline about {_dur(down)})"
+        self.store.event(d["mac"], "alert", msg)
+        log.warning("back online: %s", msg)
+        if recovery:
+            alerts.dispatch(self.store, {"id": a["id"], "ts": now, "kind": "device-online", "mac": d["mac"],
+                                         "message": msg, "data": {"device": name, "ip": d.get("ip"),
+                                                                  "offline_seconds": int(down),
+                                                                  "alert": a["id"]}}, cfg["notify"])
+
     def _alert_new_host(self, h: dict) -> None:
         rule = alerts.config(self.store)["rules"]["new-host"]
         if not rule.get("enabled") or h.get("managed") or h.get("label") or h.get("reserved") or h.get("mac_auth"):
@@ -3041,7 +3095,8 @@ class Controller:
     def api_alert_rule(self, kind: str, enabled: bool | None = None, random: bool | None = None,  # noqa: A002
                        nets: list | None = None, interval: int | None = None, wired: bool | None = None,
                        wifi: bool | None = None, network: bool | None = None, settle: int | None = None,
-                       fix: bool | None = None, cooldown: int | None = None) -> dict:
+                       fix: bool | None = None, cooldown: int | None = None,
+                       recovery: bool | None = None) -> dict:
         if kind not in alerts.ALERT_KINDS:
             raise APIError(f"alert kinds: {', '.join(alerts.ALERT_KINDS)}")
         with self.lock:
@@ -3070,6 +3125,10 @@ class Controller:
                 if not 0 <= int(settle) <= 10080:
                     raise APIError("settle is 0 to 10080 minutes")
                 r["settle"] = int(settle)
+            if recovery is not None:
+                if kind != "device-offline":
+                    raise APIError("--recovery is for device-offline")
+                r["recovery"] = bool(recovery)
             if cooldown is not None:
                 if kind != "camera-motion":
                     raise APIError("--cooldown is for camera-motion")

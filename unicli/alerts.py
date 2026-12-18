@@ -30,7 +30,8 @@ log = logging.getLogger("unicli.alerts")
 ALERT_KINDS = {
     "new-host": "a host UniCLI has never seen joins, and nothing makes it known: no friendly name, "
                 "DHCP reservation or MAC authentication entry",
-    "device-offline": "a device UniCLI manages stops reporting",
+    "device-offline": "a device UniCLI manages stops reporting; with recovery on (default) the notifiers "
+                      "also hear when it is back, and the alert is acknowledged by itself",
     "rogue-dhcp": "a DHCP server UniCLI does not know answers on a site network (checked every few minutes "
                   "with unicli dhcp probe)",
     "dhcp-down": "the DHCP server a site network should have stops answering (same check)",
@@ -46,7 +47,7 @@ ALERT_KINDS = {
     "archive-failed": "the clip archive (unicli camera archive) cannot save a recording, or the disk is full",
 }
 DEFAULT_RULES = {"new-host": {"enabled": False, "random": True, "networks": None},
-                 "device-offline": {"enabled": True},    # UniCLI's own devices only, not clients
+                 "device-offline": {"enabled": True, "recovery": True},    # UniCLI's own devices, not clients
                  "rogue-dhcp": {"enabled": False, "interval": 15},
                  "dhcp-down": {"enabled": False, "interval": 15},
                  "backup-failed": {"enabled": True},

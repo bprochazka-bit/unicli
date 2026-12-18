@@ -769,7 +769,7 @@ until enabled:
 | Rule | Alerts when |
 |---|---|
 | `new-host` | a host UniCLI has never seen joins and nothing makes it known: no friendly name, DHCP reservation or MAC authentication entry. Hosts seen before the rule was enabled are known. Options: `--no-random` (leave out private / random MACs), `--network VLAN\|untagged` (repeat; `all` clears) |
-| `device-offline` | a device UniCLI manages (switch, access point, router) stops reporting; clients coming and going are in the client history, not alerts. Not while a reboot, firmware upgrade or factory reset UniCLI started is under way |
+| `device-offline` | a device UniCLI manages (switch, access point, router) stops reporting; clients coming and going are in the client history, not alerts. Not while a reboot, firmware upgrade or factory reset UniCLI started is under way. When it reports again, the notifiers get "NAME is back online (offline about N min)" and the alert is acknowledged by itself (`--recovery off`: no message, the alert stays open) |
 | `backup-failed` | a configuration backup could not save everything (see Backups) |
 | `firmware-available` | newer firmware is out for a device (see Firmware updates); while on, the service checks once a day |
 | `rogue-dhcp` | a DHCP server UniCLI does not know answers on a site network. The service runs `unicli dhcp probe` every `--interval` minutes (default 15, 5-1440) on the site networks this host has an address on; any offer from a server that isn't the network's expected one is an alert (with its MAC, vendor, the address and router it offered) |

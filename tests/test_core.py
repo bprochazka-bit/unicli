@@ -3815,6 +3815,68 @@ class ExpectDownTest(unittest.TestCase):
         self.assertEqual(sorted(a["kind"] for a in ctl.api_alerts()), ["device-offline", "new-host"])
 
 
+class BackOnlineTest(unittest.TestCase):
+    def test_back_online_notification(self):
+        import tempfile
+        from unicli import alerts, controller
+        from unicli.settings import Settings
+        from unicli.store import Store
+        tmp = tempfile.mkdtemp()
+        ctl = controller.Controller(Settings(state_dir=tmp), Store(os.path.join(tmp, "s.db")))
+        ctl.api_alert_rule("firmware-available", enabled=False)
+        ctl.store.set_setting("backup", {"schedule": "off"})
+        sent = []
+        mac, other = "aa:bb:cc:00:00:01", "aa:bb:cc:00:00:02"
+        for m in (mac, other):
+            ctl.store.upsert_device(m, name="usw" if m == mac else "ap", ip="10.0.0.2", state="adopted",
+                                    driver="unifi", last_seen=time.time())
+
+        def tick():
+            with unittest.mock.patch.object(alerts, "dispatch", lambda store, a, n: sent.append(a)):
+                ctl.maintenance()
+        ctl.store.execute("INSERT INTO alerts(ts, kind, mac, message, data, acked) VALUES (?,?,?,?,?,?)",
+                          (time.time() - 86400 * 3, "device-offline", mac, "old", "{}", time.time() - 86400))
+        tick()
+        self.assertEqual(sent, [])            # online from the start; an old alert (before this) is not news
+        ctl.store.upsert_device(mac, last_seen=time.time() - 1800)
+        tick()
+        self.assertEqual([a["kind"] for a in sent], ["device-offline"])
+        ctl.store.upsert_device(mac, last_seen=time.time())
+        tick()
+        self.assertEqual([a["kind"] for a in sent], ["device-offline", "device-online"])
+        self.assertIn("usw (10.0.0.2) is back online (offline about 30 min)", sent[-1]["message"])
+        self.assertEqual(ctl.api_alerts(), [])                        # acknowledged by itself
+        self.assertTrue(ctl.api_alerts(all=True)[0]["acked"])
+        tick()
+        self.assertEqual(len(sent), 2)                                # once per outage
+        # acknowledged by hand while it was down: still told it is back
+        ctl.store.upsert_device(mac, last_seen=time.time() - 600)
+        tick()
+        ctl.api_alert_ack(all=True)
+        ctl.store.upsert_device(mac, last_seen=time.time())
+        tick()
+        self.assertEqual([a["kind"] for a in sent][-2:], ["device-offline", "device-online"])
+        # after a service restart (no memory of who was offline): the alert table tells
+        ctl.store.upsert_device(other, last_seen=time.time() - 600)
+        tick()
+        ctl._online.clear()
+        ctl.store.upsert_device(other, last_seen=time.time())
+        tick()
+        self.assertEqual(sent[-1]["kind"], "device-online")
+        self.assertIn("ap", sent[-1]["message"])
+        # recovery off: no message, and the alert stays open until acknowledged
+        n = len(sent)
+        ctl.api_alert_rule("device-offline", recovery=False)
+        ctl.store.upsert_device(mac, last_seen=time.time() - 600)
+        tick()
+        ctl.store.upsert_device(mac, last_seen=time.time())
+        tick()
+        self.assertEqual([a["kind"] for a in sent[n:]], ["device-offline"])
+        self.assertEqual([a["kind"] for a in ctl.api_alerts()], ["device-offline"])
+        with self.assertRaises(controller.APIError):
+            ctl.api_alert_rule("new-host", recovery=True)
+
+
 class FormReplaceTest(unittest.TestCase):
     def test_typing_replaces_backspace_edits(self):
         from unicli.tui.forms import BACKSPACE, Field, Form
