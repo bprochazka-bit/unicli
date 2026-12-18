@@ -1372,6 +1372,9 @@ class Recordings:
             try:
                 r = self.app.call("camera_clips", device=self.mac, start=time.time() - PERIODS[self.period][0])
                 self.clips = list(reversed(r["clips"]))     # newest first
+                for c in self.clips:                        # downloaded before (and still there)
+                    if c.get("downloaded") and self.marks.get(c["start"], ("",))[0] in ("", "failed"):
+                        self.marks[c["start"]] = ("saved " + os.path.basename(c["downloaded"]), C.ok)
                 self.sd, self.days = r.get("sd_card"), r.get("days") or []
                 self.sel = min(self.sel, max(0, len(self.clips) - 1))
             except Exception as e:  # noqa: BLE001
@@ -1401,7 +1404,8 @@ class Recordings:
         self.app.overlay = Form(f"download {what}", [
             Field("dir", "save to", last, help="a directory; files NAME-YYYYMMDD-HHMMSS.ts and .wav"),
             info("The .ts holds the video; its sound is in the .wav beside it "
-                 "(mpv FILE.ts --audio-file=FILE.wav).", C.dim)], submit, width=76, submit_label="download")
+                 "(mpv FILE.ts --audio-file=FILE.wav).", C.dim)], submit, width=76, submit_label="download",
+            on_cancel=lambda: setattr(self.app, "overlay", self))
 
     def run(self) -> None:
         while True:
@@ -1412,8 +1416,8 @@ class Recordings:
             self.marks[c["start"]] = ("downloading...", C.warn)
             try:
                 r = self.app.call("camera_download", device=self.mac, start=c["start"], end=c["end"], dir=d)
-                self.marks[c["start"]] = (f"saved {r['bytes'] / 1e6:.1f} MB" + ("" if r["complete"] else
-                                                                               " (cut short)"), C.ok)
+                self.marks[c["start"]] = (f"saved {os.path.basename(r['file'])} {r['bytes'] / 1e6:.1f} MB"
+                                          + ("" if r["complete"] else " (cut short)"), C.ok)
                 self.app.say(f"saved {r['file']}", C.ok)
             except Exception as e:  # noqa: BLE001
                 self.marks[c["start"]] = ("failed", C.err)
@@ -1435,12 +1439,17 @@ class Recordings:
         elif self.clips and not self.loading and (ch in ENTER or ch in ("d", "D")):
             self.download([self.clips[self.sel]])
         elif self.clips and not self.loading and ch in ("a", "A"):
-            self.download(list(reversed(self.clips)))    # oldest first
+            todo = [c for c in reversed(self.clips)      # oldest first; not those saved already
+                    if not self.marks.get(c["start"], ("",))[0].startswith(("saved", "queued", "downloading"))]
+            if todo:
+                self.download(todo)
+            else:
+                self.app.say("every recording listed is saved already", C.dim)
 
     def draw(self, s) -> None:
         h, _ = s.size
         rows = max(3, min(max(len(self.clips), 1), h - 12))
-        y, x, bh, bw = s.popup(rows + 7, 78, f"recordings: {self.name}")
+        y, x, bh, bw = s.popup(rows + 7, 96, f"recordings: {self.name}")
         sd = "" if self.loading else SwitchView._sd_text({"sd_card": self.sd}).split(" · ")[0]
         head = f"{PERIODS[self.period][1]}: " + ("asking the camera..." if self.loading else
                                                 f"{len(self.clips)} recording(s)")
@@ -1466,5 +1475,5 @@ class Recordings:
                   C.dim, maxw=bw - 4)
         if os.geteuid() != 0:
             s.put(y + bh - 2, x + 2, "downloads need root: sudo unicli tui", C.warn, maxw=bw - 4)
-        keys = " ⏎/d download  a all  p period  esc close "
+        keys = " ⏎/d download  a all not saved  p period  esc close "
         s.put(y + bh - 1, x + bw - len(keys) - 2, keys, C.accent)

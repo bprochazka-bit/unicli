@@ -2308,7 +2308,8 @@ def cmd_camera(app: App):
         _print_sd(r.get("sd_card"))
         print(f"recordings {fmt(r['start'])} .. {fmt(r['end'])}: {len(r['clips'])}")
         for i, c in enumerate(r["clips"], 1):
-            print(f"  {i:>3d}  {fmt(c['start'])}  {c['seconds']:>5d} s  {c['kind']}")
+            print((f"  {i:>3d}  {fmt(c['start'])}  {c['seconds']:>5d} s  {c['kind']:<10}"
+                   + (f"  saved: {c['downloaded']}" if c.get("downloaded") else "")).rstrip())
         if r["clips"]:
             print("download: unicli camera download DEVICE [same --date/--since] --clip N (default: the latest)")
         days = r.get("days") or []

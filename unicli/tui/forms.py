@@ -59,13 +59,15 @@ class Form:
     """A modal form.  submit(values) returns None to close, or an error to show."""
 
     def __init__(self, title: str, fields: list[Field], submit: Callable[[dict], str | None],
-                 width: int = 64, note: str = "", submit_label: str = "save"):
+                 width: int = 64, note: str = "", submit_label: str = "save",
+                 on_cancel: Callable[[], None] | None = None):
         # long info lines become several rows rather than being cut off
         fields = [g for f in fields for g in (
             [Field(None, line, kind="info", attr=f.attr, visible=f.visible) for line in wrap(f.label, width - 4)]
             if f.kind == "info" and len(f.label) > width - 4 else [f])]
         self.title, self.fields, self.submit_fn = title, fields, submit
         self.width, self.note, self.submit_label = width, note, submit_label
+        self.on_cancel = on_cancel   # Esc: e.g. go back to the overlay that opened the form
         self._typed: set = set()   # text fields typed in (see Field.replace)
         self.values = {f.key: ("" if f.value is None and f.kind in ("text", "int", "secret") else f.value)
                        for f in fields if f.key}
@@ -124,6 +126,8 @@ class Form:
         f = self.focused
         if ch == ESC:
             self.closed = True
+            if self.on_cancel:
+                self.on_cancel()
             return
         if ch in ENTER:
             self.error = ""

@@ -121,6 +121,7 @@ class Controller:
         self._online: dict[str, bool] = {}
         self._expect_down: dict[str, float] = {}   # mac -> until: restarts UniCLI started
         self._fw_locks: dict[str, threading.Lock] = {}   # one download per image at a time
+        self._clip_lock = threading.Lock()                  # the record of downloaded recordings
         self._drift_at = time.time() - 3000    # first drift check ~10 minutes after start (devices report in)
         self.site: sitekey.SiteKey | None = (sitekey.SiteKey.load(settings.site_key_file)
                                              if settings.site_key_file else None)
@@ -3394,8 +3395,23 @@ class Controller:
         start = int(start if start is not None else end - 86400)
         if start >= end or end - start > 31 * 86400:
             raise APIError("give a period of up to 31 days")
-        return {"mac": d["mac"], "start": start, "end": end, "clips": drv.clips(d, start, end),
+        saved = self._clip_downloads(d["mac"])
+        clips = [{**c, "downloaded": saved.get(str(c["start"]))} for c in drv.clips(d, start, end)]
+        return {"mac": d["mac"], "start": start, "end": end, "clips": clips,
                 "days": drv.recording_days(d), "sd_card": drv.sd(drv.raw(d))}
+
+    def _clip_downloads(self, mac: str, add: tuple | None = None) -> dict:
+        """The recordings of a camera downloaded so far: {start: file}, only those
+        whose file is still there; add (start, file) records one."""
+        key = f"camera_downloads:{mac}"
+        with self._clip_lock:
+            had = self.store.get_setting(key) or {}
+            now = {k: f for k, f in had.items() if os.path.exists(f)}
+            if add:
+                now[str(add[0])] = add[1]
+            if now != had:
+                self.store.set_setting(key, now)
+        return now
 
     def api_camera_download(self, device: str, start: float, end: float, dir: str) -> dict:
         """Download a recording from the camera's SD card into the directory dir
@@ -3412,6 +3428,7 @@ class Controller:
         name = re.sub(r"[^A-Za-z0-9_.-]+", "_", d.get("name") or d["mac"].replace(":", "")).strip("._") or "camera"
         base = os.path.join(dir, f"{name}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(start))}")
         r = drv.download(d, start, end, base)
+        self._clip_downloads(d["mac"], (start, r["file"]))
         self.store.event(d["mac"], "camera", f"recording of {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(start))}"
                          f" ({end - start} s) downloaded to {r['file']}")
         return {"mac": d["mac"], **r}

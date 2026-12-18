@@ -3367,6 +3367,9 @@ class TapoTest(unittest.TestCase):
         self.assertEqual((dl["start_time"], dl["end_time"], dl["channels"]), (str(now - 3600), str(now - 3534), [0]))
         self.assertEqual(media.window, 200)
         self.assertEqual(os.listdir(out).__len__(), 2)                     # no partial file left
+        clips = {c["start"]: c for c in ctl.api_camera_clips(mac)["clips"]}
+        self.assertEqual(clips[now - 3600]["downloaded"], r["file"])       # remembered
+        self.assertIsNone(clips[now - 600]["downloaded"])
         with self.assertRaises(APIError):                                  # never overwrites
             ctl.api_camera_download(mac, now - 3600, now - 3534, out)
         for bad in ((now - 100, now - 200, out), (now - 3600, now - 3534, "relative/dir"),
@@ -3382,6 +3385,9 @@ class TapoTest(unittest.TestCase):
         self.assertIn("refused", str(e.exception))
         self.assertEqual(media.logins[-2:], [False, False])                # SHA-256, then the one MD5 retry
         self.assertEqual(len(os.listdir(out)), 2)
+        os.unlink(r["file"])                                               # deleted: no longer listed as saved
+        self.assertIsNone({c["start"]: c for c in ctl.api_camera_clips(mac)["clips"]}[now - 3600]["downloaded"])
+        self.assertEqual(ctl.store.get_setting(f"camera_downloads:{mac}"), {})
         # set up again (reset + onboard): the record is updated, the new admin password kept
         with self.assertRaises(APIError):
             drv.adopt(None, "127.0.0.1", "admin", "cam-admin-pw-1")       # a plain adopt still refuses
@@ -3439,7 +3445,9 @@ class TuiApTest(unittest.TestCase):
         from unicli.tui.views import Recordings
         now = int(time.time())
         calls = []
-        clips = [{"start": now - 3600, "end": now - 3534, "seconds": 66, "kind": "motion"},
+        clips = [{"start": now - 7200, "end": now - 7100, "seconds": 100, "kind": "motion",
+                  "downloaded": "/somewhere/cam-old.ts"},
+                 {"start": now - 3600, "end": now - 3534, "seconds": 66, "kind": "motion"},
                  {"start": now - 600, "end": now - 420, "seconds": 180, "kind": "motion"}]
 
         def call(m, **k):
@@ -3461,24 +3469,35 @@ class TuiApTest(unittest.TestCase):
             time.sleep(0.01)
         drawn.clear()
         rec.draw(t.s)
-        self.assertTrue(any("180 s" in x for x in drawn) and any("2 recording(s)" in x for x in drawn))
+        self.assertTrue(any("180 s" in x for x in drawn) and any("3 recording(s)" in x for x in drawn))
         self.assertEqual(rec.clips[0]["seconds"], 180)                 # newest first
+        self.assertEqual(rec.marks[now - 7200][0], "saved cam-old.ts")  # downloaded before
+        self.assertIn("saved cam-old.ts", drawn)
         out = tempfile.mkdtemp()
         rec.key("d")
         self.assertIsInstance(t.overlay, Form)
+        t.overlay.key(27)                                              # Esc: back to the list
+        self.assertIs(t.overlay, rec)
+        self.assertFalse(rec.closed)
+        rec.key("d")
         t.overlay.values["dir"] = out
         t.overlay.key(10)                                              # Enter: download
         self.assertIs(t.overlay, rec)
         rec.worker.join(5)
         self.assertEqual(calls[-1], ("camera_download", {"device": dev["mac"], "start": now - 600,
                                                          "end": now - 420, "dir": out}))
-        self.assertEqual(rec.marks[now - 600][0], "saved 3.4 MB")
+        self.assertEqual(rec.marks[now - 600][0], "saved cam-x.ts 3.4 MB")
         rec.key(258)                                                   # KEY_DOWN; the other clip fails
         rec.key("d")
         t.overlay.key(10)
         rec.worker.join(5)
         self.assertEqual(rec.marks[now - 3600][0], "failed")
         self.assertIn("busy", t.status[0])
+        rec.key("a")                                                   # all: only the one not saved
+        t.overlay.key(10)
+        rec.worker.join(5)
+        self.assertEqual([k["start"] for m, k in calls if m == "camera_download"],
+                         [now - 600, now - 3600, now - 3600])
         rec.key("p")                                                   # a longer period: asks again
         for _ in range(100):
             if not rec.loading:
