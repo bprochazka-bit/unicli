@@ -2228,6 +2228,37 @@ def _print_sd(sd: dict | None) -> None:
           + ("  (format it: unicli camera sd DEVICE --format --yes)" if sd["status"] == "unformatted" else ""))
 
 
+def _camera_download(app: App, device: str, clips: list, fmt) -> None:
+    """Download the clips --clip N (numbers as camera clips lists them), --all, or the latest."""
+    a = app.a
+    if not clips:
+        sys.exit("no recordings in that time (see: unicli camera clips DEVICE --since 3d)")
+    if a.all:
+        pick = clips
+    elif a.clip:
+        bad = [n for n in a.clip if not 1 <= n <= len(clips)]
+        if bad:
+            sys.exit(f"--clip: 1 .. {len(clips)} (unicli camera clips lists them)")
+        pick = [clips[n - 1] for n in a.clip]
+    else:
+        pick = clips[-1:]
+    d = os.path.abspath(a.dir or ".")
+    out = []
+    for c in pick:
+        app.note(f"downloading {fmt(c['start'])} ({c['seconds']} s, {c['kind']})...")
+        r = app.be.call("camera_download", device=device, start=c["start"], end=c["end"], dir=d)
+        out.append(r)
+        if not app.a.json:
+            print(r["file"] + (f"  + {os.path.basename(r['audio'])}" if r.get("audio") else "")
+                  + f"  {r['bytes'] / 1e6:.1f} MB" + ("" if r["complete"] else "  (the camera stopped early)"),
+                  flush=True)
+    if app.a.json:
+        app.out({"downloads": out})
+    elif out and out[0].get("audio"):
+        app.note("the .ts plays its video; its sound is in the .wav "
+                 "(both together: mpv FILE.ts --audio-file=FILE.wav)")
+
+
 def cmd_camera(app: App):
     """unicli camera onboard --ssid SSID | rtsp DEVICE [--user U] [--rotate] | adopt-onboarded MAC [--ip IP]"""
     a, rest = app.a, app.a.rest
@@ -2255,9 +2286,10 @@ def cmd_camera(app: App):
                                                                   "   (RTSP is OFF: unicli config set DEVICE rtsp=on)"))
         if a.user or a.rotate:
             app.note("the camera gets the new account at its next provisioning (seconds)")
-    elif a.action == "clips":
+    elif a.action in ("clips", "download"):
         if len(rest) != 1:
-            sys.exit("usage: unicli camera clips DEVICE [--date YYYY-MM-DD | --since 2h]")
+            sys.exit(f"usage: unicli camera {a.action} DEVICE [--date YYYY-MM-DD | --since 2h]"
+                     + (" [--clip N]... [--all] [--dir DIR]" if a.action == "download" else ""))
         if a.date:
             try:
                 t0 = time.mktime(time.strptime(a.date, "%Y-%m-%d"))
@@ -2267,13 +2299,18 @@ def cmd_camera(app: App):
         else:
             start, end = (time.time() - parse_since(a.since) if a.since else None), None
         r = app.be.call("camera_clips", device=rest[0], start=start, end=end)
+        fmt = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))  # noqa: E731
+        if a.action == "download":
+            _camera_download(app, rest[0], r["clips"], fmt)
+            return
         if app.out(r):
             return
         _print_sd(r.get("sd_card"))
-        fmt = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))  # noqa: E731
         print(f"recordings {fmt(r['start'])} .. {fmt(r['end'])}: {len(r['clips'])}")
-        for c in r["clips"]:
-            print(f"  {fmt(c['start'])}  {c['seconds']:>5d} s  {c['kind']}")
+        for i, c in enumerate(r["clips"], 1):
+            print(f"  {i:>3d}  {fmt(c['start'])}  {c['seconds']:>5d} s  {c['kind']}")
+        if r["clips"]:
+            print("download: unicli camera download DEVICE [same --date/--since] --clip N (default: the latest)")
         days = r.get("days") or []
         if days:
             print("days with recordings: " + ", ".join(f"{x[:4]}-{x[4:6]}-{x[6:]}" for x in days[-14:])
@@ -2603,10 +2640,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
                    "instead of JSON")
     p = add("camera", cmd_camera, "Tapo cameras without the cloud: set one up, its RTSP/ONVIF stream", dev=False)
-    p.add_argument("action", choices=("onboard", "rtsp", "clips", "sd", "adopt-onboarded"))
-    p.add_argument("rest", nargs="*", help="onboard: [NAME]; rtsp / clips / sd: DEVICE; adopt-onboarded: MAC")
-    p.add_argument("--date", help="clips: one day, YYYY-MM-DD (default: the last 24 hours)")
-    p.add_argument("--since", help="clips: from this long ago (e.g. 2h, 3d)")
+    p.add_argument("action", choices=("onboard", "rtsp", "clips", "download", "sd", "adopt-onboarded"))
+    p.add_argument("rest", nargs="*", help="onboard: [NAME]; rtsp / clips / download / sd: DEVICE; "
+                   "adopt-onboarded: MAC")
+    p.add_argument("--date", help="clips / download: one day, YYYY-MM-DD (default: the last 24 hours)")
+    p.add_argument("--since", help="clips / download: from this long ago (e.g. 2h, 3d)")
+    p.add_argument("--clip", type=int, action="append", metavar="N",
+                   help="download: clip N as camera clips numbers it (repeatable; default: the latest)")
+    p.add_argument("--all", action="store_true", help="download: every clip in that time")
+    p.add_argument("--dir", help="download: where to save (default: here); NAME-YYYYMMDD-HHMMSS.ts and .wav")
     p.add_argument("--format", action="store_true", help="sd: erase and format the card (with --yes)")
     p.add_argument("--yes", action="store_true", help="sd --format: yes, erase the recordings")
     p.add_argument("--ssid", help="onboard: the site network SSID the camera joins (2.4 GHz, WPA2)")

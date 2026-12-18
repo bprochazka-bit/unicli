@@ -272,17 +272,25 @@ class Tapo:
         return sorted(d["date"] for x in (r.get("playback") or {}).get("search_results") or []
                       for d in x.values() if isinstance(d, dict) and d.get("date"))
 
+    SEARCH_SPAN = 86400   # the camera fails (-71105) a search over more than a day
+
     def recordings(self, start: int, end: int) -> list[dict]:
-        """Clips between two Unix times: [{"start", "end", "type"}] (type 1 continuous, 2 motion)."""
-        r = self._search("searchVideoWithUTC", {"search_video_with_utc": {
-            "channel": 0, "start_time": int(start), "end_time": int(end), "start_index": 0, "end_index": 99999}})
-        out = []
-        for x in (r.get("playback") or {}).get("search_video_results") or []:
-            for v in x.values():
-                if isinstance(v, dict) and "startTime" in v:
-                    out.append({"start": int(v["startTime"]), "end": int(v["endTime"]),
-                                "type": int(v.get("vedio_type", v.get("video_type", 0)) or 0)})
-        return sorted(out, key=lambda c: c["start"])
+        """Clips between two Unix times: [{"start", "end", "type"}] (type 1 continuous, 2 motion).
+        Searched a day at a time; a clip across two searches is listed once."""
+        out = {}
+        t = int(start)
+        while t < int(end):
+            t1 = min(t + self.SEARCH_SPAN, int(end))
+            r = self._search("searchVideoWithUTC", {"search_video_with_utc": {
+                "channel": 0, "start_time": t, "end_time": t1, "start_index": 0, "end_index": 99999}})
+            for x in (r.get("playback") or {}).get("search_video_results") or []:
+                for v in x.values():
+                    if isinstance(v, dict) and "startTime" in v:
+                        c = {"start": int(v["startTime"]), "end": int(v["endTime"]),
+                             "type": int(v.get("vedio_type", v.get("video_type", 0)) or 0)}
+                        out[c["start"]] = c
+            t = t1
+        return sorted(out.values(), key=lambda c: c["start"])
 
     def format_sd(self) -> None:
         self.call("formatSdCard", {"harddisk_manage": {"format_hd": "1"}})

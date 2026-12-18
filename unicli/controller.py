@@ -3397,6 +3397,25 @@ class Controller:
         return {"mac": d["mac"], "start": start, "end": end, "clips": drv.clips(d, start, end),
                 "days": drv.recording_days(d), "sd_card": drv.sd(drv.raw(d))}
 
+    def api_camera_download(self, device: str, start: float, end: float, dir: str) -> dict:
+        """Download a recording from the camera's SD card into the directory dir
+        (root only): NAME-YYYYMMDD-HHMMSS.ts (video and the camera's audio) and .wav
+        (the audio, which players do not take from the .ts)."""
+        if not self._caller_is_root():
+            raise APIError("only root may download camera recordings")
+        d, drv = self._camera(device)
+        start, end = int(start), int(end)
+        if not 0 < end - start <= 6 * 3600:
+            raise APIError("give a recording of up to 6 hours")
+        if not os.path.isabs(dir) or not os.path.isdir(dir):
+            raise APIError(f"{dir}: not a directory (give an absolute path)")
+        name = re.sub(r"[^A-Za-z0-9_.-]+", "_", d.get("name") or d["mac"].replace(":", "")).strip("._") or "camera"
+        base = os.path.join(dir, f"{name}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(start))}")
+        r = drv.download(d, start, end, base)
+        self.store.event(d["mac"], "camera", f"recording of {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(start))}"
+                         f" ({end - start} s) downloaded to {r['file']}")
+        return {"mac": d["mac"], **r}
+
     def api_camera_sd(self, device: str, format: bool = False) -> dict:
         """The SD card; with format (root only): erase and format it."""
         d, drv = self._camera(device)

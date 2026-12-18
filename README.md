@@ -847,8 +847,15 @@ unicli config set CAM motion_sensitivity=high loop_recording=on
 unicli config set CAM recording=schedule \
     record_schedule='{"all": ["0000-0700 continuous", "0700-2400 motion"], "sunday": []}'
 unicli camera clips CAM [--date 2026-12-17 | --since 3h]   # the recordings on the card
+unicli camera download CAM [--since 3d] [--clip N]... [--all] [--dir DIR]   # default: the latest clip
 unicli camera sd CAM [--format --yes]                       # card status; format it (erases it)
 ```
+
+`camera clips` numbers the recordings; `camera download` (root) saves them
+from the camera's media port (8800) as `NAME-YYYYMMDD-HHMMSS.ts` (MPEG-TS
+as the camera sends it, H.264) and `.wav` (the G.711 audio, which the
+camera puts in the `.ts` under a stream type players skip): `mpv FILE.ts
+--audio-file=FILE.wav`. A download runs at about 15x real time over Wi-Fi.
 
 A schedule gives periods per day (`all` or `monday`..`sunday`; a day with
 `[]` records nothing). Recording on motion needs motion detection on.

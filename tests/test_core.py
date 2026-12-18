@@ -3030,6 +3030,8 @@ class FakeTapoCamera:
             q = p["playback"]["search_video_with_utc"]
             if q["id"] != st.get("uid") or st.pop("expire_uid", False):
                 return {"method": m, "error_code": -71103}
+            if q["end_time"] - q["start_time"] > 86400:   # as the real C125
+                return {"method": m, "error_code": -71105}
             clips = [c for c in st.get("clips", []) if q["start_time"] <= c[0] <= q["end_time"]]
             return ok({"playback": {"search_video_results": [
                 {f"search_video_results_{i + 1}": {"startTime": a, "endTime": b, "vedio_type": t}}
@@ -3038,6 +3040,118 @@ class FakeTapoCamera:
             st["rebooted"] += 1
             return ok()
         return {"method": m, "error_code": -40210}
+
+
+class FakeTapoMedia:
+    """The camera's media port (8800): HTTP Digest login, then an encrypted
+    multipart stream of a recording (MPEG-TS with H.264 and G.711 A-law)."""
+
+    def __init__(self, password):
+        import socketserver
+        self.password, self.logins, self.requests = password, [], []
+        self.ts = self.make_ts()
+        fake = self
+
+        class H(socketserver.BaseRequestHandler):
+            def handle(self):
+                try:
+                    fake.serve(self.request)
+                except OSError:
+                    pass
+        self.srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    @staticmethod
+    def make_ts():
+        def pkt(pid, payload, start=True):
+            payload = payload[:184]
+            hdr = bytes([0x47, (0x40 if start else 0) | pid >> 8, pid & 0xFF])
+            if len(payload) < 184:   # pad with an adaptation field
+                n = 184 - len(payload)
+                af = bytes([n - 1]) + (b"\x00" + b"\xff" * (n - 2) if n > 1 else b"")
+                return hdr + b"\x30" + af + payload
+            return hdr + b"\x10" + payload
+
+        def pes(sid, t, data):
+            b = int(t * 90000)
+            pts = bytes([0x21 | (b >> 29) & 0x0E, (b >> 22) & 0xFF, 0x01 | (b >> 14) & 0xFE, (b >> 7) & 0xFF,
+                         0x01 | (b << 1) & 0xFE])
+            return b"\0\0\1" + bytes([sid]) + (8 + len(data)).to_bytes(2, "big") + b"\x80\x80\x05" + pts + data
+        pat = b"\x00" + bytes.fromhex("00b00d0001c100000001e012") + b"\0" * 4
+        pmt = b"\x00" + bytes.fromhex("02b0170001c10000e044f0001be044f00090e045f000") + b"\0" * 4
+        out = pkt(0, pat) + pkt(0x12, pmt)
+        for i in range(20):    # 2 s: video frames, A-law (0xd5 = silence, and some sound)
+            out += pkt(0x44, pes(0xE0, i / 10, b"\0\0\0\1\x65" + bytes(40)))
+            out += pkt(0x45, pes(0xC0, i / 10, (b"\xd5\x55" * 400)[:160]))
+        return out
+
+    def serve(self, sock):
+        from unicli.drivers.tapo.client import _aes
+        f = sock.makefile("rb")
+
+        def head():
+            lines = []
+            while (ln := f.readline()) not in (b"\r\n", b""):
+                lines.append(ln.decode().strip())
+            return lines
+        h = head()
+        if not h or not h[0].startswith("POST /stream"):
+            return
+        nonce = "srvnonce123"
+        sock.sendall(b'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm="TP-LINK Streaming Media", '
+                     b'nonce="' + nonce.encode() + b'", opaque="op1", encrypt_type="3", qop="auth"\r\n'
+                     b'Content-Length: 14\r\n\r\nHTTP ERROR 401')
+        h = head()
+        auth = next((x.split(":", 1)[1].strip() for x in h if x.lower().startswith("authorization:")), "")
+        kv = dict(p.split("=", 1) for p in auth[7:].split(","))
+        kv = {k.strip(): v.strip().strip('"') for k, v in kv.items()}
+        hashed = hashlib.sha256(self.password.encode()).hexdigest().upper()
+        ha1 = hashlib.md5(f"admin:TP-LINK Streaming Media:{hashed}".encode()).hexdigest()
+        ha2 = hashlib.md5(b"POST:/stream").hexdigest()
+        want = hashlib.md5(f"{ha1}:{nonce}:{kv.get('nc')}:{kv.get('cnonce')}:auth:{ha2}".encode()).hexdigest()
+        self.logins.append(kv.get("response") == want)
+        if kv.get("response") != want:
+            sock.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            return
+        knonce = "kxnonce456"
+        key = hashlib.md5(f"{knonce}:{hashed}".encode()).digest()
+        iv = hashlib.md5(f"tapoUser:{knonce}".encode()).digest()
+        sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed;boundary=--device-stream-boundary--\r\n"
+                     b'Key-Exchange: username="tapoUser" nonce="' + knonce.encode() + b'"\r\n\r\n')
+        f.readline()                                     # --client-stream-boundary--
+        h = {k.strip().lower(): v.strip() for k, v in (x.split(":", 1) for x in head())}
+        req = json.loads(f.read(int(h["content-length"])))
+        self.requests.append(req)
+        self.window = int(h.get("x-data-window-size", 0))
+
+        def part(ctype, body, extra=""):
+            body = _aes(key, iv, body, True)
+            sock.sendall(b"--device-stream-boundary--\r\nContent-Type: " + ctype.encode() + b"\r\nContent-Length: "
+                         + str(len(body)).encode() + b"\r\nX-If-Encrypt: 1\r\n" + extra.encode() + b"\r\n"
+                         + body + b"\r\n")
+        dl = req["params"]["download"]
+        if not isinstance(dl["client_id"], int) or req["params"]["method"] != "get":
+            part("application/json", json.dumps({"type": "response", "seq": req["seq"],
+                                                 "params": {"error_code": -52407}}).encode())
+            return
+        part("application/json", json.dumps({"type": "response", "seq": req["seq"],
+                                             "params": {"error_code": 0, "session_id": 7}}).encode())
+        for i in range(0, len(self.ts), 188 * 10):
+            part("video/mp2t", self.ts[i:i + 188 * 10], f"X-Session-Id: 7\r\nX-Data-Sequence: {i // 1880}\r\n")
+        part("application/json", json.dumps({"type": "notification", "params": {
+            "event_type": "stream_status", "status": "finished"}}).encode())
+        sock.settimeout(2)
+        try:
+            while sock.recv(4096):
+                pass
+        except OSError:
+            pass
 
 
 class TapoTest(unittest.TestCase):
@@ -3220,6 +3334,8 @@ class TapoTest(unittest.TestCase):
         r = ctl.api_camera_clips(mac)
         self.assertEqual([(c["seconds"], c["kind"]) for c in r["clips"]], [(66, "motion"), (60, "continuous")])
         self.assertEqual(r["days"], ["20261217"])
+        r = ctl.api_camera_clips(mac, start=now - 3 * 86400)      # a day per search, as the camera wants
+        self.assertEqual([c["seconds"] for c in r["clips"]], [1000, 66, 60])
         with self.assertRaises(APIError):
             ctl.api_camera_clips(mac, start=now - 40 * 86400)
         self.assertEqual(ctl.api_camera_sd(mac)["sd_card"]["status"], "ok")
@@ -3230,6 +3346,42 @@ class TapoTest(unittest.TestCase):
         with unittest.mock.patch("time.sleep", lambda s: None):
             self.assertEqual(ctl.api_camera_sd(mac, format=True)["sd_card"]["status"], "ok")
         self.assertEqual(st["formatted"], 1)
+        # download a recording (the media port, port 8800)
+        media = FakeTapoMedia("cam-admin-pw-1")
+        self.addCleanup(media.close)
+        drv.media_port = media.port
+        out = tempfile.mkdtemp()
+        ctl.store.upsert_device(mac, name="Front Door")
+        r = ctl.api_camera_download(mac, now - 3600, now - 3534, out)
+        self.assertTrue(r["complete"])
+        self.assertEqual(os.path.dirname(r["file"]), out)
+        self.assertTrue(os.path.basename(r["file"]).startswith("Front_Door-"))
+        with open(r["file"], "rb") as f:
+            self.assertEqual(f.read(), media.ts)
+        with open(r["audio"], "rb") as f:
+            w = f.read()
+        self.assertEqual((w[:4], w[8:12], int.from_bytes(w[20:22], "little")), (b"RIFF", b"WAVE", 6))   # A-law
+        self.assertEqual(int.from_bytes(w[24:28], "little"), 8000)
+        self.assertEqual(w[58:62], b"\xd5\x55\xd5\x55")
+        dl = media.requests[-1]["params"]["download"]
+        self.assertEqual((dl["start_time"], dl["end_time"], dl["channels"]), (str(now - 3600), str(now - 3534), [0]))
+        self.assertEqual(media.window, 200)
+        self.assertEqual(os.listdir(out).__len__(), 2)                     # no partial file left
+        with self.assertRaises(APIError):                                  # never overwrites
+            ctl.api_camera_download(mac, now - 3600, now - 3534, out)
+        for bad in ((now - 100, now - 200, out), (now - 3600, now - 3534, "relative/dir"),
+                    (now - 86400, now, out)):
+            with self.assertRaises(APIError):
+                ctl.api_camera_download(mac, *bad)
+        with unittest.mock.patch.object(ctl, "_caller_is_root", lambda: False):
+            with self.assertRaises(APIError):
+                ctl.api_camera_download(mac, now - 3600, now - 3534, out)
+        media.password = "something-else"                                  # the camera refuses the login
+        with self.assertRaises(APIError) as e:
+            ctl.api_camera_download(mac, now - 600, now - 540, out)
+        self.assertIn("refused", str(e.exception))
+        self.assertEqual(media.logins[-2:], [False, False])                # SHA-256, then the one MD5 retry
+        self.assertEqual(len(os.listdir(out)), 2)
         # set up again (reset + onboard): the record is updated, the new admin password kept
         with self.assertRaises(APIError):
             drv.adopt(None, "127.0.0.1", "admin", "cam-admin-pw-1")       # a plain adopt still refuses

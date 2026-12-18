@@ -28,6 +28,7 @@ import time
 
 from ...errors import APIError
 from ..base import PushDriver
+from . import media
 from .client import SETUP_HOST, Tapo, TapoAuthError, TapoError
 
 SECRET_KEY = "tapo:{}"          # setting: {"rtsp_user", "rtsp_password", "cert"}
@@ -437,6 +438,48 @@ class TapoDriver(PushDriver):
             raise APIError(str(e)) from None
         self.store.event(dev["mac"], "camera", f"SD card formatted ({(sd or {}).get('status')})")
         return sd
+
+    media_port = media.PORT
+
+    def download(self, dev: dict, start: int, end: int, base: str, progress=None) -> dict:
+        """Download the recording [start, end] to base + ".ts" (MPEG-TS as the camera
+        sends it: H.264 video, and its G.711 audio under a type players skip) and
+        base + ".wav" (that audio). The files belong to the owner of their directory."""
+        ts, wv = base + ".ts", base + ".wav"
+        for f in (ts, wv):
+            if os.path.lexists(f):
+                raise APIError(f"{f} exists already")
+        c = self.client(dev)
+        tmp = f"{ts}.part-{os.getpid()}"
+        audio = wrote_wav = None
+        try:
+            with open(tmp, "xb") as out, media.MediaSession(dev["ip"], c.password, port=self.media_port) as m:
+                r = m.download(c.user_id(), start, end, out, progress)
+            if not r["bytes"]:
+                raise APIError("the camera sent no video for that time")
+            with open(tmp, "rb") as f:
+                data = f.read()
+            audio = media.ts_audio(data)
+            st = os.stat(os.path.dirname(ts) or ".")
+            if audio:
+                with open(wv, "xb") as f:
+                    wrote_wav = True
+                    f.write(media.wav(*audio))
+                os.chown(wv, st.st_uid, st.st_gid)
+            os.chown(tmp, st.st_uid, st.st_gid)
+            os.rename(tmp, ts)
+            wrote_wav = False   # done: keep it
+        except TapoError as e:
+            raise APIError(str(e)) from None
+        except OSError as e:
+            raise APIError(f"{e.filename or base}: {e.strerror}") from None
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            if wrote_wav:
+                os.unlink(wv)
+        return {"file": ts, "audio": wv if audio else None, "bytes": r["bytes"], "complete": r["finished"],
+                "seconds": int(end - start)}
 
     def expand(self, dev: dict, cmd: dict) -> list[dict]:
         if cmd["action"] != "reboot":
