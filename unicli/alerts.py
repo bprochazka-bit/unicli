@@ -41,7 +41,7 @@ ALERT_KINDS = {
                   "place before a move counts, 60)",
     "config-drift": "a device's running configuration no longer matches UniCLI's (changed on the device "
                     "itself); checked every 'interval' minutes (60); with fix on UniCLI re-sends its own",
-    "camera-motion": "a camera records a new motion clip (checked every minute; the camera must record on "
+    "camera-motion": "a camera records a new motion clip (checked every 30 seconds; the camera must record on "
                      "motion); at most one alert per camera every 'cooldown' minutes (10)",
     "archive-failed": "the clip archive (unicli camera archive) cannot save a recording, or the disk is full",
 }

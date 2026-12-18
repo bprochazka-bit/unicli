@@ -881,7 +881,7 @@ sudo unicli camera archive on [--dir /var/lib/unicli/clips] [--keep 30] [--min-f
 unicli camera archive                              # settings, clips and GB per camera
 ```
 
-Every minute the service reads each camera's recordings list. A new motion
+Every 30 seconds the service reads each camera's recordings list. A new motion
 clip raises a `camera-motion` alert, sent to the alert notifiers (at most
 one per camera every `cooldown` minutes; clips that were there before are
 not news). The camera must record on motion. With the archive on, each

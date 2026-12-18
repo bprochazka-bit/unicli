@@ -1,6 +1,6 @@
 """Camera watch (service mode): motion alerts and the clip archive.
 
-Every minute the service reads each camera's recordings list:
+Every 30 seconds the service reads each camera's recordings list:
 
   camera-motion   a new motion clip raises an alert (rule in unicli alerts;
                   at most one per camera every 'cooldown' minutes). Clips
@@ -23,7 +23,7 @@ import re
 from .errors import APIError
 
 DEFAULTS = {"enabled": False, "dir": "/var/lib/unicli/clips", "keep_days": 30, "min_free_gb": 2, "since": None}
-EVERY = 60            # seconds between two looks at the cameras
+EVERY = 30            # seconds between two looks at the cameras
 SETTLE = 90           # a clip is archived once it ended this long ago (the camera may still write it)
 BACK = 7 * 86400      # how far back the archive catches up (after the service was down)
 FRESH = 900           # a motion clip older than this when first seen is not alerted

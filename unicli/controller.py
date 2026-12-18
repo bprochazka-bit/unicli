@@ -1294,7 +1294,7 @@ class Controller:
         return [d for d in self.store.devices() if d.get("driver") == "tapo" and d.get("adopt_pass")]
 
     def _camera_watch(self) -> None:
-        """Every minute: new motion clips -> camera-motion alerts; then the archive."""
+        """Every 30 seconds: new motion clips -> camera-motion alerts; then the archive."""
         work = []
         try:
             ac = camwatch.config(self.store)
