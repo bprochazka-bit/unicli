@@ -3400,13 +3400,13 @@ class Controller:
         return {"mac": d["mac"], "start": start, "end": end, "clips": clips,
                 "days": drv.recording_days(d), "sd_card": drv.sd(drv.raw(d))}
 
-    def _clip_downloads(self, mac: str, add: tuple | None = None) -> dict:
+    def _clip_downloads(self, mac: str, add: tuple | None = None, drop: str | None = None) -> dict:
         """The recordings of a camera downloaded so far: {start: file}, only those
-        whose file is still there; add (start, file) records one."""
+        whose file is still there; add (start, file) records one, drop forgets one."""
         key = f"camera_downloads:{mac}"
         with self._clip_lock:
             had = self.store.get_setting(key) or {}
-            now = {k: f for k, f in had.items() if os.path.exists(f)}
+            now = {k: f for k, f in had.items() if os.path.exists(f) and k != drop}
             if add:
                 now[str(add[0])] = add[1]
             if now != had:
@@ -3432,6 +3432,28 @@ class Controller:
         self.store.event(d["mac"], "camera", f"recording of {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(start))}"
                          f" ({end - start} s) downloaded to {r['file']}")
         return {"mac": d["mac"], **r}
+
+    def api_camera_delete_download(self, device: str, start: float) -> dict:
+        """Delete the downloaded copy of a recording (root only): the .ts and its
+        .wav, only files UniCLI saved. The recording on the camera stays."""
+        if not self._caller_is_root():
+            raise APIError("only root may delete downloaded recordings")
+        d, _ = self._camera(device)
+        k = str(int(start))
+        f = self._clip_downloads(d["mac"]).get(k)
+        if not f:
+            raise APIError("that recording has no downloaded copy (or it is gone already)")
+        removed = []
+        for p in (f, f[:-3] + ".wav" if f.endswith(".ts") else None):
+            if p and os.path.lexists(p):
+                try:
+                    os.unlink(p)
+                except OSError as e:
+                    raise APIError(f"{p}: {e.strerror}") from None
+                removed.append(p)
+        self._clip_downloads(d["mac"], drop=k)
+        self.store.event(d["mac"], "camera", f"downloaded recording deleted: {f}")
+        return {"mac": d["mac"], "removed": removed}
 
     def api_camera_sd(self, device: str, format: bool = False) -> dict:
         """The SD card; with format (root only): erase and format it."""

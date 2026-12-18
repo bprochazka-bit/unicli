@@ -241,9 +241,9 @@ class Confirm:
     """Yes/no question, or type-a-word confirmation for destructive actions."""
 
     def __init__(self, title: str, lines: list[str], on_yes: Callable[[], str | None], word: str | None = None,
-                 danger: bool = False, yes_label: str = "yes"):
+                 danger: bool = False, yes_label: str = "yes", on_cancel: Callable[[], None] | None = None):
         self.title, self.lines, self.on_yes, self.word = title, lines, on_yes, word
-        self.danger, self.yes_label = danger, yes_label
+        self.danger, self.yes_label, self.on_cancel = danger, yes_label, on_cancel
         self.typed = ""
         self.error = ""
         self.closed = False
@@ -251,6 +251,8 @@ class Confirm:
     def key(self, ch) -> None:
         if ch == ESC or (self.word is None and ch in ("n", "N")):
             self.closed = True
+            if self.on_cancel:
+                self.on_cancel()
             return
         if self.word is None:
             if ch in ("y", "Y") or ch in ENTER:

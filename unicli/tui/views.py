@@ -1407,6 +1407,33 @@ class Recordings:
                  "(mpv FILE.ts --audio-file=FILE.wav).", C.dim)], submit, width=76, submit_label="download",
             on_cancel=lambda: setattr(self.app, "overlay", self))
 
+    def delete(self, c: dict) -> None:
+        mark = self.marks.get(c["start"], ("",))[0]
+        if mark.startswith(("queued", "downloading")):
+            self.app.say("that recording is being downloaded", C.dim)
+            return
+        if not mark.startswith("saved"):
+            self.app.say("that recording has no downloaded copy to delete (the camera's own "
+                         "recordings go only all at once: Format SD card)", C.dim)
+            return
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(c["start"]))
+
+        def go():
+            self.app.overlay = self          # back to the list
+            try:
+                r = self.app.call("camera_delete_download", device=self.mac, start=c["start"])
+            except Exception as e:  # noqa: BLE001
+                self.app.say(f"delete: {e}", C.err)
+                return None
+            self.marks.pop(c["start"], None)
+            c["downloaded"] = None
+            self.app.say(f"deleted {', '.join(os.path.basename(p) for p in r['removed'])}", C.ok)
+            return None
+        self.app.overlay = Confirm("delete downloaded recording", [
+            f"Delete the downloaded copy of the recording of {when}?",
+            mark[6:].split(" ")[0] + " and its .wav are deleted. The recording on the camera stays."],
+            go, danger=True, on_cancel=lambda: setattr(self.app, "overlay", self))
+
     def run(self) -> None:
         while True:
             with self.lock:
@@ -1438,6 +1465,8 @@ class Recordings:
             self.load()
         elif self.clips and not self.loading and (ch in ENTER or ch in ("d", "D")):
             self.download([self.clips[self.sel]])
+        elif self.clips and not self.loading and ch in ("x", "X", curses.KEY_DC):
+            self.delete(self.clips[self.sel])
         elif self.clips and not self.loading and ch in ("a", "A"):
             todo = [c for c in reversed(self.clips)      # oldest first; not those saved already
                     if not self.marks.get(c["start"], ("",))[0].startswith(("saved", "queued", "downloading"))]
@@ -1475,5 +1504,5 @@ class Recordings:
                   C.dim, maxw=bw - 4)
         if os.geteuid() != 0:
             s.put(y + bh - 2, x + 2, "downloads need root: sudo unicli tui", C.warn, maxw=bw - 4)
-        keys = " ⏎/d download  a all not saved  p period  esc close "
+        keys = " ⏎/d download  a all not saved  x delete download  p period  esc close "
         s.put(y + bh - 1, x + bw - len(keys) - 2, keys, C.accent)

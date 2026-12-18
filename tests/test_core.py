@@ -3385,9 +3385,16 @@ class TapoTest(unittest.TestCase):
         self.assertIn("refused", str(e.exception))
         self.assertEqual(media.logins[-2:], [False, False])                # SHA-256, then the one MD5 retry
         self.assertEqual(len(os.listdir(out)), 2)
-        os.unlink(r["file"])                                               # deleted: no longer listed as saved
+        with unittest.mock.patch.object(ctl, "_caller_is_root", lambda: False):
+            with self.assertRaises(APIError):
+                ctl.api_camera_delete_download(mac, now - 3600)
+        gone = ctl.api_camera_delete_download(mac, now - 3600)            # the .ts and the .wav
+        self.assertEqual(sorted(gone["removed"]), sorted([r["file"], r["audio"]]))
+        self.assertEqual(os.listdir(out), [])
         self.assertIsNone({c["start"]: c for c in ctl.api_camera_clips(mac)["clips"]}[now - 3600]["downloaded"])
         self.assertEqual(ctl.store.get_setting(f"camera_downloads:{mac}"), {})
+        with self.assertRaises(APIError):
+            ctl.api_camera_delete_download(mac, now - 3600)                # nothing left to delete
         # set up again (reset + onboard): the record is updated, the new admin password kept
         with self.assertRaises(APIError):
             drv.adopt(None, "127.0.0.1", "admin", "cam-admin-pw-1")       # a plain adopt still refuses
@@ -3458,6 +3465,8 @@ class TuiApTest(unittest.TestCase):
                 if k["start"] == now - 3600:
                     raise RuntimeError("the camera is busy")
                 return {"file": os.path.join(k["dir"], "cam-x.ts"), "bytes": 3_400_000, "complete": True}
+            if m == "camera_delete_download":
+                return {"removed": ["/d/cam-x.ts", "/d/cam-x.wav"]}
         t.call = call
         t.s.popup = lambda bh, bw, title, attr=None: (0, 0, bh, bw)
         t.view.act_clips()
@@ -3498,6 +3507,27 @@ class TuiApTest(unittest.TestCase):
         rec.worker.join(5)
         self.assertEqual([k["start"] for m, k in calls if m == "camera_download"],
                          [now - 600, now - 3600, now - 3600])
+        # delete a downloaded copy: confirm first; Esc / n go back to the list
+        from unicli.tui.forms import Confirm
+        rec.key("x")                                                   # clip 2: its download failed
+        self.assertIs(t.overlay, rec)
+        self.assertIn("no downloaded copy", t.status[0])
+        rec.key(259)                                                   # KEY_UP: the saved clip
+        rec.key("x")
+        self.assertIsInstance(t.overlay, Confirm)
+        self.assertIn("cam-x.ts", " ".join(t.overlay.lines))
+        t.overlay.key(27)
+        self.assertIs(t.overlay, rec)
+        rec.key("x")
+        t.overlay.key("n")
+        self.assertIs(t.overlay, rec)
+        self.assertNotIn("camera_delete_download", [m for m, k in calls])
+        rec.key("x")
+        t.overlay.key("y")
+        self.assertIs(t.overlay, rec)
+        self.assertEqual(calls[-1], ("camera_delete_download", {"device": dev["mac"], "start": now - 600}))
+        self.assertNotIn(now - 600, rec.marks)
+        self.assertIn("deleted cam-x.ts, cam-x.wav", t.status[0])
         rec.key("p")                                                   # a longer period: asks again
         for _ in range(100):
             if not rec.loading:
