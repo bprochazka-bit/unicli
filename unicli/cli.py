@@ -1897,6 +1897,20 @@ def cmd_events(app: App):
               f"{e['kind']:12} {e['message'] or ''}")
 
 
+def _print_notifiers(app: App, notify: list) -> None:
+    if not app.a.show:
+        table([[n["index"], n["describe"]] for n in notify], ["#", "NOTIFIER"])
+        app.note("full URLs (an ntfy topic to subscribe to): unicli alerts notify list --show")
+        return
+    table([[n["index"], n["type"], n.get("target") or "-"] for n in notify], ["#", "TYPE", "TARGET"])
+    for n in notify:
+        sub = n.get("subscribe")
+        if sub:
+            print(f"\nnotifier {n['index']}: subscribe in the ntfy app (or {sub['server']}/{sub['topic']} in a "
+                  f"browser)\n  server  {sub['server']}\n  topic   {sub['topic']}")
+    app.note("anyone with the topic can read these alerts and send to it: share it like a password")
+
+
 def cmd_alerts(app: App):
     """unicli alerts [list|ack|rules|enable|disable|notify|test] ..."""
     a = app.a
@@ -1924,7 +1938,7 @@ def cmd_alerts(app: App):
         if not app.out(r):
             print(f"acknowledged {r['acked']}; {r['open']} open")
     elif act == "rules":
-        r = app.be.call("alert_config")
+        r = app.be.call("alert_config", show=a.show)
         if app.out(r):
             return
         rows = []
@@ -1948,7 +1962,7 @@ def cmd_alerts(app: App):
         table(rows, ["RULE", "STATE", "OPTIONS", "ALERTS WHEN"])
         print()
         if r["notify"]:
-            table([[n["index"], n["describe"]] for n in r["notify"]], ["#", "NOTIFIER"])
+            _print_notifiers(app, r["notify"])
         else:
             print("no notifiers: alerts go to the event log, the service log and unicli alerts only")
         print(f"\n{r['open']} open alert(s)")
@@ -1982,11 +1996,11 @@ def cmd_alerts(app: App):
     elif act == "notify":
         sub = rest[0] if rest else "list"
         if sub == "list":
-            r = app.be.call("alert_config")["notify"]
+            r = app.be.call("alert_config", show=a.show)["notify"]
             if app.out(r):
                 return
             if r:
-                table([[n["index"], n["describe"]] for n in r], ["#", "NOTIFIER"])
+                _print_notifiers(app, r)
             else:
                 print("no notifiers; add one: unicli alerts notify add webhook URL [--text] | command PATH")
         elif sub == "add" and len(rest) == 3:
@@ -2701,6 +2715,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="enable camera-motion: minutes between two alerts of one camera (0-1440, default 10)")
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
                    "instead of JSON")
+    p.add_argument("--show", action="store_true", help="rules / notify list: the full notifier URLs (the ntfy "
+                   "topic to subscribe to)")
     p = add("camera", cmd_camera, "Tapo cameras without the cloud: set one up, its RTSP/ONVIF stream", dev=False)
     p.add_argument("action", choices=("onboard", "rtsp", "clips", "download", "delete", "archive", "sd",
                                       "adopt-onboarded"))

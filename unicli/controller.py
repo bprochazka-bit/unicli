@@ -3024,11 +3024,18 @@ class Controller:
             after = self.store.query("SELECT count(*) AS n FROM alerts WHERE acked IS NULL")[0]["n"]
         return {"acked": before - after, "open": after}
 
-    def api_alert_config(self) -> dict:
+    def api_alert_config(self, show: bool = False) -> dict:
+        """Rules and notifiers. Notifier URLs are masked unless show: the full URL
+        (an ntfy topic is what a phone subscribes to) is for anyone who may use
+        UniCLI (root and the socket_group), just not printed by default."""
         cfg = alerts.config(self.store)
-        return {"rules": cfg["rules"], "kinds": alerts.ALERT_KINDS,
-                "notify": [{"index": i + 1, "type": n["type"], "describe": alerts.describe(n)}
-                           for i, n in enumerate(cfg["notify"])],
+        notify = []
+        for i, n in enumerate(cfg["notify"]):
+            e = {"index": i + 1, "type": n["type"], "describe": alerts.describe(n)}
+            if show:
+                e.update(target=n.get("url") or n.get("path"), subscribe=alerts.subscribe(n))
+            notify.append(e)
+        return {"rules": cfg["rules"], "kinds": alerts.ALERT_KINDS, "notify": notify,
                 "open": self.store.query("SELECT count(*) AS n FROM alerts WHERE acked IS NULL")[0]["n"]}
 
     def api_alert_rule(self, kind: str, enabled: bool | None = None, random: bool | None = None,  # noqa: A002

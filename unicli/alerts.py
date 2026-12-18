@@ -78,6 +78,20 @@ def mask_url(url: str) -> str:
     return f"{u.scheme}://{host}/…" if u.path not in ("", "/") or u.query else f"{u.scheme}://{host}/"
 
 
+def subscribe(n: dict) -> dict | None:
+    """For a webhook to an ntfy-style server (POST to https://SERVER/TOPIC): what a
+    phone subscribes to ({"server", "topic"}); None for anything else."""
+    if n.get("type") != "webhook":
+        return None
+    u = urllib.parse.urlsplit(n["url"])
+    topic = u.path.strip("/")
+    if not topic or "/" in topic or u.query or u.username:
+        return None
+    if n.get("format") != "text" and "ntfy" not in (u.hostname or ""):
+        return None
+    return {"server": f"{u.scheme}://{u.netloc}", "topic": topic}
+
+
 def describe(n: dict) -> str:
     if n["type"] == "webhook":
         return f"webhook {mask_url(n['url'])}" + (" (text)" if n.get("format") == "text" else "")

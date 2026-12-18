@@ -9,7 +9,7 @@ import time
 
 from ..cli import _acl_rule_text, fmt_bytes, fmt_dur
 from .common import C, fmt_rate, parse_ports, ports_text, vlan_color
-from .forms import BACKSPACE, ENTER, ESC, Confirm, Field, Form, Message, heading, info
+from .forms import BACKSPACE, ENTER, ESC, Confirm, Field, Form, Message, heading, info, wrap
 from .ports import draw_event, port_membership
 
 
@@ -1179,11 +1179,13 @@ class StatsView(ListView):
 # ======================================================================
 class EventsView(ListView):
     name = "Events"
-    hints = [("↑↓", "scroll"), ("a", "all devices"), ("!", "open alerts"), ("x", "acknowledge")]
+    hints = [("↑↓", "scroll"), ("a", "all devices"), ("!", "open alerts"), ("x", "acknowledge"),
+             ("n", "notifiers")]
     help = [("↑↓ PgUp PgDn", "scroll"), ("a", "toggle: this device / all devices and the controller"),
             ("!", "toggle: the event log / the open alerts (counted in the top bar)"),
             ("x", "alerts: acknowledge the selected alert"), ("X", "alerts: acknowledge all of them"),
-            ("", "alert rules and notifiers: unicli alerts rules")]
+            ("n", "where alerts are sent: the notifiers, with the ntfy topic to subscribe to"),
+            ("", "alert rules: unicli alerts rules")]
 
     def __init__(self, app):
         super().__init__(app)
@@ -1196,6 +1198,30 @@ class EventsView(ListView):
 
     def count(self) -> int:
         return len(self.alerts) if self.alerts_mode else len(self.events)
+
+    def show_notifiers(self) -> None:
+        try:
+            r = self.app.call("alert_config", show=True)
+        except Exception as e:  # noqa: BLE001
+            self.app.say(f"notifiers: {e}", C.err)
+            return
+        lines: list = []
+        if not r["notify"]:
+            lines += ["No notifiers: alerts stay in UniCLI (this tab, unicli alerts).", "",
+                      ("add one: unicli alerts notify add webhook https://ntfy.sh/TOPIC --text", C.dim)]
+        for n in r["notify"]:
+            lines.append((f"{n['index']}. {n['type']}  {n.get('target') or '-'}", C.accent))
+            sub = n.get("subscribe")
+            if sub:
+                lines += [f"   ntfy app: + (subscribe), topic {sub['topic']}",
+                          f"   server {sub['server']}" + ("  (the app's default)" if sub["server"] ==
+                                                          "https://ntfy.sh" else "  (Use another server)"),
+                          (f"   or open {sub['server']}/{sub['topic']} in a browser", C.dim)]
+            lines.append("")
+        on = [k for k, v in r["rules"].items() if v.get("enabled")]
+        lines += [(ln, C.dim) for ln in wrap(f"sent for: {', '.join(on) or 'nothing (no rule is on)'}", 78)]
+        lines.append(("the topic is like a password: whoever has it reads these alerts", C.warn))
+        self.app.overlay = Message("where alerts are sent", lines, width=84)
 
     def ack(self, everything: bool) -> None:
         if not self.alerts:
@@ -1220,6 +1246,9 @@ class EventsView(ListView):
                 return True
             if self.alerts_mode and ch in ("x", "X"):
                 self.ack(ch == "X")
+                return True
+            if ch == "n":
+                self.show_notifiers()
                 return True
         if ch == "a":
             self.all = not self.all

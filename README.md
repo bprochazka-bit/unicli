@@ -801,7 +801,10 @@ A webhook gets a POST with JSON `{"id", "kind", "message", "text", "mac",
 prefix; `data` has the host's IP, own name, vendor, VLAN, network, place
 and SSID), or with `--text` the text alone (and a `Title` header, as ntfy
 uses). Webhook URLs are shown without their path, which often holds a
-token. A command runs as root without a shell, with the same JSON on
+token; `unicli alerts notify list --show` (or `n` on the TUI Events tab)
+shows them in full, with the ntfy server and topic to subscribe to in the
+ntfy app, for anyone who may use UniCLI (root and `socket_group`). The
+topic is like a password: whoever has it reads the alerts. A command runs as root without a shell, with the same JSON on
 stdin and in `UNICLI_ALERT_JSON`, plus `UNICLI_ALERT_KIND`,
 `UNICLI_ALERT_MESSAGE` and `UNICLI_ALERT_MAC`; it must be an absolute path
 owned by root and not writable by others, and only root may add one

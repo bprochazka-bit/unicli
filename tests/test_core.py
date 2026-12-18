@@ -1643,6 +1643,20 @@ class SiteNetworkTest(unittest.TestCase):
             ctl.api_alert_rule("new-host", nets=["999"])
         self.assertEqual(ctl.api_alert_rule("new-host", nets=["untagged"])["networks"], [""])
         self.assertEqual(al.mask_url("https://ntfy.sh/"), "https://ntfy.sh/")
+        # masked by default; show: the full URL and, for ntfy, what a phone subscribes to
+        n = ctl.api_alert_config()["notify"][0]
+        self.assertNotIn("target", n)
+        self.assertIn("/…", n["describe"])
+        n = ctl.api_alert_config(show=True)["notify"][0]
+        self.assertEqual(n["target"], url)
+        self.assertEqual(al.subscribe({"type": "webhook", "url": "https://ntfy.sh/my-topic", "format": "text"}),
+                         {"server": "https://ntfy.sh", "topic": "my-topic"})
+        self.assertEqual(al.subscribe({"type": "webhook", "url": "https://ntfy.example.org/a", "format": "json"}),
+                         {"server": "https://ntfy.example.org", "topic": "a"})
+        for other in ({"type": "webhook", "url": "https://hooks.example.com/a/b", "format": "text"},
+                      {"type": "webhook", "url": "https://example.com/hook", "format": "json"},
+                      {"type": "command", "path": "/bin/x"}):
+            self.assertIsNone(al.subscribe(other))
 
     def test_dhcp_watch_alerts(self):
         from unicli.errors import APIError
