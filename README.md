@@ -49,6 +49,24 @@ sudo systemctl enable --now unicli   # service mode (skip for on-demand only)
 `dnsmasq-base` with apt if they are missing. Run it again after you update
 the source.
 
+### Using it without sudo
+
+With the service running, members of the `unicli` group (`socket_group` in
+the config; `install.sh` creates the group, empty) run `unicli` and the TUI
+without sudo:
+
+```sh
+sudo usermod -aG unicli "$USER"      # then log in again (or: newgrp unicli)
+```
+
+Members are UniCLI admins: they can change, reboot and upgrade devices and
+read the device SSH login (`unicli ssh-creds`). Only root may add a command
+notifier, turn on the metrics listener, choose the backup or clip-archive
+directory, onboard or format a camera, or see camera stream passwords.
+Camera recordings are saved (and deleted) only in directories the member
+owns; the service opens the directory without following links and the files
+belong to its owner. On-demand mode (no service) still needs root.
+
 ### Management network
 
 Devices must reach `http://<inform_host>:<inform_port>/inform`. If the
@@ -855,7 +873,7 @@ unicli camera delete CAM [--since 3d] --clip N... | --all  # delete downloaded c
 unicli camera sd CAM [--format --yes]                       # card status; format it (erases it)
 ```
 
-`camera clips` numbers the recordings; `camera download` (root) saves them
+`camera clips` numbers the recordings; `camera download` (root, or a `unicli` group member into a directory they own) saves them
 from the camera's media port (8800) as `NAME-YYYYMMDD-HHMMSS.ts` (MPEG-TS
 as the camera sends it, H.264) and `.wav` (the G.711 audio, which the
 camera puts in the `.ts` under a stream type players skip): `mpv FILE.ts

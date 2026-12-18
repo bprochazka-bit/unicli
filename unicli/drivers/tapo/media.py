@@ -167,11 +167,16 @@ class MediaSession:
 
     def open(self) -> "MediaSession":
         try:
-            self._open(None)
-        except TapoAuthError:
-            if self.method != "sha256":
-                raise
-            self._open("md5")   # firmware that advertises SHA-256 but takes MD5 (one retry, like the app)
+            try:
+                self._open(None)
+            except TapoAuthError:
+                if self.method != "sha256":
+                    raise
+                self.close()
+                self._open("md5")   # firmware that advertises SHA-256 but takes MD5 (one retry, like the app)
+        except BaseException:
+            self.close()            # a refused login leaves no socket behind
+            raise
         return self
 
     def close(self) -> None:

@@ -441,45 +441,51 @@ class TapoDriver(PushDriver):
 
     media_port = media.PORT
 
-    def download(self, dev: dict, start: int, end: int, base: str, progress=None) -> dict:
+    def download(self, dev: dict, start: int, end: int, base: str, progress=None, owner: int | None = None) -> dict:
         """Download the recording [start, end] to base + ".ts" (MPEG-TS as the camera
         sends it: H.264 video, and its G.711 audio under a type players skip) and
-        base + ".wav" (that audio). The files belong to the owner of their directory."""
-        ts, wv = base + ".ts", base + ".wav"
-        for f in (ts, wv):
-            if os.path.lexists(f):
-                raise APIError(f"{f} exists already")
-        c = self.client(dev)
+        base + ".wav" (that audio). The files belong to the owner of their directory;
+        with owner (a uid), only into a directory that user owns."""
+        from ... import safedir
+        top, stem = os.path.split(base)
+        ts, wv = stem + ".ts", stem + ".wav"
+        d = safedir.open_dir(top or ".", owner)
         tmp = f"{ts}.part-{os.getpid()}"
         audio = wrote_wav = None
         try:
-            with open(tmp, "xb") as out, media.MediaSession(dev["ip"], c.password, port=self.media_port) as m:
+            for f in (ts, wv):
+                if safedir.exists(f, d):
+                    raise APIError(f"{os.path.join(top, f)} exists already")
+            c = self.client(dev)
+            with safedir.create(tmp, d) as out, media.MediaSession(dev["ip"], c.password, port=self.media_port) as m:
                 r = m.download(c.user_id(), start, end, out, progress)
             if not r["bytes"]:
                 raise APIError("the camera sent no video for that time")
-            with open(tmp, "rb") as f:
+            fd = os.open(tmp, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=d)
+            with os.fdopen(fd, "rb") as f:
                 data = f.read()
             audio = media.ts_audio(data)
-            st = os.stat(os.path.dirname(ts) or ".")
+            st = os.fstat(d)
             if audio:
-                with open(wv, "xb") as f:
+                with safedir.create(wv, d) as f:
                     wrote_wav = True
                     f.write(media.wav(*audio))
-                os.chown(wv, st.st_uid, st.st_gid)
-            os.chown(tmp, st.st_uid, st.st_gid)
-            os.rename(tmp, ts)
+                    os.fchown(f.fileno(), st.st_uid, st.st_gid)
+            os.chown(tmp, st.st_uid, st.st_gid, dir_fd=d, follow_symlinks=False)
+            os.rename(tmp, ts, src_dir_fd=d, dst_dir_fd=d)
             wrote_wav = False   # done: keep it
         except TapoError as e:
             raise APIError(str(e)) from None
         except OSError as e:
             raise APIError(f"{e.filename or base}: {e.strerror}") from None
         finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+            if safedir.exists(tmp, d):
+                os.unlink(tmp, dir_fd=d)
             if wrote_wav:
-                os.unlink(wv)
-        return {"file": ts, "audio": wv if audio else None, "bytes": r["bytes"], "complete": r["finished"],
-                "seconds": int(end - start)}
+                os.unlink(wv, dir_fd=d)
+            os.close(d)
+        return {"file": base + ".ts", "audio": base + ".wav" if audio else None, "bytes": r["bytes"],
+                "complete": r["finished"], "seconds": int(end - start)}
 
     def expand(self, dev: dict, cmd: dict) -> list[dict]:
         if cmd["action"] != "reboot":

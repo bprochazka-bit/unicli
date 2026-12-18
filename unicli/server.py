@@ -188,8 +188,14 @@ class ControlServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         if os.path.exists(path):
             os.unlink(path)
         super().__init__(path, _ControlHandler)
+        gid = None
         if group:
-            os.chown(path, -1, grp.getgrnam(group).gr_gid)
+            try:
+                gid = grp.getgrnam(group).gr_gid
+            except KeyError:
+                log.warning("socket_group %r does not exist: the control socket is for root only", group)
+        if gid is not None:
+            os.chown(path, -1, gid)
             os.chmod(path, 0o660)
         else:
             os.chmod(path, 0o600)

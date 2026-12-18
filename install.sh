@@ -21,6 +21,7 @@ W
     chmod 755 /usr/local/bin/$name
 done
 install -d /etc/unicli
+getent group unicli >/dev/null || groupadd --system unicli   # socket_group: who may use unicli without sudo
 [ -e /etc/unicli/config.toml ] || install -m 644 packaging/config.toml /etc/unicli/config.toml
 install -m 644 packaging/unicli.service packaging/unicli-dhcp.service packaging/unicli-radius.service \
     /etc/systemd/system/

@@ -1579,6 +1579,6 @@ class Recordings:
             s.put(y + bh - 3, x + 2, f"{len(self.days)} day(s) with recordings, from {d0[:4]}-{d0[4:6]}-{d0[6:]}",
                   C.dim, maxw=bw - 4)
         if os.geteuid() != 0:
-            s.put(y + bh - 2, x + 2, "downloads need root: sudo unicli tui", C.warn, maxw=bw - 4)
+            s.put(y + bh - 2, x + 2, "you can save and delete only in folders you own", C.dim, maxw=bw - 4)
         keys = " ⏎/d download  a all not saved  x delete download  p period  esc close "
         s.put(y + bh - 1, x + bw - len(keys) - 2, keys, C.accent)

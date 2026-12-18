@@ -87,7 +87,9 @@ def connect(settings, mode: str):
             if mode == "service":
                 raise APIError("service is not running (stale socket)") from None
         except PermissionError:
-            raise APIError(f"permission denied on {settings.socket} (run as root or join its group)") from None
+            g = settings.socket_group
+            raise APIError(f"permission denied on {settings.socket}: use sudo" + (
+                f", or join the {g} group (sudo usermod -aG {g} $USER, then log in again)" if g else "")) from None
     from .server import Busy
     from .sitekey import SiteKeyError
     try:

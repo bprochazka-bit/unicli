@@ -20,7 +20,7 @@ import subprocess
 import threading
 import time
 
-from . import alerts, backup, camwatch, devcfg, firmware, dhcpprobe, metrics, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
+from . import alerts, backup, camwatch, devcfg, firmware, dhcpprobe, metrics, drivers, networks, radius, radiusd, safedir, sitekey, sshutil, templates, topology
 from .drivers.base import ACTIONS, Driver, PushDriver
 from .errors import APIError
 from .settings import Settings
@@ -107,6 +107,21 @@ def oui_vendor(mac: str) -> str | None:
         if v and v != "IEEE Registration Authority":
             return v
     return None
+
+
+def sibling_mac(mac: str, base: str) -> bool:
+    """mac is one a device derives from its own base MAC: an AP's radio and
+    BSSIDs (the next few addresses, sometimes with the first byte turned into
+    a locally administered one, as UniFi does for extra and mesh SSIDs)."""
+    try:
+        a, b = bytes.fromhex(mac.replace(":", "")), bytes.fromhex(base.replace(":", ""))
+    except ValueError:
+        return False
+    if len(a) != 6 or len(b) != 6 or a == b:
+        return False
+    if a[0] != b[0] and not (a[0] & 2 and not b[0] & 2):
+        return False
+    return 0 < int.from_bytes(a[1:], "big") - int.from_bytes(b[1:], "big") <= 16
 
 
 def _dur(s: float) -> str:
@@ -2694,10 +2709,13 @@ class Controller:
             h["_auth_name"] = x.get("name") or None
             if h["vlan"] is None and x.get("vlan") is not None:
                 h["vlan"] = str(x["vlan"])   # the VLAN RADIUS assigns it
+        bases = [(d["mac"], d["name"] or d["mac"]) for d in devs.values() if d["state"] == "adopted"]
         out = []
         for m, h in hosts.items():
             dev = devs.get(m)
             h["managed"] = (dev.get("name") or m) if dev and dev.get("state") == "adopted" else own.get(m)
+            if not h["managed"]:   # a radio or BSSID of a managed AP (seen on another AP over mesh)
+                h["managed"] = next((n for b, n in bases if sibling_mac(m, b)), None)
             h["hostname"] = (h["managed"] or h.pop("_res_name", None) or h.pop("_auth_name", None)
                              or h.pop("_lease_name", None) or h.pop("_wifi_name", None))
             h["label"] = None if h["managed"] else labels.get(m)
@@ -3690,50 +3708,71 @@ class Controller:
     def api_camera_download(self, device: str, start: float, end: float, dir: str) -> dict:
         """Download a recording from the camera's SD card into the directory dir
         (root only): NAME-YYYYMMDD-HHMMSS.ts (video and the camera's audio) and .wav
-        (the audio, which players do not take from the .ts)."""
-        if not self._caller_is_root():
-            raise APIError("only root may download camera recordings")
+        (the audio, which players do not take from the .ts). A user who is not root
+        (the socket_group) may save only into a directory they own."""
+        owner = self._caller_owner()
         d, drv = self._camera(device)
         start, end = int(start), int(end)
         if not 0 < end - start <= 6 * 3600:
             raise APIError("give a recording of up to 6 hours")
         if not os.path.isabs(dir) or not os.path.isdir(dir):
             raise APIError(f"{dir}: not a directory (give an absolute path)")
-        return {"mac": d["mac"], **self._camera_save(d, drv, start, end, dir)}
+        return {"mac": d["mac"], **self._camera_save(d, drv, start, end, dir, owner=owner)}
 
-    def _camera_save(self, d: dict, drv, start: int, end: int, dir: str, why: str = "downloaded") -> dict:
+    def _caller_owner(self) -> int | None:
+        """None for root (anywhere), else the caller's uid: files only in what they own."""
+        if self._caller_is_root():
+            return None
+        uid = getattr(self.caller, "uid", None)
+        if uid is None or uid < 0:
+            raise APIError("could not tell who is asking")
+        return uid
+
+    def _camera_save(self, d: dict, drv, start: int, end: int, dir: str, why: str = "downloaded",
+                     owner: int | None = None) -> dict:
         base = os.path.join(dir, f"{camwatch.safe_name(d)}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(start))}")
         with self._cam_locks.setdefault(d["mac"], threading.Lock()):
-            r = drv.download(d, start, end, base)
+            r = drv.download(d, start, end, base, owner=owner)
         self._clip_downloads(d["mac"], (start, r["file"]))
         self.store.event(d["mac"], "camera", f"recording of {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(start))}"
                          f" ({end - start} s) {why} to {r['file']}")
         return r
 
     @staticmethod
-    def _clip_files_remove(f: str) -> list[str]:
-        """Delete a saved recording: its .ts and the .wav beside it."""
+    def _clip_files_remove(f: str, owner: int | None = None) -> list[str]:
+        """Delete a saved recording: its .ts and the .wav beside it; with owner (a
+        uid), only from a directory that user owns."""
+        top = os.path.dirname(f)
+        try:
+            d = safedir.open_dir(top, owner)
+        except APIError:
+            if owner is None and not os.path.isdir(top):
+                return []          # gone with its directory
+            raise
         removed = []
-        for p in (f, f[:-3] + ".wav" if f.endswith(".ts") else None):
-            if p and os.path.lexists(p):
-                try:
-                    os.unlink(p)
-                except OSError as e:
-                    raise APIError(f"{p}: {e.strerror}") from None
-                removed.append(p)
+        try:
+            for p in (f, f[:-3] + ".wav" if f.endswith(".ts") else None):
+                if p and safedir.exists(os.path.basename(p), d):
+                    try:
+                        os.unlink(os.path.basename(p), dir_fd=d)
+                    except OSError as e:
+                        raise APIError(f"{p}: {e.strerror}") from None
+                    removed.append(p)
+        finally:
+            os.close(d)
         return removed
 
     def api_camera_delete_download(self, device: str, start: float) -> dict:
         """Delete the downloaded copy of a recording (root only): the .ts and its
-        .wav, only files UniCLI saved. The recording on the camera stays."""
-        if not self._caller_is_root():
-            raise APIError("only root may delete downloaded recordings")
+        .wav, only files UniCLI saved. The recording on the camera stays. A user who
+        is not root may delete only copies in a directory they own."""
+        owner = self._caller_owner()
         d, _ = self._camera(device)
         k = str(int(start))
         f = self._clip_downloads(d["mac"]).get(k)
         if not f:
             raise APIError("that recording has no downloaded copy (or it is gone already)")
-        removed = self._clip_files_remove(f)
+        removed = self._clip_files_remove(f, owner)
         self._clip_downloads(d["mac"], drop=k)
         self.store.event(d["mac"], "camera", f"downloaded recording deleted: {f}")
         return {"mac": d["mac"], "removed": removed}

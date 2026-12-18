@@ -14,8 +14,10 @@ stats_interval = 60
 stats_retention_days = 30
 history_retention_days = 365   # client history: unicli clients history / new
 
-# Group allowed to use the service's control socket ("" = root only).
-socket_group = ""
+# Group allowed to use the service's control socket ("" = root only). Its
+# members run unicli without sudo; install.sh creates the group, empty:
+#   sudo usermod -aG unicli USER   (then log in again)
+socket_group = "unicli"
 
 # Optional shared site key. Controllers with the same key file can manage
 # each other's devices (e.g. identical pods whose switches get swapped).

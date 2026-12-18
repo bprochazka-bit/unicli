@@ -1794,6 +1794,15 @@ class SiteNetworkTest(unittest.TestCase):
                          ("vlan 20", "badge-reader"))
         seen(ap, self.SW, port=4, vlan=0)                                         # the AP itself, wired
         self.assertEqual(next(h for h in ctl.api_hosts()["hosts"] if h["mac"] == ap)["managed"], "hall-ap")
+        seen("02:00:00:00:aa:03", self.SW, port=4, vlan=0)                       # its BSSID (mesh): the AP's own
+        seen("02:00:00:00:aa:31", self.SW, port=4, vlan=0)                       # too far off: a host
+        hs = {h["mac"]: h for h in ctl.api_hosts()["hosts"]}
+        self.assertEqual((hs["02:00:00:00:aa:03"]["managed"], hs["02:00:00:00:aa:31"]["managed"]), ("hall-ap", None))
+        from unicli.controller import sibling_mac
+        self.assertTrue(sibling_mac("ba:00:00:00:0e:83", "a8:00:00:00:0e:81"))    # first byte made local
+        self.assertFalse(sibling_mac("5c:00:00:00:0e:83", "a8:00:00:00:0e:81"))   # other vendor
+        self.assertTrue(sibling_mac("a8:00:00:00:0f:01", "a8:00:00:00:0e:f8"))    # across a byte
+        self.assertFalse(sibling_mac("a8:00:00:00:0e:80", "a8:00:00:00:0e:81"))   # below the base
         self.assertEqual(sorted(h["mac"] for h in ctl.api_hosts(network=20)["hosts"]),
                          ["02:00:00:00:fa:13", "02:00:00:00:fa:21", "02:00:00:00:fa:22", "02:00:00:00:fa:31",
                           "06:00:00:00:fa:12"])
@@ -3404,9 +3413,29 @@ class TapoTest(unittest.TestCase):
                     (now - 86400, now, out)):
             with self.assertRaises(APIError):
                 ctl.api_camera_download(mac, *bad)
+        # not root (the socket group): only into a directory the caller owns
+        mine = tempfile.mkdtemp()
         with unittest.mock.patch.object(ctl, "_caller_is_root", lambda: False):
-            with self.assertRaises(APIError):
-                ctl.api_camera_download(mac, now - 3600, now - 3534, out)
+            ctl.caller.uid = os.getuid() + 4242
+            with self.assertRaises(APIError) as e:
+                ctl.api_camera_download(mac, now - 600, now - 540, mine)
+            self.assertIn("not your directory", str(e.exception))
+            self.assertEqual(os.listdir(mine), [])
+            ctl.caller.uid = os.getuid()
+            os.symlink("/nonexistent-target", os.path.join(mine, "Front_Door-" + time.strftime(
+                "%Y%m%d-%H%M%S", time.localtime(now - 1200)) + ".ts"))
+            with self.assertRaises(APIError) as e:                          # a planted link is not followed
+                ctl.api_camera_download(mac, now - 1200, now - 1140, mine)
+            self.assertIn("exists already", str(e.exception))
+            r2 = ctl.api_camera_download(mac, now - 600, now - 540, mine)
+            self.assertEqual(os.path.dirname(r2["file"]), mine)
+            ctl.caller.uid = os.getuid() + 4242
+            with self.assertRaises(APIError):                               # someone else's copy
+                ctl.api_camera_delete_download(mac, now - 600)
+            self.assertTrue(os.path.exists(r2["file"]))
+            ctl.caller.uid = os.getuid()
+            self.assertEqual(len(ctl.api_camera_delete_download(mac, now - 600)["removed"]), 2)
+            ctl.caller.uid = None
         # camera watch: motion alerts
         from unicli import camwatch
         d = ctl.store.get_device(mac)
