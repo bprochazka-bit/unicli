@@ -28,6 +28,8 @@ import time
 
 from ...errors import APIError
 from ..base import PushDriver
+
+PERSON = 32   # the detection log's events mask: a person was seen (2: motion)
 from . import media
 from .client import SETUP_HOST, Tapo, TapoAuthError, TapoError
 
@@ -415,8 +417,14 @@ class TapoDriver(PushDriver):
             out = self.client(dev).recordings(start, end)
         except TapoError as e:
             raise APIError(str(e)) from None
+        try:
+            det = {x["start"]: x for x in self.client(dev).detections(start, end)}
+        except TapoError:
+            det = {}            # older firmware: no detection log
         kinds = {1: "continuous", 2: "motion"}
-        return [{**c, "seconds": c["end"] - c["start"], "kind": kinds.get(c["type"], f"type {c['type']}")}
+        return [{**c, "seconds": c["end"] - c["start"], "kind": kinds.get(c["type"], f"type {c['type']}"),
+                 "detected": {k: det[c["start"]][k] for k in ("alarm_type", "events")} if c["start"] in det else None,
+                 "person": bool((det[c["start"]]["events"] or 0) & PERSON) if c["start"] in det else None}
                 for c in out]
 
     def recording_days(self, dev: dict) -> list[str]:

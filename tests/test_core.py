@@ -3059,6 +3059,14 @@ class FakeTapoCamera:
             return ok({"playback": {"search_video_results": [
                 {f"search_video_results_{i + 1}": {"startTime": a, "endTime": b, "vedio_type": t}}
                 for i, (a, b, t) in enumerate(clips)]}})
+        if m == "searchDetectionList":
+            q = p["playback"]["search_detection_list"]
+            if q["id"] != st.get("uid"):
+                return {"method": m, "error_code": -71103}
+            return ok({"playback": {"search_detection_list": [
+                {"start_time": a, "end_time": b, "alarm_type": 6 if ev & 32 else 2, "events_1": ev}
+                for a, b, _ in st.get("clips", []) if q["start_time"] <= a <= q["end_time"]
+                for ev in [st.get("detections", {}).get(a, 2)]]}})
         if m == "rebootDevice":
             st["rebooted"] += 1
             return ok()
@@ -3456,6 +3464,22 @@ class TapoTest(unittest.TestCase):
         self.assertEqual(len(motion()), 2)                                  # again, though one is open
         with self.assertRaises(APIError):
             ctl.api_alert_rule("new-host", cooldown=5)
+        # people only: a clip without a person is no alert; one with is "person at"
+        ctl.api_alert_rule("camera-motion", person=True)
+        st["clips"].append((now - 3, now - 2, 2))
+        ctl._camera_watch_one(d, ac)
+        self.assertEqual(len(motion()), 2)
+        st.setdefault("detections", {})[now - 2] = 34
+        st["clips"].append((now - 2, now - 1, 2))
+        ctl._camera_watch_one(d, ac)
+        self.assertEqual(len(motion()), 3)
+        self.assertIn("Front Door: person at", motion()[-1]["message"])
+        cl = {c["start"]: c for c in ctl.api_camera_clips(mac)["clips"]}
+        self.assertEqual((cl[now - 3]["person"], cl[now - 2]["person"]), (False, True))
+        self.assertEqual(cl[now - 2]["detected"], {"alarm_type": 6, "events": 34})
+        ctl.api_alert_rule("camera-motion", person=False)
+        with self.assertRaises(APIError):
+            ctl.api_alert_rule("new-host", person=True)
         # the clip archive
         arch = tempfile.mkdtemp()
         with unittest.mock.patch.object(ctl, "_caller_is_root", lambda: False):
@@ -3717,7 +3741,7 @@ class TuiApTest(unittest.TestCase):
         f.values.update(enabled=True, keep_days="14", cooldown="5")
         f.key(10)
         self.assertIsNone(f.error or None)
-        self.assertIn(("alert_rule", {"kind": "camera-motion", "enabled": True, "cooldown": 5}), sent)
+        self.assertIn(("alert_rule", {"kind": "camera-motion", "enabled": True, "cooldown": 5, "person": False}), sent)
         self.assertEqual(sent[-1], ("camera_archive", {"enabled": True, "keep_days": 14}))
         t.tab = 0
         t.select_device = lambda mac: None

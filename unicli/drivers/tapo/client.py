@@ -305,6 +305,22 @@ class Tapo:
             t = t1
         return sorted(out.values(), key=lambda c: c["start"])
 
+    def detections(self, start: int, end: int) -> list[dict]:
+        """What the camera's detection log says about [start, end]: [{"start", "end",
+        "alarm_type", "events"}] (events: a bit mask of what it detected). A day per search."""
+        out = {}
+        t = int(start)
+        while t < int(end):
+            t1 = min(t + self.SEARCH_SPAN, int(end))
+            r = self._search("searchDetectionList", {"search_detection_list": {
+                "channel": 0, "start_time": t, "end_time": t1, "start_index": 0, "end_index": 999}})
+            for v in (r.get("playback") or {}).get("search_detection_list") or []:
+                if isinstance(v, dict) and "start_time" in v:
+                    out[int(v["start_time"])] = {"start": int(v["start_time"]), "end": int(v.get("end_time") or 0),
+                                                 "alarm_type": v.get("alarm_type"), "events": v.get("events_1")}
+            t = t1
+        return sorted(out.values(), key=lambda c: c["start"])
+
     def format_sd(self) -> None:
         self.call("formatSdCard", {"harddisk_manage": {"format_hd": "1"}})
 

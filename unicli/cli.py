@@ -1957,6 +1957,7 @@ def cmd_alerts(app: App):
                 opts.append(f"settle {v.get('settle', 60)} min")
             if k == "camera-motion":
                 opts.append(f"cooldown {v.get('cooldown', 10)} min")
+                opts.append("people only" if v.get("person") else "any motion")
             if k == "device-offline":
                 opts.append("tells when it is back" if v.get("recovery", True) else "no back-online message")
             if k == "config-drift":
@@ -1991,6 +1992,8 @@ def cmd_alerts(app: App):
             kw["cooldown"] = a.cooldown
         if a.recovery is not None:
             kw["recovery"] = a.recovery
+        if a.person is not None:
+            kw["person"] = a.person
         r = app.be.call("alert_rule", **kw)
         if not app.out(r):
             print(f"{r['kind']}: {'on' if r['enabled'] else 'off'}")
@@ -2269,7 +2272,7 @@ def _camera_download(app: App, device: str, clips: list, fmt) -> None:
     d = os.path.abspath(a.dir or ".")
     out = []
     for c in pick:
-        app.note(f"downloading {fmt(c['start'])} ({c['seconds']} s, {c['kind']})...")
+        app.note(f"downloading {fmt(c['start'])} ({c['seconds']} s, {'person' if c.get('person') else c['kind']})...")
         r = app.be.call("camera_download", device=device, start=c["start"], end=c["end"], dir=d)
         out.append(r)
         if not app.a.json:
@@ -2367,7 +2370,7 @@ def cmd_camera(app: App):
         _print_sd(r.get("sd_card"))
         print(f"recordings {fmt(r['start'])} .. {fmt(r['end'])}: {len(r['clips'])}")
         for i, c in enumerate(r["clips"], 1):
-            print((f"  {i:>3d}  {fmt(c['start'])}  {c['seconds']:>5d} s  {c['kind']:<10}"
+            print((f"  {i:>3d}  {fmt(c['start'])}  {c['seconds']:>5d} s  {'person' if c.get('person') else c['kind']:<10}"
                    + (f"  saved: {c['downloaded']}" if c.get("downloaded") else "")).rstrip())
         if r["clips"]:
             print("download: unicli camera download DEVICE [same --date/--since] --clip N (default: the latest)")
@@ -2722,6 +2725,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "(default on)")
     p.add_argument("--cooldown", type=int, metavar="MIN",
                    help="enable camera-motion: minutes between two alerts of one camera (0-1440, default 10)")
+    p.add_argument("--person", type=parse_bool, metavar="on|off",
+                   help="enable camera-motion: only clips in which the camera saw a person (default off)")
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
                    "instead of JSON")
     p.add_argument("--show", action="store_true", help="rules / notify list: the full notifier URLs (the ntfy "

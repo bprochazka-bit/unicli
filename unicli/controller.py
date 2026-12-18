@@ -1370,10 +1370,12 @@ class Controller:
         new = [c for c in clips if c["start"] > seen]
         st["seen"] = max([seen] + [c["start"] for c in new])
         rule = alerts.config(self.store)["rules"]["camera-motion"]
-        motion = [c for c in new if c["kind"] == "motion" and c["start"] >= now - camwatch.FRESH]
+        motion = [c for c in new if c["kind"] == "motion" and c["start"] >= now - camwatch.FRESH
+                  and (c.get("person") or not rule.get("person"))]
         if rule.get("enabled") and motion and now - st.get("alerted", 0) >= int(rule.get("cooldown", 10)) * 60:
             c, name = motion[-1], d.get("name") or d["mac"]
-            self.alert("camera-motion", f"{name}: motion at {time.strftime('%H:%M:%S', time.localtime(c['start']))}"
+            what = "person" if c.get("person") else "motion"
+            self.alert("camera-motion", f"{name}: {what} at {time.strftime('%H:%M:%S', time.localtime(c['start']))}"
                        + (f" (and {len(motion) - 1} more clip(s))" if len(motion) > 1 else ""), mac=d["mac"],
                        data={"camera": name, "start": c["start"], "clips": [m["start"] for m in motion]},
                        repeat=True)
@@ -3121,7 +3123,7 @@ class Controller:
                        nets: list | None = None, interval: int | None = None, wired: bool | None = None,
                        wifi: bool | None = None, network: bool | None = None, settle: int | None = None,
                        fix: bool | None = None, cooldown: int | None = None,
-                       recovery: bool | None = None) -> dict:
+                       recovery: bool | None = None, person: bool | None = None) -> dict:
         if kind not in alerts.ALERT_KINDS:
             raise APIError(f"alert kinds: {', '.join(alerts.ALERT_KINDS)}")
         with self.lock:
@@ -3154,6 +3156,10 @@ class Controller:
                 if kind != "device-offline":
                     raise APIError("--recovery is for device-offline")
                 r["recovery"] = bool(recovery)
+            if person is not None:
+                if kind != "camera-motion":
+                    raise APIError("--person is for camera-motion")
+                r["person"] = bool(person)
             if cooldown is not None:
                 if kind != "camera-motion":
                     raise APIError("--cooldown is for camera-motion")

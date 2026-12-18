@@ -898,6 +898,7 @@ Device tab, "Motion alerts & archive"):
 
 ```sh
 unicli alerts enable camera-motion --cooldown 10   # on by default: an alert per new motion clip
+unicli alerts enable camera-motion --person on     # only clips in which the camera saw a person
 sudo unicli camera archive on [--dir /var/lib/unicli/clips] [--keep 30] [--min-free 2]
 unicli camera archive                              # settings, clips and GB per camera
 ```
@@ -905,7 +906,11 @@ unicli camera archive                              # settings, clips and GB per 
 Every 30 seconds the service reads each camera's recordings list. A new motion
 clip raises a `camera-motion` alert, sent to the alert notifiers (at most
 one per camera every `cooldown` minutes; clips that were there before are
-not news). The camera must record on motion. With the archive on, each
+not news). The camera must record on motion. The camera's detection log
+tells which clips had a person in view: `camera clips` and the TUI show
+them as `person` instead of `motion`, the alert says "person at", and
+`--person on` alerts only for those (person detection must be on in the
+camera; it is by default). With the archive on, each
 finished clip is downloaded to `DIR/CAMERA/YYYY-MM-DD/` (from the day before
 it was turned on; after a service outage it catches up to 7 days back),
 and deleted after `--keep` days. It pauses while the disk has less than

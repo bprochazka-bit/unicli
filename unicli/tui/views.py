@@ -506,7 +506,8 @@ class SwitchView(ListView):
             except ValueError:
                 return "cooldown, days and GB are numbers"
             try:
-                self.app.call("alert_rule", kind="camera-motion", enabled=v["motion"], cooldown=cd)
+                self.app.call("alert_rule", kind="camera-motion", enabled=v["motion"], cooldown=cd,
+                              person=v["person"])
                 ch = {k: v[k] for k in ("enabled", "dir") if v[k] != ac[k]}
                 ch.update({k: x for k, x in (("keep_days", keep), ("min_free_gb", free)) if x != ac[k]})
                 if ch:
@@ -522,6 +523,8 @@ class SwitchView(ListView):
                   help="sent to the alert notifiers (unicli alerts notify); the camera must record on motion"),
             Field("cooldown", "minutes between alerts", str(rule.get("cooldown", 10)), "int",
                   visible=lambda v: v["motion"], help="per camera; 0: every clip"),
+            Field("person", "only when a person is seen", bool(rule.get("person")), "bool",
+                  visible=lambda v: v["motion"], help="the camera's person detection (on the camera)"),
             heading("Clip archive"),
             Field("enabled", "save every clip here", ac["enabled"], "bool",
                   help="the service downloads each finished clip (from the last day on)"),
@@ -1569,7 +1572,7 @@ class Recordings:
         top = max(0, min(self.sel - rows // 2, len(self.clips) - rows))
         for i, c in enumerate(self.clips[top:top + rows]):
             sel = top + i == self.sel
-            line = f"{' ▸ ' if sel else '   '}{fmt(c['start'])}  {c['seconds']:>5d} s  {c['kind']:<10}"
+            line = f"{' ▸ ' if sel else '   '}{fmt(c['start'])}  {c['seconds']:>5d} s  {'person' if c.get('person') else c['kind']:<10}"
             s.put(y + 3 + i, x + 1, line.ljust(42), C.sel if sel else C.text, maxw=bw - 2)
             mark = self.marks.get(c["start"])
             if mark:
