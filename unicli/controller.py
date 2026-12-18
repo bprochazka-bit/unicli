@@ -20,7 +20,7 @@ import subprocess
 import threading
 import time
 
-from . import alerts, backup, devcfg, firmware, dhcpprobe, metrics, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
+from . import alerts, backup, camwatch, devcfg, firmware, dhcpprobe, metrics, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
 from .drivers.base import ACTIONS, Driver, PushDriver
 from .errors import APIError
 from .settings import Settings
@@ -122,6 +122,9 @@ class Controller:
         self._expect_down: dict[str, float] = {}   # mac -> until: restarts UniCLI started
         self._fw_locks: dict[str, threading.Lock] = {}   # one download per image at a time
         self._clip_lock = threading.Lock()                  # the record of downloaded recordings
+        self._cam_locks: dict[str, threading.Lock] = {}     # one download per camera at a time
+        self._camwatch_at, self._camwatch_busy, self._archive_busy = 0.0, False, False
+        self._archive_fails: dict[tuple, int] = {}
         self._drift_at = time.time() - 3000    # first drift check ~10 minutes after start (devices report in)
         self.site: sitekey.SiteKey | None = (sitekey.SiteKey.load(settings.site_key_file)
                                              if settings.site_key_file else None)
@@ -623,6 +626,10 @@ class Controller:
             self._drift_at, self._drift_busy = time.time(), True
             threading.Thread(target=self._drift_scheduled, args=(bool(dr.get("fix")),), name="drift",
                              daemon=True).start()
+        if (rules["camera-motion"].get("enabled") or camwatch.config(self.store)["enabled"]) and \
+                not self._camwatch_busy and time.time() - self._camwatch_at >= camwatch.EVERY:
+            self._camwatch_at, self._camwatch_busy = time.time(), True
+            threading.Thread(target=self._camera_watch, name="camera-watch", daemon=True).start()
         on = [rules[k] for k in alerts.DHCP_KINDS if rules[k].get("enabled")]
         if on and not self._dhcp_watch_busy:
             every = max(5, min(int(r.get("interval") or 15) for r in on)) * 60
@@ -1281,6 +1288,192 @@ class Controller:
                     self.alert("dhcp-down", f"{x['device_name']} ({x['backend']}) did not answer DHCP on {label}",
                                mac=x.get("device"), data={"network": e["network"], "device": x["device_name"],
                                                           "backend": x["backend"]})
+
+    # -- camera watch: motion alerts and the clip archive (unicli/camwatch.py) -------
+    def _cameras(self) -> list[dict]:
+        return [d for d in self.store.devices() if d.get("driver") == "tapo" and d.get("adopt_pass")]
+
+    def _camera_watch(self) -> None:
+        """Every minute: new motion clips -> camera-motion alerts; then the archive."""
+        work = []
+        try:
+            ac = camwatch.config(self.store)
+            for d in self._cameras():
+                if not self.is_online(d):
+                    continue
+                try:
+                    clips = self._camera_watch_one(d, ac)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("camera watch %s: %s", d.get("name") or d["mac"], e)
+                    continue
+                work.append((d, clips))
+        finally:
+            self._camwatch_busy = False
+        if ac["enabled"] and not self._archive_busy:
+            self._archive_busy = True
+            threading.Thread(target=self._archive_run, args=(ac, work), name="clip-archive", daemon=True).start()
+
+    def _camera_watch_one(self, d: dict, ac: dict) -> list[dict]:
+        drv = self.drivers["tapo"]
+        now = int(time.time())
+        key = f"camera_watch:{d['mac']}"
+        st = self.store.get_setting(key) or {}
+        lo = now - 86400
+        if ac["enabled"]:
+            lo = min(lo, max(int(ac.get("since") or lo), now - camwatch.BACK, now - ac["keep_days"] * 86400))
+        clips = drv.clips(d, lo, now)
+        seen = st.get("seen")
+        if seen is None:                        # what was there before UniCLI looked is not news
+            seen = max([c["start"] for c in clips], default=now)
+        new = [c for c in clips if c["start"] > seen]
+        st["seen"] = max([seen] + [c["start"] for c in new])
+        rule = alerts.config(self.store)["rules"]["camera-motion"]
+        motion = [c for c in new if c["kind"] == "motion" and c["start"] >= now - camwatch.FRESH]
+        if rule.get("enabled") and motion and now - st.get("alerted", 0) >= int(rule.get("cooldown", 10)) * 60:
+            c, name = motion[-1], d.get("name") or d["mac"]
+            self.alert("camera-motion", f"{name}: motion at {time.strftime('%H:%M:%S', time.localtime(c['start']))}"
+                       + (f" (and {len(motion) - 1} more clip(s))" if len(motion) > 1 else ""), mac=d["mac"],
+                       data={"camera": name, "start": c["start"], "clips": [m["start"] for m in motion]},
+                       repeat=True)
+            st["alerted"] = now
+        self.store.set_setting(key, st)
+        return clips
+
+    def _archive_run(self, ac: dict, work: list) -> None:
+        try:
+            for d, clips in work:
+                try:
+                    self._archive_camera(d, clips, ac)
+                except Exception:  # noqa: BLE001
+                    log.exception("clip archive %s", d.get("name") or d["mac"])
+            self._archive_prune(ac)
+        finally:
+            self._archive_busy = False
+
+    def _archive_camera(self, d: dict, clips: list, ac: dict) -> None:
+        drv, now, mac = self.drivers["tapo"], int(time.time()), d["mac"]
+        key = f"camera_archive:{mac}"
+        idx = self.store.get_setting(key) or {}
+        lo = max(int(ac.get("since") or 0), now - camwatch.BACK, now - ac["keep_days"] * 86400)
+        name = camwatch.safe_name(d)
+        for c in sorted(clips, key=lambda c: c["start"]):
+            if c["start"] < lo or c["end"] > now - camwatch.SETTLE or str(c["start"]) in idx:
+                continue
+            if not self._archive_room(ac, d):
+                return
+            day = time.strftime("%Y-%m-%d", time.localtime(c["start"]))
+            sub = os.path.join(ac["dir"], name, day)
+            try:
+                os.makedirs(sub, mode=0o750, exist_ok=True)
+                prev = self._clip_downloads(mac).get(str(c["start"]))
+                r = self._camera_save(d, drv, c["start"], c["end"], sub, why="archived")
+                idx[str(c["start"])] = r["file"]
+                if prev:                                # a copy saved by hand stays the one shown
+                    self._clip_downloads(mac, (c["start"], prev))
+            except (APIError, OSError) as e:
+                if "exists already" in str(e):          # saved by hand to the same place: that is the copy
+                    idx[str(c["start"])] = ""
+                else:
+                    n = self._archive_fails[(mac, c["start"])] = self._archive_fails.get((mac, c["start"]), 0) + 1
+                    if n < camwatch.TRIES:
+                        continue
+                    idx[str(c["start"])] = ""
+                    self.alert("archive-failed", f"{d.get('name') or mac}: the recording of "
+                               f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(c['start']))} could not be "
+                               f"archived ({e})", mac=mac, data={"start": c["start"], "error": str(e)}, repeat=True)
+            self._archive_fails.pop((mac, c["start"]), None)
+            with self._clip_lock:
+                cur = self.store.get_setting(key) or {}
+                cur.update(idx)
+                self.store.set_setting(key, cur)
+                idx = cur
+
+    def _archive_room(self, ac: dict, d: dict) -> bool:
+        try:
+            os.makedirs(ac["dir"], mode=0o750, exist_ok=True)
+            free = shutil.disk_usage(ac["dir"]).free
+        except OSError as e:
+            self.alert("archive-failed", f"clip archive {ac['dir']}: {e.strerror}", data={"dir": ac["dir"]})
+            return False
+        if free < ac["min_free_gb"] * 1e9:
+            self.alert("archive-failed", f"clip archive {ac['dir']}: only {free / 1e9:.1f} GB free (keeps "
+                       f"{ac['min_free_gb']:g} GB); archiving paused", data={"dir": ac["dir"], "free": free})
+            return False
+        return True
+
+    def _archive_prune(self, ac: dict) -> None:
+        """Delete archived recordings older than keep_days (only files in the archive)."""
+        cut = time.time() - ac["keep_days"] * 86400
+        for d in self._cameras():
+            key = f"camera_archive:{d['mac']}"
+            with self._clip_lock:
+                idx = self.store.get_setting(key) or {}
+            old = [k for k in idx if int(k) < cut]
+            if not old:
+                continue
+            for k in old:
+                f = idx[k]
+                if f and camwatch.under(f, ac["dir"]):
+                    try:
+                        self._clip_files_remove(f)
+                    except APIError as e:
+                        log.warning("clip archive: %s", e)
+                        continue
+                    for p in (os.path.dirname(f), os.path.dirname(os.path.dirname(f))):
+                        if p != os.path.normpath(ac["dir"]):
+                            try:
+                                os.rmdir(p)                # only if empty
+                            except OSError:
+                                pass
+                if f and self._clip_downloads(d["mac"]).get(k) == f:
+                    self._clip_downloads(d["mac"], drop=k)
+            with self._clip_lock:
+                cur = self.store.get_setting(key) or {}
+                for k in old:
+                    cur.pop(k, None)
+                self.store.set_setting(key, cur)
+            self.store.event(d["mac"], "camera", f"clip archive: {len(old)} recording(s) older than "
+                             f"{ac['keep_days']} days deleted")
+
+    def api_camera_archive(self, **changes) -> dict:
+        """The clip archive's settings and what it holds; with changes (root only), set them."""
+        c = camwatch.config(self.store)
+        if changes:
+            if not self._caller_is_root():
+                raise APIError("only root may change the clip archive (the service writes it as root)")
+            unknown = set(changes) - {"enabled", "dir", "keep_days", "min_free_gb"}
+            if unknown:
+                raise APIError(f"unknown archive settings: {', '.join(sorted(unknown))}")
+            new = camwatch.check({**c, **{k: v for k, v in changes.items() if v is not None}})
+            if new["enabled"] and not c["enabled"]:
+                new["since"] = int(time.time()) - 86400      # from the last day on, not the whole card
+                try:
+                    os.makedirs(new["dir"], mode=0o750, exist_ok=True)
+                except OSError as e:
+                    raise APIError(f"{new['dir']}: {e.strerror}") from None
+            self.store.set_setting("camera_archive", new)
+            self.store.event(None, "camera", "clip archive: " + ", ".join(
+                f"{k}={v}" for k, v in changes.items() if v is not None))
+            c = new
+        cams = []
+        for d in self._cameras():
+            idx = self.store.get_setting(f"camera_archive:{d['mac']}") or {}
+            files = [f for f in idx.values() if f and os.path.exists(f)]
+            size = 0
+            for f in files:
+                for p in (f, f[:-3] + ".wav"):
+                    try:
+                        size += os.path.getsize(p)
+                    except OSError:
+                        pass
+            cams.append({"mac": d["mac"], "name": d.get("name") or d["mac"], "clips": len(files), "bytes": size,
+                         "newest": max((int(k) for k, f in idx.items() if f), default=None),
+                         "skipped": sum(1 for f in idx.values() if not f)})
+        try:
+            free = shutil.disk_usage(c["dir"]).free if os.path.isdir(c["dir"]) else None
+        except OSError:
+            free = None
+        return {**c, "free": free, "cameras": cams}
 
     # -- firmware update check (unicli/firmware.py) ------------------------------
     _fw_busy = False
@@ -2756,13 +2949,15 @@ class Controller:
         return {"mac": m, "label": label or None, "old": old, "acked": acked}
 
     # -- alerts (unicli/alerts.py) ----------------------------------------------
-    def alert(self, kind: str, message: str, mac: str | None = None, data: dict | None = None) -> int | None:
-        """Raise an alert if its rule is on and it isn't open already; returns its id."""
+    def alert(self, kind: str, message: str, mac: str | None = None, data: dict | None = None,
+              repeat: bool = False) -> int | None:
+        """Raise an alert if its rule is on and it isn't open already (repeat: even
+        then, for events that are each news); returns its id."""
         cfg = alerts.config(self.store)
         if not cfg["rules"].get(kind, {}).get("enabled"):
             return None
         with self.lock:
-            if self.store.query("SELECT id FROM alerts WHERE kind=? AND mac IS ? AND acked IS NULL", (kind, mac)):
+            if not repeat and self.store.query("SELECT id FROM alerts WHERE kind=? AND mac IS ? AND acked IS NULL", (kind, mac)):
                 return None
             now = time.time()
             self.store.execute("INSERT INTO alerts(ts, kind, mac, message, data) VALUES (?,?,?,?,?)",
@@ -2839,7 +3034,7 @@ class Controller:
     def api_alert_rule(self, kind: str, enabled: bool | None = None, random: bool | None = None,  # noqa: A002
                        nets: list | None = None, interval: int | None = None, wired: bool | None = None,
                        wifi: bool | None = None, network: bool | None = None, settle: int | None = None,
-                       fix: bool | None = None) -> dict:
+                       fix: bool | None = None, cooldown: int | None = None) -> dict:
         if kind not in alerts.ALERT_KINDS:
             raise APIError(f"alert kinds: {', '.join(alerts.ALERT_KINDS)}")
         with self.lock:
@@ -2868,6 +3063,12 @@ class Controller:
                 if not 0 <= int(settle) <= 10080:
                     raise APIError("settle is 0 to 10080 minutes")
                 r["settle"] = int(settle)
+            if cooldown is not None:
+                if kind != "camera-motion":
+                    raise APIError("--cooldown is for camera-motion")
+                if not 0 <= int(cooldown) <= 1440:
+                    raise APIError("the cooldown is 0 to 1440 minutes")
+                r["cooldown"] = int(cooldown)
             if fix is not None:
                 if kind != "config-drift":
                     raise APIError("--fix is for config-drift")
@@ -3425,13 +3626,29 @@ class Controller:
             raise APIError("give a recording of up to 6 hours")
         if not os.path.isabs(dir) or not os.path.isdir(dir):
             raise APIError(f"{dir}: not a directory (give an absolute path)")
-        name = re.sub(r"[^A-Za-z0-9_.-]+", "_", d.get("name") or d["mac"].replace(":", "")).strip("._") or "camera"
-        base = os.path.join(dir, f"{name}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(start))}")
-        r = drv.download(d, start, end, base)
+        return {"mac": d["mac"], **self._camera_save(d, drv, start, end, dir)}
+
+    def _camera_save(self, d: dict, drv, start: int, end: int, dir: str, why: str = "downloaded") -> dict:
+        base = os.path.join(dir, f"{camwatch.safe_name(d)}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(start))}")
+        with self._cam_locks.setdefault(d["mac"], threading.Lock()):
+            r = drv.download(d, start, end, base)
         self._clip_downloads(d["mac"], (start, r["file"]))
         self.store.event(d["mac"], "camera", f"recording of {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(start))}"
-                         f" ({end - start} s) downloaded to {r['file']}")
-        return {"mac": d["mac"], **r}
+                         f" ({end - start} s) {why} to {r['file']}")
+        return r
+
+    @staticmethod
+    def _clip_files_remove(f: str) -> list[str]:
+        """Delete a saved recording: its .ts and the .wav beside it."""
+        removed = []
+        for p in (f, f[:-3] + ".wav" if f.endswith(".ts") else None):
+            if p and os.path.lexists(p):
+                try:
+                    os.unlink(p)
+                except OSError as e:
+                    raise APIError(f"{p}: {e.strerror}") from None
+                removed.append(p)
+        return removed
 
     def api_camera_delete_download(self, device: str, start: float) -> dict:
         """Delete the downloaded copy of a recording (root only): the .ts and its
@@ -3443,14 +3660,7 @@ class Controller:
         f = self._clip_downloads(d["mac"]).get(k)
         if not f:
             raise APIError("that recording has no downloaded copy (or it is gone already)")
-        removed = []
-        for p in (f, f[:-3] + ".wav" if f.endswith(".ts") else None):
-            if p and os.path.lexists(p):
-                try:
-                    os.unlink(p)
-                except OSError as e:
-                    raise APIError(f"{p}: {e.strerror}") from None
-                removed.append(p)
+        removed = self._clip_files_remove(f)
         self._clip_downloads(d["mac"], drop=k)
         self.store.event(d["mac"], "camera", f"downloaded recording deleted: {f}")
         return {"mac": d["mac"], "removed": removed}

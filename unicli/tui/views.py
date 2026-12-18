@@ -242,6 +242,8 @@ class SwitchView(ListView):
                 ("RTSP stream URLs", "the addresses for VLC, Frigate, an NVR...", self.act_rtsp, "action"),
                 ("Recordings", self._sd_text(d), self.act_clips, "action"),
                 ("Format SD card", "erase every recording and prepare the card", self.act_format_sd, "action"),
+                ("Motion alerts & archive", "alerts on new motion clips; save every clip to this machine",
+                 self.form_camwatch, "setting"),
             ]
         actions = [
             ("Actions", "", None, "heading"),
@@ -485,6 +487,51 @@ class SwitchView(ListView):
                   [("low", "low"), ("medium", "medium"), ("high", "high")]),
             Field("loop_recording", "when full: overwrite the oldest", cfg.get("loop_recording", True), "bool")],
             apply)
+
+    def form_camwatch(self) -> None:
+        """The camera-motion alert rule and the clip archive (both for every camera)."""
+        try:
+            rule = self.app.call("alert_config")["rules"]["camera-motion"]
+            ac = self.app.call("camera_archive")
+        except Exception as e:  # noqa: BLE001
+            self.app.say(str(e), C.err)
+            return
+        saved = sum(c["clips"] for c in ac["cameras"])
+        size = sum(c["bytes"] for c in ac["cameras"]) / 1e9
+
+        def submit(v):
+            try:
+                cd = int(v["cooldown"])
+                keep, free = int(v["keep_days"]), float(v["min_free_gb"])
+            except ValueError:
+                return "cooldown, days and GB are numbers"
+            try:
+                self.app.call("alert_rule", kind="camera-motion", enabled=v["motion"], cooldown=cd)
+                ch = {k: v[k] for k in ("enabled", "dir") if v[k] != ac[k]}
+                ch.update({k: x for k, x in (("keep_days", keep), ("min_free_gb", free)) if x != ac[k]})
+                if ch:
+                    self.app.call("camera_archive", **ch)
+            except Exception as e:  # noqa: BLE001
+                return str(e)
+            self.app.say("motion alerts " + ("on" if v["motion"] else "off") + " · clip archive "
+                         + ("on" if v["enabled"] else "off"), C.ok)
+            return None
+        self.app.overlay = Form("Motion alerts & clip archive (all cameras)", [
+            heading("Motion alerts"),
+            Field("motion", "alert on new motion clips", bool(rule.get("enabled")), "bool",
+                  help="sent to the alert notifiers (unicli alerts notify); the camera must record on motion"),
+            Field("cooldown", "minutes between alerts", str(rule.get("cooldown", 10)), "int",
+                  visible=lambda v: v["motion"], help="per camera; 0: every clip"),
+            heading("Clip archive"),
+            Field("enabled", "save every clip here", ac["enabled"], "bool",
+                  help="the service downloads each finished clip (from the last day on)"),
+            Field("dir", "directory", ac["dir"], visible=lambda v: v["enabled"],
+                  help="clips go to DIR/CAMERA/YYYY-MM-DD/ (root only)"),
+            Field("keep_days", "keep (days)", str(ac["keep_days"]), "int", visible=lambda v: v["enabled"]),
+            Field("min_free_gb", "pause below (GB free)", f"{ac['min_free_gb']:g}", visible=lambda v: v["enabled"]),
+            info(f"archived now: {saved} clip(s), {size:.2f} GB"
+                 + (f"; {ac['free'] / 1e9:.0f} GB free" if ac.get("free") is not None else ""), C.dim)],
+            submit, width=76)
 
     def act_clips(self) -> None:
         self.app.overlay = Recordings(self.app, self.m.mac, self.m.device.get("name") or "camera", self)

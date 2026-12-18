@@ -26,6 +26,7 @@ import time
 import secrets
 import socket
 import ssl
+import threading
 
 # TP-Link's public key for the third (RTSP/ONVIF) account password
 # (kennedn/tapo-onboarding pubkey_third_account.pem, Unlicense)
@@ -104,6 +105,9 @@ class Tapo:
         self.pin = pin            # expected SHA-256 of the camera's certificate (None: accept any)
         self.cert: str | None = None
         self.stok = None
+        # one exchange at a time: two logins at once overwrite each other's nonce and the
+        # camera refuses both (failed logins count against its lockout); seq is shared too
+        self.lock = threading.RLock()
 
     # -- transport --------------------------------------------------------------
     def _post(self, path: str, body: str, headers: dict | None = None) -> dict:
@@ -153,11 +157,16 @@ class Tapo:
     def password_ok(self, password: str | None = None) -> bool:
         """Whether a password is right, told by the camera's own confirm hash:
         nothing is sent, so a wrong guess is never a failed login."""
-        h = self.handshake()
+        with self.lock:
+            h = self.handshake()
         return check_confirm(password if password is not None else self.password,
                              h["cnonce"], h["nonce"], h["device_confirm"]) is not None
 
     def login(self) -> None:
+        with self.lock:
+            self._login()
+
+    def _login(self) -> None:
         h = self.handshake()
         cnonce, nonce = h["cnonce"], h["nonce"]
         method = check_confirm(self.password, cnonce, nonce, h["device_confirm"])
@@ -185,6 +194,10 @@ class Tapo:
     def multi(self, requests: list[dict], _retry: bool = True) -> list[dict]:
         """Run requests in one multipleRequest; returns the camera's answers
         ({"method", "result", "error_code"}), one per request."""
+        with self.lock:
+            return self._multi(requests, _retry)
+
+    def _multi(self, requests: list[dict], _retry: bool = True) -> list[dict]:
         if not self.stok:
             self.login()
         inner = json.dumps({"method": "multipleRequest", "params": {"requests": requests}})
@@ -196,7 +209,7 @@ class Tapo:
                                                        "Seq": str(seq)})
         if r.get("error_code") in (-40401, -1) and _retry:
             self.stok = None
-            return self.multi(requests, _retry=False)
+            return self._multi(requests, _retry=False)
         if r.get("error_code") not in (0, None) or "response" not in (r.get("result") or {}):
             code = r.get("error_code")
             raise TapoError(f"{self.host}: request refused ({ERRORS.get(code, code)})")
@@ -206,7 +219,7 @@ class Tapo:
             raise TapoError(f"{self.host}: undecodable answer ({e})") from None
         if out.get("error_code") in (-40401,) and _retry:
             self.stok = None
-            return self.multi(requests, _retry=False)
+            return self._multi(requests, _retry=False)
         return (out.get("result") or {}).get("responses") or []
 
     def call(self, method: str, params: dict | None = None) -> dict:

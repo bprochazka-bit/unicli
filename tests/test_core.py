@@ -3180,6 +3180,20 @@ class TapoTest(unittest.TestCase):
         self.assertEqual(self.cam.state["led"], "off")
         with self.assertRaises(tc.TapoError):
             t.call("noSuchMethod", {})
+        # several threads on one new client (status poll, camera watch, a CLI call): one login, no refusals
+        shared, errors = self.tapo(tc.FACTORY_PASSWORD), []
+
+        def use():
+            try:
+                shared.read()
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+        ths = [threading.Thread(target=use) for _ in range(4)]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join(20)
+        self.assertEqual(errors, [])
         # certificate pinning
         pinned = self.tapo(tc.FACTORY_PASSWORD, pin=t.cert)
         pinned.read()
@@ -3379,6 +3393,71 @@ class TapoTest(unittest.TestCase):
         with unittest.mock.patch.object(ctl, "_caller_is_root", lambda: False):
             with self.assertRaises(APIError):
                 ctl.api_camera_download(mac, now - 3600, now - 3534, out)
+        # camera watch: motion alerts
+        from unicli import camwatch
+        d = ctl.store.get_device(mac)
+        ac = camwatch.config(ctl.store)
+        motion = lambda: ctl.store.query("SELECT message FROM alerts WHERE kind='camera-motion'")  # noqa: E731
+        ctl._camera_watch_one(d, ac)
+        self.assertEqual(motion(), [])                                      # what was there is not news
+        st["clips"].append((now - 50, now - 20, 2))
+        ctl._camera_watch_one(d, ac)
+        self.assertEqual(len(motion()), 1)
+        self.assertIn("Front Door: motion at", motion()[0]["message"])
+        st["clips"].append((now - 15, now - 5, 2))
+        ctl._camera_watch_one(d, ac)
+        self.assertEqual(len(motion()), 1)                                  # cooldown (10 min)
+        ctl.api_alert_rule("camera-motion", cooldown=0)
+        st["clips"].append((now - 4, now - 1, 2))
+        ctl._camera_watch_one(d, ac)
+        self.assertEqual(len(motion()), 2)                                  # again, though one is open
+        with self.assertRaises(APIError):
+            ctl.api_alert_rule("new-host", cooldown=5)
+        # the clip archive
+        arch = tempfile.mkdtemp()
+        with unittest.mock.patch.object(ctl, "_caller_is_root", lambda: False):
+            with self.assertRaises(APIError):
+                ctl.api_camera_archive(enabled=True, dir=arch)
+        for bad in ({"keep_days": 0}, {"dir": "rel"}, {"dir": "/"}, {"colour": 1}):
+            with self.assertRaises(APIError):
+                ctl.api_camera_archive(**bad)
+        ar = ctl.api_camera_archive(enabled=True, dir=arch, keep_days=10, min_free_gb=0)
+        self.assertTrue(ar["enabled"] and ar["since"] <= time.time() - 86400 + 5)
+        with unittest.mock.patch.object(ctl, "is_online", lambda dev: True):
+            ctl._camera_watch()
+            for _ in range(500):
+                if not ctl._archive_busy:
+                    break
+                time.sleep(0.01)
+        idx = ctl.store.get_setting(f"camera_archive:{mac}")
+        self.assertEqual(sorted(int(k) for k in idx), [now - 3600, now - 600])   # finished; not the old one,
+        day = time.strftime("%Y-%m-%d", time.localtime(now - 600))                # not those still recording
+        f = idx[str(now - 600)]
+        self.assertEqual(os.path.dirname(f), os.path.join(arch, "Front_Door", day))
+        self.assertTrue(os.path.exists(f[:-3] + ".wav"))
+        saved = {c["start"]: c["downloaded"] for c in ctl.api_camera_clips(mac)["clips"]}
+        self.assertEqual(saved[now - 600], f)                              # shown as saved too
+        self.assertEqual(os.path.dirname(saved[now - 3600]), out)          # the copy saved by hand stays shown
+        ar = ctl.api_camera_archive()
+        self.assertEqual((ar["cameras"][0]["clips"], ar["cameras"][0]["skipped"]), (2, 0))
+        ac = camwatch.config(ctl.store)
+        st["clips"].append((now - 7200, now - 7000, 1))                     # a new finished clip...
+        ctl._archive_camera(d, drv.clips(d, now - 86400, now), {**ac, "min_free_gb": 1e9})
+        self.assertNotIn(str(now - 7200), ctl.store.get_setting(f"camera_archive:{mac}"))   # ...disk full
+        self.assertIn("archiving paused", ctl.store.query(
+            "SELECT message FROM alerts WHERE kind='archive-failed'")[0]["message"])
+        media.password = "not-it"                                          # it fails: given up after 3 tries
+        for _ in range(3):
+            ctl._archive_camera(d, drv.clips(d, now - 86400, now), ac)
+        self.assertEqual(ctl.store.get_setting(f"camera_archive:{mac}")[str(now - 7200)], "")
+        self.assertEqual(len(ctl.store.query("SELECT id FROM alerts WHERE kind='archive-failed'")), 2)
+        media.password = "cam-admin-pw-1"
+        with unittest.mock.patch("time.time", lambda: now + 11 * 86400):     # retention: 10 days
+            ctl._archive_prune(ac)
+        self.assertEqual(ctl.store.get_setting(f"camera_archive:{mac}"), {})
+        self.assertEqual(os.listdir(arch), [])                              # files and empty folders gone
+        self.assertEqual(len(os.listdir(out)), 2)                           # the copy saved by hand is not touched
+        ctl.api_camera_archive(enabled=False)
         media.password = "something-else"                                  # the camera refuses the login
         with self.assertRaises(APIError) as e:
             ctl.api_camera_download(mac, now - 600, now - 540, out)
@@ -3576,6 +3655,27 @@ class TuiApTest(unittest.TestCase):
         rec.key(27)
         self.assertTrue(rec.closed)
         t.overlay = None
+        # motion alerts & clip archive form: only what changed is sent
+        sent = []
+
+        def call2(m, **k):
+            sent.append((m, k))
+            if m == "alert_config":
+                return {"rules": {"camera-motion": {"enabled": True, "cooldown": 10}}}
+            if m == "camera_archive":
+                return {"enabled": False, "dir": "/var/lib/unicli/clips", "keep_days": 30, "min_free_gb": 2,
+                        "free": 5e10, "cameras": [{"clips": 0, "bytes": 0}]}
+            return {}
+        t.call = call2
+        t.goto("Device")
+        dict((i[0], i[2]) for i in t.view.items())["Motion alerts & archive"]()
+        f = t.overlay
+        self.assertIsInstance(f, Form)
+        f.values.update(enabled=True, keep_days="14", cooldown="5")
+        f.key(10)
+        self.assertIsNone(f.error or None)
+        self.assertIn(("alert_rule", {"kind": "camera-motion", "enabled": True, "cooldown": 5}), sent)
+        self.assertEqual(sent[-1], ("camera_archive", {"enabled": True, "keep_days": 14}))
         t.tab = 0
         t.select_device = lambda mac: None
         t.views[0].key(10)
@@ -3625,7 +3725,8 @@ class FirmwareTest(unittest.TestCase):
     def test_default_rules(self):
         from unicli import alerts
         on = {k for k, v in alerts.DEFAULT_RULES.items() if v["enabled"]}
-        self.assertEqual(on, {"device-offline", "backup-failed", "firmware-available", "host-moved", "config-drift"})
+        self.assertEqual(on, {"device-offline", "backup-failed", "firmware-available", "host-moved", "config-drift",
+                              "camera-motion", "archive-failed"})
 
     def test_versions_and_unifi_list(self):
         from unicli import firmware

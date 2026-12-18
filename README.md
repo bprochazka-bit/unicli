@@ -872,6 +872,26 @@ cut off from the internet needs the router to answer its NTP requests.
 Recording settings UniCLI has not read from the camera yet are left as
 they are on it.
 
+Motion alerts and the clip archive (service mode; also in the TUI:
+Device tab, "Motion alerts & archive"):
+
+```sh
+unicli alerts enable camera-motion --cooldown 10   # on by default: an alert per new motion clip
+sudo unicli camera archive on [--dir /var/lib/unicli/clips] [--keep 30] [--min-free 2]
+unicli camera archive                              # settings, clips and GB per camera
+```
+
+Every minute the service reads each camera's recordings list. A new motion
+clip raises a `camera-motion` alert, sent to the alert notifiers (at most
+one per camera every `cooldown` minutes; clips that were there before are
+not news). The camera must record on motion. With the archive on, each
+finished clip is downloaded to `DIR/CAMERA/YYYY-MM-DD/` (from the day before
+it was turned on; after a service outage it catches up to 7 days back),
+and deleted after `--keep` days. It pauses while the disk has less than
+`--min-free` GB free; a clip that fails 3 times is given up. Both raise
+`archive-failed`. A clip downloaded by hand stays the copy `camera clips`
+shows, and the archive never deletes it.
+
 Managed: the status LED, privacy mode, motion detection, time zone, the
 RTSP/ONVIF account, recording and reboot (also in the TUI: Device tab). Status: model,
 firmware, Wi-Fi signal. Streams: `rtsp://USER:PASS@IP:554/stream1` (high

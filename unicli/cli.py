@@ -1939,6 +1939,8 @@ def cmd_alerts(app: App):
             if k == "host-moved":
                 opts.append(", ".join(x for x in ("network", "wired", "wifi") if v.get(x)) or "nothing")
                 opts.append(f"settle {v.get('settle', 60)} min")
+            if k == "camera-motion":
+                opts.append(f"cooldown {v.get('cooldown', 10)} min")
             if k == "config-drift":
                 opts.append(f"every {v.get('interval') or 60} min")
                 opts.append("re-sends UniCLI's configuration" if v.get("fix") else "alert only")
@@ -1967,6 +1969,8 @@ def cmd_alerts(app: App):
                 kw["network" if opt == "network_moves" else opt] = getattr(a, opt)
         if a.settle is not None:
             kw["settle"] = a.settle
+        if a.cooldown is not None:
+            kw["cooldown"] = a.cooldown
         r = app.be.call("alert_rule", **kw)
         if not app.out(r):
             print(f"{r['kind']}: {'on' if r['enabled'] else 'off'}")
@@ -2351,6 +2355,26 @@ def cmd_camera(app: App):
         if days:
             print("days with recordings: " + ", ".join(f"{x[:4]}-{x[4:6]}-{x[6:]}" for x in days[-14:])
                   + (f" (+{len(days) - 14} earlier)" if len(days) > 14 else ""))
+    elif a.action == "archive":
+        if len(rest) > 1 or (rest and rest[0] not in ("on", "off")):
+            sys.exit("usage: unicli camera archive [on|off] [--dir DIR] [--keep DAYS] [--min-free GB]")
+        ch = {"enabled": rest[0] == "on" if rest else None, "dir": os.path.abspath(a.dir) if a.dir else None,
+              "keep_days": a.keep, "min_free_gb": a.min_free}
+        r = app.be.call("camera_archive", **{k: v for k, v in ch.items() if v is not None})
+        if app.out(r):
+            return
+        print(f"clip archive  {'ON' if r['enabled'] else 'off'}" + ("" if r["enabled"] else
+                                                                   "   (turn on: unicli camera archive on)"))
+        print(f"directory     {r['dir']}" + (f"  ({r['free'] / 1e9:.1f} GB free)" if r.get("free") is not None
+                                             else ""))
+        print(f"keeps         {r['keep_days']} days; pauses below {r['min_free_gb']:g} GB free")
+        for c in r["cameras"]:
+            newest = time.strftime("%Y-%m-%d %H:%M", time.localtime(c["newest"])) if c["newest"] else "-"
+            print(f"  {c['name']:<24} {c['clips']:>5} clip(s)  {c['bytes'] / 1e9:6.2f} GB  newest {newest}"
+                  + (f"  ({c['skipped']} given up)" if c["skipped"] else ""))
+        if r["enabled"]:
+            app.note("the service saves each finished clip within a few minutes (DIR/CAMERA/YYYY-MM-DD/); "
+                     "motion alerts: unicli alerts rules (camera-motion)")
     elif a.action == "sd":
         if len(rest) != 1:
             sys.exit("usage: unicli camera sd DEVICE [--format --yes]")
@@ -2673,12 +2697,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="enable host-moved: minutes a host must have been at its old place (default 60)")
     p.add_argument("--fix", type=parse_bool, metavar="on|off",
                    help="enable config-drift: re-send UniCLI's configuration when a device drifts (default off)")
+    p.add_argument("--cooldown", type=int, metavar="MIN",
+                   help="enable camera-motion: minutes between two alerts of one camera (0-1440, default 10)")
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
                    "instead of JSON")
     p = add("camera", cmd_camera, "Tapo cameras without the cloud: set one up, its RTSP/ONVIF stream", dev=False)
-    p.add_argument("action", choices=("onboard", "rtsp", "clips", "download", "delete", "sd", "adopt-onboarded"))
+    p.add_argument("action", choices=("onboard", "rtsp", "clips", "download", "delete", "archive", "sd",
+                                      "adopt-onboarded"))
     p.add_argument("rest", nargs="*", help="onboard: [NAME]; rtsp / clips / download / delete / sd: DEVICE; "
-                   "adopt-onboarded: MAC")
+                   "archive: [on|off]; adopt-onboarded: MAC")
     p.add_argument("--date", help="clips / download / delete: one day, YYYY-MM-DD (default: the last 24 hours)")
     p.add_argument("--since", help="clips / download / delete: from this long ago (e.g. 2h, 3d)")
     p.add_argument("--clip", type=int, action="append", metavar="N",
@@ -2686,7 +2713,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "default: the latest)")
     p.add_argument("--all", action="store_true", help="download: every clip in that time; delete: every "
                    "downloaded copy in that time (delete removes UniCLI's .ts/.wav, not the camera's recording)")
-    p.add_argument("--dir", help="download: where to save (default: here); NAME-YYYYMMDD-HHMMSS.ts and .wav")
+    p.add_argument("--dir", help="download: where to save (default: here); NAME-YYYYMMDD-HHMMSS.ts and .wav; "
+                   "archive: the archive's directory (default /var/lib/unicli/clips)")
+    p.add_argument("--keep", type=int, metavar="DAYS", help="archive: delete archived clips after DAYS (default 30)")
+    p.add_argument("--min-free", dest="min_free", type=float, metavar="GB",
+                   help="archive: pause while the disk has less free (default 2)")
     p.add_argument("--format", action="store_true", help="sd: erase and format the card (with --yes)")
     p.add_argument("--yes", action="store_true", help="sd --format: yes, erase the recordings")
     p.add_argument("--ssid", help="onboard: the site network SSID the camera joins (2.4 GHz, WPA2)")

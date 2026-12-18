@@ -8,7 +8,8 @@ each has a rule in the "alerts" setting:
      "notify": [{"type": "webhook", "url": "...", "format": "json"},
                 {"type": "command", "path": "/usr/local/bin/x"}]}
 
-The same unacknowledged alert (kind and MAC) is not raised twice.
+The same unacknowledged alert (kind and MAC) is not raised twice, except
+camera-motion: every motion is news (its rule has a cooldown instead).
 """
 from __future__ import annotations
 
@@ -40,6 +41,9 @@ ALERT_KINDS = {
                   "place before a move counts, 60)",
     "config-drift": "a device's running configuration no longer matches UniCLI's (changed on the device "
                     "itself); checked every 'interval' minutes (60); with fix on UniCLI re-sends its own",
+    "camera-motion": "a camera records a new motion clip (checked every minute; the camera must record on "
+                     "motion); at most one alert per camera every 'cooldown' minutes (10)",
+    "archive-failed": "the clip archive (unicli camera archive) cannot save a recording, or the disk is full",
 }
 DEFAULT_RULES = {"new-host": {"enabled": False, "random": True, "networks": None},
                  "device-offline": {"enabled": True},    # UniCLI's own devices only, not clients
@@ -48,7 +52,9 @@ DEFAULT_RULES = {"new-host": {"enabled": False, "random": True, "networks": None
                  "backup-failed": {"enabled": True},
                  "firmware-available": {"enabled": True},
                  "host-moved": {"enabled": True, "wired": True, "wifi": False, "network": True, "settle": 60},
-                 "config-drift": {"enabled": True, "interval": 60, "fix": False}}    # a daily lookup online (unicli/firmware.py)
+                 "config-drift": {"enabled": True, "interval": 60, "fix": False},
+                 "camera-motion": {"enabled": True, "cooldown": 10},
+                 "archive-failed": {"enabled": True}}    # a daily lookup online (unicli/firmware.py)
 DHCP_KINDS = ("rogue-dhcp", "dhcp-down")
 NOTIFY_TYPES = ("webhook", "command")
 
