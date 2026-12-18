@@ -936,7 +936,7 @@ def _sort_hosts(hosts: list[dict], keys: str, reverse: bool) -> list[dict]:
     return out
 
 
-CLIENT_ACTIONS = ("reserve", "unreserve", "mac-auth", "no-mac-auth", "history", "new", "name", "unname")
+CLIENT_ACTIONS = ("reserve", "unreserve", "internet", "mac-auth", "no-mac-auth", "history", "new", "name", "unname")
 HISTORY_TEXT = {"new": "first seen", "ip": "address", "moved": "moved", "network": "network", "name": "name",
                 "online": "online", "offline": "offline"}
 
@@ -997,6 +997,19 @@ def _client_action(app: App) -> None:
                       + (f"; {r['acked']} new-device alert(s) acknowledged" if r.get("acked") else ""))
             else:
                 print(f"{r['mac']}: " + ("friendly name removed" if r["old"] else "had no friendly name"))
+        return
+    if act == "internet":
+        if len(args) != 2 or args[1] not in ("on", "off"):
+            sys.exit("usage: unicli clients internet MAC on|off   (off: the router blocks it beyond its own "
+                     "network; needs a reservation)")
+        r = app.be.call("host_internet", mac=args[0], allow=args[1] == "on")
+        if not app.out(r):
+            print(f"{r['mac']}" + (f" ({r['ip']})" if r.get("ip") else "") + ": "
+                  + ("may reach the internet" if r["internet"] else "no internet (DNS, DHCP and the time from the "
+                                                                     "router only)")
+                  + ("" if r["changed"] else " (already)"))
+        if r["changed"]:
+            _site_converge(app, "the router's rules")
         return
     usage = {"reserve": "reserve MAC [IP] [--name NAME] [-n VLAN|untagged]", "unreserve": "unreserve MAC",
              "mac-auth": "mac-auth MAC [--vlan N|none] [--name NAME]", "no-mac-auth": "no-mac-auth MAC"}[act]
@@ -1079,6 +1092,8 @@ def cmd_clients(app: App):
             t = h["dhcp"] or ("reserved" if h["reserved"] else "-")
             if h["reserved"] and h["dhcp"] != "fixed":
                 t += f" (res {h['reserved']})"
+            if h.get("internet") is False:
+                t += ", no internet"
             return t
         table([[h["mac"], h["ip"] or "-", h["name"] or "-", (h["vendor"] or "-")[:24],
                 "untagged" if h["vlan"] == "0" else (h["vlan"] or "-"), where(h), dhcp(h), h["mac_auth"] or "-",

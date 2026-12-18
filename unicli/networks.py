@@ -195,8 +195,10 @@ def _reservations(vid: int, rs, iface: ipaddress.IPv4Interface) -> list[dict]:
         raise APIError(f"{label(vid)}: reservations must be a list")
     out, macs, ips = [], set(), set()
     for r in rs:
-        if not isinstance(r, dict) or set(r) - {"mac", "ip", "name"}:
-            raise APIError(f"{label(vid)}: a reservation is {{mac, ip, name}}")
+        if not isinstance(r, dict) or set(r) - {"mac", "ip", "name", "internet"}:
+            raise APIError(f"{label(vid)}: a reservation is {{mac, ip, name[, internet]}}")
+        if r.get("internet", True) not in (True, False):
+            raise APIError(f"{label(vid)}: reservation internet is true or false")
         mac = norm_mac(r.get("mac"))
         if not mac:
             raise APIError(f"{label(vid)}: reservation MAC {r.get('mac')!r} is not a MAC address")
@@ -218,7 +220,8 @@ def _reservations(vid: int, rs, iface: ipaddress.IPv4Interface) -> list[dict]:
             raise APIError(f"{label(vid)}: {ip} is reserved twice")
         macs.add(mac)
         ips.add(ip)
-        out.append({"mac": mac, "ip": str(ip), "name": name})
+        out.append({"mac": mac, "ip": str(ip), "name": name, **({"internet": False} if r.get("internet") is False
+                                                                 else {})})
     return sorted(out, key=lambda r: ipaddress.IPv4Address(r["ip"]))
 
 

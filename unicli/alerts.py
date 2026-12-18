@@ -120,10 +120,33 @@ def check_notifier(kind: str, target: str, fmt: str = "json") -> dict:
     raise APIError(f"notifier type is one of {', '.join(NOTIFY_TYPES)}")
 
 
+# how each kind shows on a phone: title, ntfy priority (1 min .. 5 max; 3 default), ntfy tags (emoji)
+STYLE = {
+    "new-host": ("New device on the network", 3, "new"),
+    "device-offline": ("Device offline", 4, "warning"),
+    "device-online": ("Device back online", 3, "white_check_mark"),
+    "rogue-dhcp": ("Unknown DHCP server", 5, "rotating_light"),
+    "dhcp-down": ("DHCP server not answering", 4, "warning"),
+    "backup-failed": ("Backup incomplete", 3, "floppy_disk"),
+    "firmware-available": ("Firmware update available", 2, "package"),
+    "host-moved": ("Device moved", 3, "twisted_rightwards_arrows"),
+    "config-drift": ("Configuration changed on a device", 3, "wrench"),
+    "camera-motion": ("Camera: motion", 4, "movie_camera"),
+    "archive-failed": ("Clip archive problem", 3, "warning"),
+}
+
+
+def style(a: dict) -> tuple[str, int, str]:
+    t, prio, tags = STYLE.get(a["kind"], (f"UniCLI {a['kind']}", 3, "bell"))
+    if a["kind"] == "camera-motion" and ": person at " in a.get("message", ""):
+        t, prio = "Camera: person", 5
+    return t, prio, tags
+
+
 def payload(a: dict) -> dict:
     return {"id": a.get("id"), "kind": a["kind"], "message": a["message"], "mac": a.get("mac"),
             "time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(a["ts"])), "data": a.get("data") or {},
-            "controller": socket.gethostname(), "text": f"UniCLI: {a['message']}"}
+            "controller": socket.gethostname(), "text": f"UniCLI: {a['message']}", "title": style(a)[0]}
 
 
 def is_ntfy(n: dict) -> bool:
@@ -154,11 +177,14 @@ def send(n: dict, a: dict, timeout: float = 10.0) -> None:
     picture fails, the alert goes without it."""
     p = payload(a)
     img = a.get("image")
-    title = f"UniCLI {a['kind']}"
+    title, prio, tags = style(a)
+    look = {"Title": _header(title)}
+    if is_ntfy(n):
+        look.update({"Priority": str(prio), "Tags": tags})
     if n["type"] == "webhook":
         if img and is_ntfy(n):
             try:
-                _post(n["url"], img, {"Title": title, "Message": _header(p["text"]), "Content-Type": "image/jpeg",
+                _post(n["url"], img, {**look, "Message": _header(p["text"]), "Content-Type": "image/jpeg",
                                       "Filename": f"{a['kind']}-{a.get('id') or 0}.jpg"}, timeout * 3, "PUT")
                 return
             except Exception as e:  # noqa: BLE001
@@ -170,7 +196,7 @@ def send(n: dict, a: dict, timeout: float = 10.0) -> None:
                 import base64
                 p["image"] = {"type": "image/jpeg", "base64": base64.b64encode(img).decode()}
             body, ctype = json.dumps(p).encode(), "application/json"
-        _post(n["url"], body, {"Content-Type": ctype, "Title": title}, timeout)
+        _post(n["url"], body, {"Content-Type": ctype, **look}, timeout)
         return
     env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "UNICLI_ALERT_KIND": a["kind"],
            "UNICLI_ALERT_MESSAGE": a["message"], "UNICLI_ALERT_MAC": a.get("mac") or "",

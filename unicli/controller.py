@@ -2043,8 +2043,10 @@ class Controller:
         m = networks.norm_mac(mac)
         if not m:
             raise APIError(f"{mac!r} is not a MAC address")
+        old = next((r for r in nets[key].get("reservations") or [] if r["mac"] == m), {})
         rs = [r for r in nets[key].get("reservations") or [] if r["mac"] != m]
-        rs.append({"mac": m, "ip": ip, "name": name or ""})
+        rs.append({"mac": m, "ip": ip, "name": name or "", **({"internet": False} if old.get("internet") is False
+                                                             else {})})
         return self._set_networks({**nets, key: {**nets[key], "reservations": rs}},
                                   f"{networks.label(key)}: {m} reserved {ip}")
 
@@ -2055,6 +2057,9 @@ class Controller:
         rs = (nets.get(key) or {}).get("reservations") or []
         if not m or not any(r["mac"] == m for r in rs):
             raise APIError(f"{mac} has no reservation on {networks.label(key)}")
+        if any(r["mac"] == m and r.get("internet") is False for r in rs):
+            raise APIError(f"{m} has no internet, which needs its reservation: unicli clients internet {m} on, "
+                           "then remove the reservation")
         return self._set_networks({**nets, key: {**nets[key], "reservations": [r for r in rs if r["mac"] != m]}},
                                   f"{networks.label(key)}: reservation of {m} removed")
 
@@ -2707,6 +2712,7 @@ class Controller:
             for rv in n.get("reservations") or []:
                 h = host(rv["mac"])
                 h["reserved"] = rv["ip"]
+                h["internet"] = rv.get("internet", True)
                 h["_res_name"] = rv.get("name") or None
                 if not h["ip"]:
                     h["ip"] = rv["ip"]
@@ -2811,6 +2817,31 @@ class Controller:
         for k in keys:
             r = self.api_dhcp_unreserve(k, m)
         return {**r, "mac": m, "networks": keys}
+
+    def api_host_internet(self, mac: str, allow: bool) -> dict:
+        """Let a host reach the internet or not. Without: the router lets it ask
+        itself for DNS, DHCP and the time (its time queries to any server are
+        answered by the router) and blocks the rest beyond its own network. It
+        needs a DHCP reservation (the rules go by its address)."""
+        m = networks.norm_mac(mac)
+        if not m:
+            raise APIError(f"{mac!r} is not a MAC address")
+        nets = self.networks()
+        key = next((k for k, n in nets.items() if any(r["mac"] == m for r in n.get("reservations") or [])), None)
+        if key is None:
+            if allow:
+                return {"mac": m, "internet": True, "changed": False}
+            raise APIError(f"{m} needs a fixed address first: unicli clients reserve {m}")
+        rs = nets[key]["reservations"]
+        cur = next(r for r in rs if r["mac"] == m)
+        if (cur.get("internet") is not False) == bool(allow):
+            return {"mac": m, "ip": cur["ip"], "network": key, "internet": bool(allow), "changed": False}
+        new = [{k: v for k, v in r.items() if k != "internet"} | ({} if allow else {"internet": False})
+               if r["mac"] == m else r for r in rs]
+        r = self._set_networks({**nets, key: {**nets[key], "reservations": new}},
+                               f"{networks.label(key)}: {m} ({cur['ip']}) " + ("may reach the internet again"
+                                                                               if allow else "has no internet"))
+        return {**r, "mac": m, "ip": cur["ip"], "network": key, "internet": bool(allow), "changed": True}
 
     def api_host_mac_auth(self, mac: str, vlan=_KEEP, name: str | None = None) -> dict:
         """Let a host in by MAC authentication (switch ports in mac_based

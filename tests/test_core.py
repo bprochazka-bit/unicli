@@ -1062,6 +1062,7 @@ class FakeOPNsense:
 
     def __init__(self):
         self.vlans, self.assigned, self.ranges, self.rules = [], {}, [], []
+        self.nat, self.ndp = [], []
         self.listen = ["lan"]
         self.calls = []
         self.fdb = []
@@ -1128,6 +1129,10 @@ class FakeOPNsense:
             return {"rows": [dict(x) for x in self.kea["reservations"]]}
         if path == "firewall/filter/searchRule":
             return {"rows": [dict(r) for r in self.rules]}
+        if path == "firewall/d_nat/searchRule":
+            return {"rows": [dict(r) for r in self.nat]}
+        if path == "diagnostics/interface/getNdp":
+            return [dict(x) for x in self.ndp]
         if path == "diagnostics/system/systemInformation":
             return {"name": "fw", "versions": ["OPNsense 25.7"]}
         if path in ("diagnostics/system/systemTime", "diagnostics/system/systemResources",
@@ -1198,6 +1203,10 @@ class FakeOPNsense:
             self.rules.append({**data["rule"], "uuid": f"f{len(self.rules)}"})
         elif path.startswith("firewall/filter/delRule/"):
             self.rules = [r for r in self.rules if r["uuid"] != path.split("/")[-1]]
+        elif path == "firewall/d_nat/addRule":
+            self.nat.append({**data["rule"], "uuid": f"n{len(self.nat)}"})
+        elif path.startswith("firewall/d_nat/delRule/"):
+            self.nat = [r for r in self.nat if r["uuid"] != path.split("/")[-1]]
         return {"result": "saved"}
 
     def assign(self, device, descr, ipaddr, subnet):
@@ -2065,6 +2074,57 @@ class SiteNetworkTest(unittest.TestCase):
             self.assertEqual(len([w for w in eap.writes if w[0] == "firmware"]), 1)
         ctl.api_reboot(mac)
         self.assertEqual(eap.writes[-1], ("reboot",))
+
+    def test_host_without_internet(self):
+        from unicli.controller import APIError
+        ctl, opn = self.ctl, self.opn
+        opn.lan_bridge = True
+        ctl.api_set_config(self.fw, {"name": "fw", "trunk": "igc1"})
+        ctl.api_network_set("untagged", "lan", subnet="192.168.1.1/24",
+                            dhcp={"start": "192.168.1.100", "end": "192.168.1.199"})
+        cam = "02:00:00:00:fa:44"
+        with self.assertRaisesRegex(APIError, "fixed address first"):
+            ctl.api_host_internet(cam, False)
+        ctl.api_dhcp_reserve(0, cam, "192.168.1.181", "cam")
+        r = ctl.api_host_internet(cam, False)
+        self.assertEqual((r["changed"], r["ip"], r["network"]), (True, "192.168.1.181", "0"))
+        self.assertIs(ctl.networks()["0"]["reservations"][0]["internet"], False)
+        by = {x["description"]: x for x in opn.rules}
+        self.assertEqual(sorted(by), [f"unicli no-internet {w} {cam} 192.168.1.181"
+                                   for w in ("block", "dhcp", "dns", "ntp")])
+        self.assertEqual([by[f"unicli no-internet {w} {cam} 192.168.1.181"]["sequence"] for w in ("dns", "dhcp", "ntp", "block")],
+                         ["10", "11", "12", "13"])
+        blk = by[f"unicli no-internet block {cam} 192.168.1.181"]
+        self.assertEqual((blk["action"], blk["interface"], blk["source_net"], blk["destination_net"]),
+                         ("block", "lan", "192.168.1.181", "any"))
+        self.assertEqual([(x["descr"], x["source"]["network"], x["destination"]["port"], x["target"], x["interface"])
+                          for x in opn.nat], [(f"unicli no-internet ntp {cam} 192.168.1.181", "192.168.1.181", "123",
+                                               "192.168.1.1", "lan")])
+        self.assertIn("apply", opn.calls)
+        self.assertEqual([h for h in ctl.api_hosts()["hosts"] if h["mac"] == cam][0]["internet"], False)
+        self.assertFalse(ctl.api_host_internet(cam, False)["changed"])           # already
+        ctl.drivers["opnsense"]._run(self.fw, False)
+        st = self.status(0)["router"]
+        self.assertEqual(st[0], "ok", st)
+        self.assertIn("1 host(s) without internet", st[1])
+        opn.ndp = [{"mac": cam, "ip": "2600::181", "intf": "bridge0"}]           # it got IPv6: the block is IPv4
+        ctl.drivers["opnsense"]._run(self.fw, False)
+        self.assertEqual(self.status(0)["router"][0], "error")
+        self.assertIn("IPv4 only", self.status(0)["router"][1])
+        opn.ndp = []
+        opn.nat.clear()                                                          # removed on the router
+        ctl.drivers["opnsense"]._run(self.fw, False)
+        self.assertEqual(self.status(0)["router"], ("pending", f"internet block missing for {cam}"))
+        with self.assertRaisesRegex(APIError, "internet .* on"):
+            ctl.api_host_unreserve(cam)
+        ctl.api_dhcp_reserve(0, cam, "192.168.1.182", "cam")                     # a new address keeps the block
+        self.assertEqual({x["source_net"] for x in opn.rules} | {x["source"]["network"] for x in opn.nat},
+                         {"192.168.1.182"})
+        self.assertIs(ctl.networks()["0"]["reservations"][0]["internet"], False)
+        ctl.api_host_internet(cam, True)
+        self.assertEqual((opn.rules, opn.nat), ([], []))
+        self.assertNotIn("internet", ctl.networks()["0"]["reservations"][0])
+        ctl.api_host_unreserve(cam)
 
     def test_guest_network(self):
         from unicli.controller import APIError
@@ -4007,6 +4067,8 @@ class AlertImageTest(unittest.TestCase):
             self.assertEqual((got[-1][0], got[-1][2], got[-1][1]["Filename"], got[-1][1]["Content-Type"]),
                              ("PUT", b"\xff\xd8pic", "camera-motion-7.jpg", "image/jpeg"))
             self.assertTrue(got[-1][1]["Message"].startswith("=?UTF-8?B?"))          # not ASCII: encoded
+            self.assertEqual((got[-1][1]["Title"], got[-1][1]["Priority"], got[-1][1]["Tags"]),
+                             ("Camera: person", "5", "movie_camera"))
             status[0] = 413                                                          # attachment refused
             with self.assertRaises(OSError):
                 alerts.send({"type": "webhook", "url": url, "format": "text"}, a)   # the text went, refused too
@@ -4017,6 +4079,12 @@ class AlertImageTest(unittest.TestCase):
         self.assertEqual(json.loads(got[-1][2])["image"], {"type": "image/jpeg", "base64": "/9hwaWM="})
         alerts.send({"type": "webhook", "url": url, "format": "text"}, a)            # plain text webhook: text only
         self.assertEqual((got[-1][0], got[-1][2]), ("POST", "UniCLI: Café: person at 10:00".encode()))
+        self.assertNotIn("Priority", got[-1][1])                                     # ntfy headers for ntfy only
+        self.assertEqual(alerts.style({"kind": "firmware-available", "message": "x"}),
+                         ("Firmware update available", 2, "package"))
+        self.assertEqual(alerts.style({"kind": "camera-motion", "message": "cam: motion at 10:00"})[:2],
+                         ("Camera: motion", 4))
+        self.assertEqual(json.loads(json.dumps(alerts.payload({**a, "image": None})))["title"], "Camera: person")
         out = tempfile.mkdtemp()
         sh = os.path.join(out, "n.sh")
         with open(sh, "w") as f:

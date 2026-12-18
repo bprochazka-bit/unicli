@@ -817,8 +817,10 @@ unicli alerts test                       # sends a test alert through each notif
 A webhook gets a POST with JSON `{"id", "kind", "message", "text", "mac",
 "time", "data", "controller"}` (`text` is the message with a "UniCLI:"
 prefix; `data` has the host's IP, own name, vendor, VLAN, network, place
-and SSID), or with `--text` the text alone (and a `Title` header, as ntfy
-uses). Webhook URLs are shown without their path, which often holds a
+and SSID; `title` is a plain heading for the kind, e.g. "Device offline"),
+or with `--text` the text alone with that `Title` header. An ntfy server
+also gets a priority (a person on camera or an unknown DHCP server
+buzzes most, a firmware notice least) and an icon per kind. Webhook URLs are shown without their path, which often holds a
 token; `unicli alerts notify list --show` (or `n` on the TUI Events tab)
 shows them in full, with the ntfy server and topic to subscribe to in the
 ntfy app, for anyone who may use UniCLI (root and `socket_group`). The
@@ -1110,11 +1112,21 @@ Actions on one host, by MAC; UniCLI looks the rest up in the same view:
 unicli clients reserve 02:00:00:00:fa:01            # its current address, on its network, named after it
 unicli clients reserve 02:00:00:00:fa:01 192.168.1.50 --name printer -n untagged
 unicli clients unreserve 02:00:00:00:fa:01          # from whichever network has it
+unicli clients internet 02:00:00:00:fa:01 off       # no internet (needs a reservation); on: again
 unicli clients mac-auth 02:00:00:00:fa:01 [--vlan 20|none] [--name NAME]   # RADIUS MAC rule
 unicli clients no-mac-auth 02:00:00:00:fa:01        # also ends its sessions
 unicli clients name 02:00:00:00:fa:01 Living room TV  # a friendly name
 unicli clients unname 02:00:00:00:fa:01
 ```
+
+A host without internet (an OPNsense router) may still ask the router for
+DNS, DHCP and the time, and reach everything on its own network (that
+traffic does not pass the router); the rest is blocked. Its time queries
+to any server are redirected to the router's ntpd, so a camera that only
+sets its clock from internet time servers keeps the right time. The rules
+go by the host's reserved address (`unicli clients reserve` first; a new
+reserved address moves the rules), and the block is IPv4 only: the
+router's status turns to an error if the host gets an IPv6 address.
 
 A friendly name is UniCLI's own label for a MAC (up to 64 characters,
 spaces allowed): it is shown instead of the host's own name in the

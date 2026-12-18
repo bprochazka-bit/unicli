@@ -100,6 +100,39 @@ def firewall_rules(vid: str, net: dict, ifname: str) -> dict[str, dict]:
     return out
 
 
+def blocked_hosts(net: dict) -> list[dict]:
+    """The network's reservations without internet."""
+    return [r for r in net.get("reservations") or [] if r.get("internet") is False]
+
+
+def host_rules(net: dict, ifname: str) -> tuple[dict[str, dict], dict[str, dict]]:
+    """Hosts without internet (reservations with internet False): (filter rules,
+    destination NAT rules) by description. Each host may ask the router for DNS,
+    DHCP and the time, and is blocked from everything else beyond its own
+    network (traffic inside the network does not pass the router). Its time
+    queries to any server are answered by the router's ntpd."""
+    rules, nat = {}, {}
+    router = str(ipaddress.IPv4Interface(net["subnet"]).ip) if net.get("subnet") else None
+    for r in blocked_hosts(net):
+        ip, m = r["ip"], r["mac"]
+
+        def rule(what, action, seq, protocol="any", dest="any", port=""):
+            desc = f"{MARK} no-internet {what} {m} {ip}"   # the address in it: a new one replaces the rule
+            rules[desc] = {"enabled": "1", "action": action, "quick": "1", "interface": ifname, "direction": "in",
+                           "ipprotocol": "inet", "protocol": protocol, "source_net": ip, "destination_net": dest,
+                           "destination_port": port, "sequence": str(seq), "description": desc}
+        rule("dns", "pass", 10, "TCP/UDP", "(self)", "53")
+        rule("dhcp", "pass", 11, "UDP", "(self)", "67")
+        rule("ntp", "pass", 12, "UDP", "(self)", "123")
+        rule("block", "block", 13)
+        if router:
+            desc = f"{MARK} no-internet ntp {m} {ip}"
+            nat[desc] = {"interface": ifname, "ipprotocol": "inet", "protocol": "udp",
+                         "source": {"network": ip}, "destination": {"network": "any", "port": "123"},
+                         "target": router, "local-port": "123", "descr": desc}
+    return rules, nat
+
+
 def _ifdescr(name: str) -> str:
     base = re.sub(r"[^a-z0-9_]", "", name.lower().replace(" ", "_").replace("-", "_"))
     base = re.sub(rf"^{MARK}_?", "", base) or "net"  # no unicli_unicli_...
@@ -208,6 +241,18 @@ class OPNsenseDriver(PushDriver):
         vlans = _vlan_rows(api)
         dhcp_raw = dhcp.read(api)
         rules = [r for r in api.rows("firewall/filter/searchRule") if r.get("description", "").startswith(MARK)]
+        try:
+            nat = [r for r in api.rows("firewall/d_nat/searchRule") if str(r.get("descr", "")).startswith(MARK)]
+        except OPNsenseError:
+            nat = []
+        blocked = {r["mac"] for n in self.ctl.networks().values() for r in blocked_hosts(n)}
+        ndp = []
+        if blocked:     # a host without internet must not have IPv6 (the block is IPv4)
+            try:
+                ndp = [x for x in api.call("diagnostics/interface/getNdp") or []
+                       if isinstance(x, dict) and str(x.get("mac", "")).lower() in blocked]
+            except OPNsenseError:
+                pass
         arp = api.call("diagnostics/interface/getArp")
         by_dev = {t.get("device"): t for t in traffic.values()}
         # per-NIC counters: 26.7's traffic API lists only assigned, enabled
@@ -253,6 +298,8 @@ class OPNsenseDriver(PushDriver):
             "vlans": [{k: v.get(k) for k in ("uuid", "if", "tag", "vlanif", "descr")} for v in vlans],
             "dhcp": dhcp_raw,
             "rules": [{k: r.get(k) for k in ("uuid", "description", "enabled", "interface")} for r in rules],
+            "nat": [{k: r.get(k) for k in ("uuid", "descr", "disabled")} for r in nat],
+            "ndp": [{k: x.get(k) for k in ("mac", "ip", "intf")} for x in ndp],
             "arp": [{k: a.get(k) for k in ("mac", "ip", "intf", "manufacturer", "permanent")} for a in arp][:2000],
         }
         version = next((v for v in raw["system"]["versions"] or [] if v.startswith("OPNsense")), "")
@@ -506,6 +553,14 @@ class OPNsenseDriver(PushDriver):
         nets = {vid: n for vid, n in self.ctl.networks().items() if n["subnet"] and vid != "0"}
         return cfg.get("trunk") or "", nets
 
+    @staticmethod
+    def _nat_rows(api) -> list[dict]:
+        """UniCLI's destination NAT rules (none where the API is missing)."""
+        try:
+            return [r for r in api.rows("firewall/d_nat/searchRule") if str(r.get("descr", "")).startswith(MARK)]
+        except OPNsenseError:
+            return []
+
     def _untagged(self) -> dict | None:
         """The untagged network, if the router has a part in it."""
         n = self.ctl.networks().get("0")
@@ -603,9 +658,23 @@ class OPNsenseDriver(PushDriver):
         # 4. firewall
         rules = [r for r in api.rows("firewall/filter/searchRule") if r.get("description", "").startswith(MARK)]
         fdirty = False
-        want = {}
+        want, want_nat = {}, {}
         for vid, n in nets.items():
             want.update(firewall_rules(vid, n, ifname[vid]))
+        for vid, n in dnets.items():
+            hr, hn = host_rules(n, ifname[vid])
+            want.update(hr)
+            want_nat.update(hn)
+        nat = self._nat_rows(api)
+        nat_dirty = False
+        for desc, rule in want_nat.items():
+            if desc not in {r["descr"] for r in nat}:
+                api.change("firewall/d_nat/addRule", {"rule": rule})
+                fdirty = nat_dirty = True
+        for r in nat:
+            if r["descr"] not in want_nat:
+                api.change(f"firewall/d_nat/delRule/{r['uuid']}")
+                fdirty = nat_dirty = True
         have = {r["description"] for r in rules}
         for desc, rule in want.items():
             if desc not in have:
@@ -615,6 +684,8 @@ class OPNsenseDriver(PushDriver):
             if r["description"] not in want:
                 api.change(f"firewall/filter/delRule/{r['uuid']}")
                 fdirty = True
+        if nat_dirty:
+            api.change("firewall/d_nat/apply")
         if fdirty:
             api.change("firewall/filter/apply")
         # 5. take down networks no longer on the site (our VLAN devices only)
@@ -673,6 +744,25 @@ class OPNsenseDriver(PushDriver):
     def network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:
         raw = self.raw(dev)
         trunk = self.ctl.cfg(dev).get("trunk") or ""
+        out = self._network_state(dev, raw, trunk, nets)
+        rules = {r["description"] for r in raw.get("rules", [])}
+        nat = {r.get("descr") for r in raw.get("nat", [])}
+        for vid, n in nets.items():
+            if not blocked_hosts(n) or out.get(vid, ("",))[0] != "ok":
+                continue
+            hr, hn = host_rules(n, "")
+            missing = sorted({d.split()[3] for d in (set(hr) - rules) | (set(hn) - nat)})
+            v6 = [x for x in raw.get("ndp", []) if x.get("mac") in {r["mac"] for r in blocked_hosts(n)}]
+            if missing:
+                out[vid] = ("pending", "internet block missing for " + ", ".join(missing))
+            elif v6:
+                out[vid] = ("error", "; ".join(f"{x['mac']} has IPv6 {x.get('ip')}: its internet block covers "
+                                               "IPv4 only" for x in v6))
+            else:
+                out[vid] = ("ok", out[vid][1] + f", {len(blocked_hosts(n))} host(s) without internet")
+        return out
+
+    def _network_state(self, dev: dict, raw: dict, trunk: str, nets: dict) -> dict[str, tuple[str, str]]:
         out = {}
         for vid, n in nets.items():
             if vid == "0":
