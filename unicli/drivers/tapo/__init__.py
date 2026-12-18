@@ -267,7 +267,7 @@ class TapoDriver(PushDriver):
         return []
 
     # -- adoption -------------------------------------------------------------------
-    def adopt(self, dev, host, username, password) -> dict:
+    def adopt(self, dev, host, username, password, readopt: bool = False) -> dict:
         if not host:
             raise APIError("give the camera's address")
         if not password:
@@ -288,7 +288,7 @@ class TapoDriver(PushDriver):
         model = bi.get("device_model") or "Tapo camera"
         with self.ctl.lock:
             cur = self.store.get_device(mac)
-            if cur and cur["state"] == "adopted":
+            if cur and cur["state"] == "adopted" and not (readopt and cur.get("driver") == self.name):
                 raise APIError(f"{mac} is already adopted")
             name = (cur or {}).get("name") or bi.get("device_alias") or f"{model}-{mac[-5:].replace(':', '')}"
             self.store.upsert_device(mac, driver=self.name, state="adopted", ip=host, adopted_at=time.time(),
@@ -450,6 +450,6 @@ class TapoDriver(PushDriver):
         s = self.vault(mac)
         if not s.get("admin_password"):
             raise APIError(f"UniCLI did not set {mac} up (no admin password kept for it)")
-        r = self.adopt(None, ip, "admin", s["admin_password"])
+        r = self.adopt(None, ip, "admin", s["admin_password"], readopt=True)   # set up again: same camera
         self.set_vault(mac, admin_password=None)   # now in the device record
         return r

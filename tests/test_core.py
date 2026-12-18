@@ -3122,6 +3122,14 @@ class TapoTest(unittest.TestCase):
         with unittest.mock.patch.object(ctl, "_caller_is_root", lambda: False):
             with self.assertRaises(APIError):
                 ctl.api_camera_rtsp(mac)
+        # set up again (reset + onboard): the record is updated, the new admin password kept
+        with self.assertRaises(APIError):
+            drv.adopt(None, "127.0.0.1", "admin", "cam-admin-pw-1")       # a plain adopt still refuses
+        self.cam.password = "second-admin-pw"
+        drv.set_vault(mac, admin_password="second-admin-pw")
+        drv.adopt_onboarded(mac, "127.0.0.1")
+        self.assertEqual(ctl.store.get_device(mac)["adopt_pass"], "second-admin-pw")
+        self.assertIsNone(drv.vault(mac).get("admin_password"))
         # reboot
         drv.expand(ctl.store.get_device(mac), {"action": "reboot"})
         self.assertEqual(st["rebooted"], 1)
