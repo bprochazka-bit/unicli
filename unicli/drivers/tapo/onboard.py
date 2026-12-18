@@ -44,7 +44,7 @@ def run(plan: dict, tapo_cls=Tapo) -> dict:
         seen = sorted({a.get("ssid") for a in aps if a.get("ssid")})
         raise TapoError(f"the camera does not see {plan['ssid']!r} (it sees {len(seen)} networks; it must "
                         "be on 2.4 GHz and in range)")
-    say(step="scan", detail=f"target network seen at {ap.get('rssi', '?')} dBm")
+    say(step="scan", detail=f"target network seen (signal level {ap.get('rssi', '?')} of 4)")
     t.set_third_account(plan["rtsp_user"], plan["rtsp_password"])
     say(step="rtsp", detail=f"RTSP/ONVIF account {plan['rtsp_user']} created")
     t.change_admin_password(plan["admin_password"], key)
