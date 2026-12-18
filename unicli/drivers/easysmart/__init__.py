@@ -300,6 +300,13 @@ class EasySmartDriver(PushDriver):
             doc["network"] = [net["mode"], net.get("ip"), net.get("gateway")]
         return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:16]
 
+    def drift(self, dev: dict) -> list[str] | None:
+        raw = self.raw(dev)          # polled every 30 s
+        if not raw:
+            return None
+        vl, pvid = self.plan(self.ctl.cfg(dev))
+        return self._differences(raw, vl, pvid)
+
     def _differences(self, raw: dict, vl: dict, pvid: dict) -> list[str]:
         cur_vl, cur_pv = self.switch_vlans(raw), self.switch_pvids(raw)
         diff = []

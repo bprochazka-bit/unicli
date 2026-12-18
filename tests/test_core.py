@@ -2606,6 +2606,241 @@ class FirmwareFetchTest(unittest.TestCase):
         self.assertNotIn(b["name"], os.listdir(self.ctl.s.firmware_dir))
 
 
+class HostMovedTest(unittest.TestCase):
+    """Untagged hosts are network 0 whatever switch-internal VLAN carries them;
+    the host-moved alert."""
+
+    def setUp(self):
+        import tempfile
+        from unicli import controller
+        from unicli.settings import Settings
+        from unicli.store import Store
+        self.tmp = tempfile.mkdtemp()
+        st = Settings(state_dir=self.tmp, inform_host="127.0.0.1", drivers=["unifi", "opnsense"])
+        self.ctl = controller.Controller(st, Store(os.path.join(self.tmp, "s.db")))
+
+    def test_switch_vlan_1_is_the_untagged_network(self):
+        ctl = self.ctl
+        nets = {"0": {"name": "home"}, "20": {"name": "iot"}}
+        self.assertEqual(ctl._site_vid(1, {1}, nets), "0")
+        self.assertEqual(ctl._site_vid(20, {1}, nets), "20")
+        self.assertEqual(ctl._site_vid(30, {30}, nets), "0")          # a switch whose uplink is untagged in 30
+        self.assertEqual(ctl._site_vid(20, {20}, nets), "20")         # a site VLAN stays itself
+        self.assertEqual(ctl._site_vid(99, {1}, nets), "99")
+        sw, gw, host = "02:00:00:00:fb:01", "02:00:00:00:fb:02", "02:00:00:00:fa:10"
+        ctl.store.upsert_device(sw, name="sw", state="adopted", driver="unifi", last_seen=time.time(),
+                                last_inform=json.dumps({"port_table": []}),
+                                desired_cfg=json.dumps({"name": "sw", "ports": {"1": {"native_vlan": 1}}}))
+        ctl.store.upsert_device(gw, name="gw", state="adopted", driver="opnsense", last_seen=time.time())
+        now = time.time()
+        for dev, vlan, port, ts in ((gw, 0, None, now - 30), (sw, 1, 3, now)):        # the switch speaks last
+            ctl.store.execute("INSERT INTO clients(mac, device, port, vlan, ip, first_seen, last_seen) "
+                              "VALUES (?,?,?,?,?,?,?)", (host, dev, port, vlan, "192.168.1.50", ts, ts))
+        h = next(x for x in ctl.api_hosts(leases=False)["hosts"] if x["mac"] == host)
+        self.assertEqual(h["vlan"], "0")
+        ap, other = "02:00:00:00:fb:03", "02:00:00:00:fa:11"   # an access point that said "VLAN 1" for untagged
+        ctl.store.upsert_device(ap, name="eap", state="adopted", driver="opnsense", last_seen=time.time())
+        ctl.store.execute("INSERT INTO clients(mac, device, port, vlan, first_seen, last_seen) VALUES (?,?,?,?,?,?)",
+                          (other, ap, None, 1, now, now))
+        h = next(x for x in ctl.api_hosts(leases=False)["hosts"] if x["mac"] == other)
+        self.assertEqual(h["vlan"], "0")
+
+    def snap(self, hosts, now):
+        self.ctl._history_at = 0
+        self.ctl._record_history(hosts, now)
+
+    @staticmethod
+    def h(mac, at=None, port=None, ssid=None, vlan="0", seen=None, first=None, link=None, **kw):
+        return {"mac": mac, "ip": "192.168.1.9", "at": at, "port": port, "ssid": ssid, "vlan": vlan, "name": kw.get("name"),
+                "where": f"{at} port {port}" if port is not None else at, "last_seen": seen,
+                "first_seen": first or seen, "link": link or ("wired" if port is not None else "wifi"),
+                "managed": kw.get("managed")}
+
+    def test_host_moved(self):
+        ctl, h = self.ctl, self.h
+        a, b, c, d, e = (f"02:00:00:00:fa:2{i}" for i in range(5))
+        t0 = time.time() - 86400
+        old = t0 - 30 * 86400
+        self.snap([h(a, "sw", 3, seen=t0, first=old, name="printer"), h(b, "ap1", ssid="home", seen=t0, first=old),
+                   h(c, "sw", 4, seen=t0, first=old), h(d, "sw", 5, vlan="1", seen=t0, first=old),
+                   h(e, "ap1", ssid="vwire-x", seen=t0, first=old)], t0)
+        t = t0 + 7200
+        self.snap([h(a, "sw", 7, seen=t, name="printer"),        # wired port move: alert
+                   h(b, "ap2", ssid="home", seen=t),             # Wi-Fi roaming: no alert (wifi off)
+                   h(c, "sw", 4, vlan="20", seen=t),             # network change: alert
+                   h(d, "sw", 5, vlan="0", seen=t),              # recorded as "VLAN 1" before: same network
+                   h(e, "ap2", ssid="vwire-x", seen=t)], t)      # a mesh link
+        al = {x["mac"]: x for x in ctl.api_alerts() if x["kind"] == "host-moved"}
+        self.assertEqual(sorted(al), [a, c])
+        self.assertIn("printer (02:00:00:00:fa:20) moved from sw port 3 to sw port 7", al[a]["message"])
+        self.assertIn("untagged", al[c]["message"])
+        self.assertIn("VLAN 20", al[c]["message"])
+        self.assertNotIn((d, "network"), {(x["mac"], x["kind"]) for x in ctl.api_host_history()})
+        # it moves again within the settle time: no alert (also after the first is acknowledged)
+        ctl.api_alert_ack(all=True)
+        t += 600
+        self.snap([h(a, "sw", 8, seen=t)], t)
+        self.assertEqual([x for x in ctl.api_alerts() if x["kind"] == "host-moved"], [])
+        # Wi-Fi roaming when asked for
+        ctl.api_alert_rule("host-moved", enabled=True, wifi=True)
+        t += 7200
+        self.snap([h(b, "ap1", ssid="home", seen=t)], t)
+        self.assertEqual([x["mac"] for x in ctl.api_alerts() if x["kind"] == "host-moved"], [b])
+        r = ctl.api_alert_rule("host-moved", enabled=True, settle=5, wired=False)
+        self.assertEqual((r["settle"], r["wired"], r["network"]), (5, False, True))
+        from unicli.errors import APIError
+        with self.assertRaises(APIError):
+            ctl.api_alert_rule("new-host", enabled=True, wired=True)
+
+
+class DriftTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from unicli import controller
+        from unicli.settings import Settings
+        from unicli.store import Store
+        self.tmp = tempfile.mkdtemp()
+        self.ctl = controller.Controller(Settings(state_dir=self.tmp, inform_host="127.0.0.1"),
+                                         Store(os.path.join(self.tmp, "s.db")))
+        self.mac = "02:00:00:00:fb:11"
+        self.ctl.store.upsert_device(self.mac, name="sw1", state="adopted", driver="unifi", last_seen=time.time(),
+                                     desired_cfg=json.dumps({"name": "sw1"}))
+        self.drv = self.ctl.drivers["unifi"]
+        self.items: list | None = []
+        self.drv.drift = lambda dev: self.items
+        self.drv.sync_status = lambda dev: (True, "in sync")
+        self.provisioned = []
+        self.ctl.api_provision = lambda device: self.provisioned.append(device) or {"mac": device}
+
+    def test_drift_alert_once_and_fix(self):
+        ctl = self.ctl
+        r = ctl.api_drift()
+        self.assertEqual([d["status"] for d in r["devices"]], ["ok"])
+        self.items = ["switch.port.3.status changed"]
+        r = ctl.api_drift()
+        self.assertEqual(r["devices"][0]["status"], "drift")
+        self.assertEqual([a["kind"] for a in ctl.api_alerts()], ["config-drift"])
+        ctl.api_alert_ack(all=True)
+        ctl.api_drift()                                                  # the same difference: no new alert
+        self.assertEqual(ctl.api_alerts(), [])
+        self.assertEqual(ctl.api_drift_status()["devices"][self.mac]["items"], self.items)
+        self.items = ["switch.port.3.status changed", "users.1.name changed"]
+        ctl.api_drift()                                                  # it changed again: alert
+        self.assertEqual(len(ctl.api_alerts()), 1)
+        r = ctl.api_drift(fix=True)
+        self.assertTrue(r["devices"][0]["fixed"])
+        self.assertEqual(self.provisioned, [self.mac])
+        self.assertEqual(ctl.api_alerts(), [])                           # acknowledged by the fix
+        # not asked while UniCLI's own change is under way, nor when the driver can't tell
+        self.drv.sync_status = lambda dev: (False, "provisioning")
+        self.assertEqual(ctl.api_drift()["devices"][0]["status"], "provisioning")
+        self.drv.sync_status = lambda dev: (True, "in sync")
+        self.items = None
+        self.assertEqual(ctl.api_drift()["devices"][0]["status"], "unsupported")
+
+        def boom(dev):
+            raise RuntimeError("ssh refused")
+        self.drv.drift = boom
+        r = ctl.api_drift()["devices"][0]
+        self.assertEqual((r["status"], r["error"]), ("unknown", "ssh refused"))
+
+    def test_unifi_cfg_diff(self):
+        from unicli.drivers.unifi import cfg_diff
+        want = "a.b=1\nusers.1.password=x\nswitch.port.3.status=enabled\n"
+        have = "a.b=2\nusers.1.password=y\nextra.key2=z\n"
+        out = cfg_diff(want, have)
+        self.assertIn("a.b = '2' (UniCLI sets '1')", out)
+        self.assertIn("users.1.password changed", out)                   # secrets never shown
+        self.assertIn("switch.port.3.status missing (UniCLI sets 'enabled')", out)
+        self.assertIn("extra.key2 added on the device: (hidden)", out)
+        self.assertEqual(cfg_diff(want, want), [])
+
+    def test_router_drift_from_network_state(self):
+        drv = self.ctl.drivers.get("opnsense")
+        if drv is None:
+            from unicli.drivers.opnsense import OPNsenseDriver as O
+            drv = O(self.ctl)
+        drv.network_state = lambda dev, nets: {"0": ("ok", "x"), "20": ("missing", "no VLAN 20 on igc1"),
+                                              "30": ("n/a", "no subnet")}
+        self.assertEqual(drv.drift({"mac": "m"}), ["VLAN 20: no VLAN 20 on igc1"])
+
+
+class MetricsTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from unicli import controller
+        from unicli.settings import Settings
+        from unicli.store import Store
+        self.tmp = tempfile.mkdtemp()
+        self.ctl = controller.Controller(Settings(state_dir=self.tmp, inform_host="127.0.0.1"),
+                                         Store(os.path.join(self.tmp, "s.db")))
+        self.mac = "02:00:00:00:fb:21"
+        self.ctl.store.upsert_device(self.mac, name='sw "1"', model="USL8LPB", state="adopted", driver="unifi",
+                                     last_seen=time.time(), desired_cfg=json.dumps({"name": "sw1"}))
+        drv = self.ctl.drivers["unifi"]
+        from unicli.drivers.base import port_status
+        drv.ports = lambda dev: [port_status(port=1, name="uplink", up=True, speed=1000, rx_bytes=10, tx_bytes=20,
+                                             poe_capable=True, poe_power="2.5"),
+                                 port_status(port=2, up=False, speed=1000, rx_bytes=0, tx_bytes=0)]
+        drv.info = lambda dev: {"uptime": 100, "cpu": "5.5", "mem": 40}
+        self.ctl.store.execute("INSERT INTO host_state(mac, vlan, online) VALUES ('02:00:00:00:fa:01','0',1)")
+        self.ctl.store.execute("INSERT INTO clients(mac, device, band, first_seen, last_seen) VALUES (?,?,?,?,?)",
+                               ("02:00:00:00:fa:02", self.mac, "5g", time.time(), time.time()))
+
+    def test_collect(self):
+        text = self.ctl.api_metrics()
+        lines = text.splitlines()
+        lab = 'device="sw \\"1\\"",mac="02:00:00:00:fb:21",model="USL8LPB",role="switch"'
+        self.assertIn(f"unicli_device_up{{{lab}}} 1", lines)
+        self.assertIn(f"unicli_device_cpu_percent{{{lab}}} 5.5", lines)
+        self.assertIn('unicli_port_rx_bytes_total{device="sw \\"1\\"",port="1",name="uplink"} 10', lines)
+        self.assertIn('unicli_port_speed_mbps{device="sw \\"1\\"",port="2"} 0', lines)    # no link
+        self.assertIn(f"unicli_device_poe_used_watts{{{lab}}} 2.5", lines)
+        self.assertIn('unicli_network_hosts_online{vlan="0",network="untagged"} 1', lines)
+        self.assertIn('unicli_ap_clients{device="sw \\"1\\"",band="5g"} 1', lines)
+        self.assertIn('unicli_alerts_open{kind="host-moved"} 0', lines)
+        self.assertIn("# TYPE unicli_port_rx_bytes_total counter", lines)
+        # each metric's samples follow its own HELP/TYPE, once
+        names = [ln.split()[2] for ln in lines if ln.startswith("# TYPE")]
+        self.assertEqual(len(names), len(set(names)))
+        cur = None
+        for ln in lines:
+            if ln.startswith("# TYPE"):
+                cur = ln.split()[2]
+            elif not ln.startswith("#"):
+                self.assertEqual(ln.split("{")[0].split(" ")[0], cur)
+        self.assertNotIn("02:00:00:00:fa:0", text)                      # no client MACs
+
+    def test_listener_and_token(self):
+        import urllib.error
+        import urllib.request
+        from unicli import metrics
+        from unicli.errors import APIError
+        self.assertIsNone(metrics.check_listen(""))
+        self.assertEqual(metrics.check_listen(":9131"), ("0.0.0.0", 9131))
+        with self.assertRaises(ValueError):
+            metrics.check_listen("localhost")
+        self.ctl.service = True
+        with unittest.mock.patch.object(self.ctl, "_caller_is_root", lambda: False):
+            with self.assertRaises(APIError):
+                self.ctl.api_metrics_config(listen="127.0.0.1:0")
+        with self.assertRaises(APIError):
+            self.ctl.api_metrics_config(token="short")
+        r = self.ctl.api_metrics_config(listen="127.0.0.1:0", token="t" * 20)
+        self.addCleanup(self.ctl.stop)
+        self.assertTrue(r["running"] and r["token"])
+        port = self.ctl._metrics_srv.server_address[1]
+        url = f"http://127.0.0.1:{port}/metrics"
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(url, timeout=5)
+        self.assertEqual(e.exception.code, 401)
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + "t" * 20})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertIn(b"unicli_device_up", resp.read())
+        self.ctl.api_metrics_config(listen="")
+        self.assertIsNone(self.ctl._metrics_srv)
+
+
 class TuiApTest(unittest.TestCase):
     """An access point run by the UniFi driver (a "switch" driver) on the device tabs."""
 
@@ -2669,7 +2904,7 @@ class FirmwareTest(unittest.TestCase):
     def test_default_rules(self):
         from unicli import alerts
         on = {k for k, v in alerts.DEFAULT_RULES.items() if v["enabled"]}
-        self.assertEqual(on, {"device-offline", "backup-failed", "firmware-available"})
+        self.assertEqual(on, {"device-offline", "backup-failed", "firmware-available", "host-moved", "config-drift"})
 
     def test_versions_and_unifi_list(self):
         from unicli import firmware

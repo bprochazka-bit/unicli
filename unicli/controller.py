@@ -20,7 +20,7 @@ import subprocess
 import threading
 import time
 
-from . import alerts, backup, devcfg, firmware, dhcpprobe, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
+from . import alerts, backup, devcfg, firmware, dhcpprobe, metrics, drivers, networks, radius, radiusd, sitekey, sshutil, templates, topology
 from .drivers.base import ACTIONS, Driver, PushDriver
 from .errors import APIError
 from .settings import Settings
@@ -121,6 +121,7 @@ class Controller:
         self._online: dict[str, bool] = {}
         self._expect_down: dict[str, float] = {}   # mac -> until: restarts UniCLI started
         self._fw_locks: dict[str, threading.Lock] = {}   # one download per image at a time
+        self._drift_at = time.time() - 3000    # first drift check ~10 minutes after start (devices report in)
         self.site: sitekey.SiteKey | None = (sitekey.SiteKey.load(settings.site_key_file)
                                              if settings.site_key_file else None)
         self.drivers: dict[str, Driver] = {}
@@ -499,6 +500,65 @@ class Controller:
     def stop(self) -> None:
         for d in self.drivers.values():
             d.stop()
+        if self._metrics_srv:
+            self._metrics_srv.close()
+            self._metrics_srv = None
+
+    # -- metrics export (unicli/metrics.py) ---------------------------------
+    _metrics_srv = None
+    _metrics_on: tuple = ()
+
+    def _metrics_config(self) -> dict:
+        return {**metrics.DEFAULTS, **(self.store.get_setting("metrics") or {})}
+
+    def _metrics_sync(self) -> None:
+        """Service mode: run the metrics listener as configured."""
+        c = self._metrics_config()
+        want = (c["listen"], c["token"]) if c["listen"] else ()
+        if want == self._metrics_on and (self._metrics_srv or not want):
+            return
+        if self._metrics_srv:
+            self._metrics_srv.close()
+            self._metrics_srv = None
+        self._metrics_on = want
+        if not want:
+            return
+        try:
+            self._metrics_srv = metrics.MetricsServer(metrics.check_listen(c["listen"]), self, c["token"])
+            log.info("metrics on http://%s/metrics", c["listen"])
+        except (OSError, ValueError) as e:
+            log.error("metrics: cannot listen on %s: %s", c["listen"], e)
+            self.store.event(None, "metrics", f"cannot listen on {c['listen']}: {e}")
+
+    def api_metrics(self) -> str:
+        """The metrics text (Prometheus format), as the listener serves it."""
+        return metrics.collect(self)
+
+    def api_metrics_config(self, listen: str | None = None, token: str | None = None) -> dict:
+        """Where the service serves /metrics ('' = off, the default) and an
+        optional bearer token. Root only: it opens a network port."""
+        c = self._metrics_config()
+        if listen is not None or token is not None:
+            if not self._caller_is_root():
+                raise APIError("only root may change the metrics listener")
+            if listen is not None:
+                try:
+                    metrics.check_listen(listen)
+                except ValueError as e:
+                    raise APIError(str(e)) from None
+                c["listen"] = listen.strip()
+            if token is not None:
+                if token and (len(token) < 16 or not token.isprintable() or " " in token):
+                    raise APIError("the token is at least 16 printable characters without spaces (or '' for none)")
+                c["token"] = token
+            self.store.set_setting("metrics", c)
+            self.store.event(None, "metrics", f"metrics listener {c['listen'] or 'off'}"
+                             + (" (token required)" if c["token"] else ""))
+            if self.service:
+                self._metrics_sync()
+        running = bool(self._metrics_srv)
+        return {"listen": c["listen"], "token": bool(c["token"]), "running": running,
+                "service": self.service}
 
     def probe(self) -> None:
         for d in self.drivers.values():
@@ -555,6 +615,13 @@ class Controller:
                 time.time() - (self.store.get_setting("firmware_check") or {}).get("time", 0) >= 86400:
             self._fw_busy = True
             threading.Thread(target=self._firmware_scheduled, name="firmware-check", daemon=True).start()
+        self._metrics_sync()
+        dr = rules["config-drift"]
+        if dr.get("enabled") and not self._drift_busy and \
+                time.time() - self._drift_at >= max(5, int(dr.get("interval") or 60)) * 60:
+            self._drift_at, self._drift_busy = time.time(), True
+            threading.Thread(target=self._drift_scheduled, args=(bool(dr.get("fix")),), name="drift",
+                             daemon=True).start()
         on = [rules[k] for k in alerts.DHCP_KINDS if rules[k].get("enabled")]
         if on and not self._dhcp_watch_busy:
             every = max(5, min(int(r.get("interval") or 15) for r in on)) * 60
@@ -1216,6 +1283,83 @@ class Controller:
 
     # -- firmware update check (unicli/firmware.py) ------------------------------
     _fw_busy = False
+    _drift_busy = False
+    _drift_at = 0.0
+
+    # -- configuration drift: changed on the device, not through UniCLI -----
+    def _drift_one(self, d: dict) -> dict:
+        drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+        row = {"mac": d["mac"], "name": d["name"] or d["mac"], "driver": d.get("driver") or drivers.DEFAULT,
+               "status": "ok", "items": [], "error": None}
+        if not drv:
+            return {**row, "status": "unknown", "error": "driver not enabled"}
+        if not self.is_online(d):
+            return {**row, "status": "offline"}
+        synced, why = self._synced(d["mac"])
+        if not synced:
+            return {**row, "status": "provisioning", "error": why}   # UniCLI's own change is on its way
+        try:
+            items = drv.drift(d)
+        except Exception as e:  # noqa: BLE001 - one device must not stop the others
+            return {**row, "status": "unknown", "error": str(e) or e.__class__.__name__}
+        if items is None:
+            return {**row, "status": "unsupported"}
+        return {**row, "status": "drift" if items else "ok", "items": items}
+
+    def api_drift(self, device: str | None = None, fix: bool = False, why: str = "manual") -> dict:
+        """Read each adopted device's running configuration back and compare
+        it with UniCLI's: {"time", "devices": [{mac, name, status, items,
+        error}]}, status ok | drift | provisioning | offline | unsupported |
+        unknown. With fix, UniCLI's configuration is sent again to every
+        drifted device. Raises config-drift alerts (once per new difference)."""
+        devs = [self.resolve(device)] if device else \
+            [d for d in self.store.devices() if d["state"] == "adopted"]
+        if device and devs[0]["state"] != "adopted":
+            raise APIError(f"{devs[0]['mac']} is not adopted")
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            rows = list(ex.map(self._drift_one, devs))
+        now = time.time()
+        with self.lock:
+            last = self.store.get_setting("drift_last") or {"devices": {}}
+            seen = dict(last.get("devices") or {})
+            for r in rows:
+                if r["status"] in ("offline", "unknown", "provisioning"):
+                    continue    # not known now: keep what the last check found
+                sig = hashlib.sha256("\n".join(r["items"]).encode()).hexdigest()[:16] if r["items"] else None
+                r["new"] = bool(sig and seen.get(r["mac"], {}).get("sig") != sig)
+                seen[r["mac"]] = {"sig": sig, "items": r["items"], "since": now if r["new"]
+                                  else seen.get(r["mac"], {}).get("since") if sig else None}
+            self.store.set_setting("drift_last", {"time": now, "devices": seen})
+        for r in rows:
+            if r["status"] != "drift":
+                continue
+            if r.get("new"):
+                self.store.event(r["mac"], "drift", "configuration changed on the device: " + "; ".join(r["items"]))
+                self.alert("config-drift", f"{r['name']}: its configuration was changed on the device "
+                           f"({len(r['items'])} difference{'s' if len(r['items']) != 1 else ''}: "
+                           f"{r['items'][0]}{', ...' if len(r['items']) > 1 else ''})",
+                           mac=r["mac"], data={"items": r["items"]})
+            if fix:
+                self.api_provision(r["mac"])
+                r["fixed"] = True
+                self.store.event(r["mac"], "drift", f"UniCLI's configuration sent again ({why})")
+            if fix:
+                self.api_alert_ack(mac=r["mac"], kinds=["config-drift"])
+        return {"time": now, "devices": rows}
+
+    def api_drift_status(self) -> dict:
+        """The last drift check's findings (no device is asked)."""
+        last = self.store.get_setting("drift_last") or {}
+        return {"time": last.get("time"), "devices": last.get("devices") or {}}
+
+    def _drift_scheduled(self, fix: bool) -> None:
+        try:
+            self.api_drift(fix=fix, why="scheduled check, config-drift fix on")
+        except Exception:  # noqa: BLE001
+            log.exception("configuration drift check failed")
+        finally:
+            self._drift_busy = False
 
     def _firmware_scheduled(self) -> None:
         try:
@@ -2217,6 +2361,33 @@ class Controller:
                    "dhcp", "expire", "reserved", "mac_auth", "managed", "random", "first_seen", "last_seen",
                    "online")
 
+    def _untagged_vids(self, d: dict, uplink_ports: set) -> set:
+        """The switch VLANs that carry the untagged network: those its
+        uplink ports send untagged (the switch's own "VLAN 1" by default)."""
+        out = set()
+        if d.get("state") == "adopted":
+            try:
+                ports = (self.cfg(d) or {}).get("ports") or {}
+            except Exception:  # noqa: BLE001
+                ports = {}
+            for p in uplink_ports:
+                nv = (ports.get(str(p)) or {}).get("native_vlan", 1)
+                if nv is not None:
+                    out.add(int(nv))
+        return out or {1}
+
+    @staticmethod
+    def _site_vid(vid, untagged: set | None, nets: dict) -> str:
+        """A VLAN a switch learned a host in, as a site network key: the
+        switch-internal VLAN of untagged frames is the untagged network "0"
+        (a site VLAN is never 1), not "VLAN 1"."""
+        v = int(vid)
+        if str(v) in nets and v != networks.UNTAGGED:
+            return str(v)
+        if v == 1 or v in (untagged or {1}):
+            return str(networks.UNTAGGED)
+        return str(v)
+
     def api_hosts(self, network=None, max_age: int = 86400, leases: bool = True) -> dict:
         """Every host on the site networks, managed by UniCLI or not, one per
         MAC: what the switches' MAC tables, the access points, the routers'
@@ -2227,11 +2398,12 @@ class Controller:
         devs = {d["mac"]: d for d in self.store.devices()}
         labels = self.store.get_setting("host_labels") or {}
         nets = self.networks()
-        role, uplinks, own = {}, {}, {}
+        role, uplinks, own, native = {}, {}, {}, {}
         for d in devs.values():
             drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
             role[d["mac"]] = drv.role(d) if drv else None
             uplinks[d["mac"]] = {p["port"] for p in drv.ports(d) if p["uplink"]} if drv else set()
+            native[d["mac"]] = self._untagged_vids(d, uplinks[d["mac"]])
             if drv and d["state"] == "adopted":
                 for m in drv.macs(d):   # a device's other MACs (router interfaces, switch ports)
                     own.setdefault(str(m).lower(), d["name"] or d["mac"])
@@ -2259,7 +2431,7 @@ class Controller:
             if _ipv4(r["ip"]) and (rl == "router" or not h["ip"]):
                 h["ip"] = r["ip"]   # the router's ARP is the most reliable
             if r["vlan"] is not None and (h["vlan"] is None or rl != "router"):
-                h["vlan"] = str(r["vlan"])
+                h["vlan"] = self._site_vid(r["vlan"], native.get(r["device"]) if rl == "switch" else {1}, nets)
             if rl == "ap":
                 h.update(link="wifi", where=name, at=name, port=None, ssid=r.get("ssid"), band=r.get("band"),
                          signal=r.get("signal"), _where_ts=r["last_seen"])
@@ -2428,6 +2600,7 @@ class Controller:
             baseline = not st
             ev = []
             new_hosts = []
+            moves = []      # (host, what, old, new): for the host-moved alert
 
             def add(mac, kind, old=None, new=None):
                 ev.append((now, mac, kind, None if old is None else str(old), None if new is None else str(new)))
@@ -2460,8 +2633,18 @@ class Controller:
                         return (f"{a} port {p}" if p is not None else a or "") + (f" {s}" if s else "")
                     add(m, "moved", place(old["at"], old["port"], old["ssid"]) or None,
                         place(cur["at"], cur["port"], cur["ssid"]))
-                if cur["vlan"] is not None and old["vlan"] is not None and cur["vlan"] != old["vlan"]:
-                    add(m, "network", old["vlan"], cur["vlan"])
+                    was_wired = old["port"] is not None and not old["ssid"]
+                    now_wired = cur["port"] is not None and h.get("link") == "wired"
+                    if old["at"] and was_wired == now_wired:
+                        moves.append((h, "wired" if now_wired else "wifi",
+                                      place(old["at"], old["port"], None if now_wired else old["ssid"]),
+                                      place(cur["at"], cur["port"], None if now_wired else cur["ssid"])))
+                # before UniCLI told a switch's untagged VLAN from the untagged
+                # network, hosts were recorded in "VLAN 1": the same network
+                old_vlan = str(networks.UNTAGGED) if old["vlan"] == "1" else old["vlan"]
+                if cur["vlan"] is not None and old_vlan is not None and cur["vlan"] != old_vlan:
+                    add(m, "network", old_vlan, cur["vlan"])
+                    moves.append((h, "network", old_vlan, cur["vlan"]))
                 if cur["name"] and old["name"] and cur["name"] != old["name"]:
                     add(m, "name", old["name"], cur["name"])
                 if online and not old["online"]:
@@ -2487,6 +2670,38 @@ class Controller:
                 self.store.execute("INSERT INTO host_history(ts, mac, kind, old, new) VALUES (?,?,?,?,?)", e)
         for h in new_hosts:
             self._alert_new_host(h)
+        if moves:
+            self._alert_host_moved(moves, now)
+
+    def _alert_host_moved(self, moves: list, now: float) -> None:
+        """host-moved: a host changed network, or (wired) switch port, or
+        (Wi-Fi, off by default: roaming is normal) access point. Not for a
+        host that only just arrived at its old place (flapping, roaming
+        laptops), nor for mesh links (an access point's own uplink)."""
+        rule = alerts.config(self.store)["rules"]["host-moved"]
+        if not rule.get("enabled"):
+            return
+        settle = float(rule.get("settle", 60)) * 60
+        nets = self.networks()
+
+        def net(v):
+            n = nets.get(str(v), {}).get("name")
+            return networks.label(v) + (f" ({n})" if n else "")
+        for h, what, old, new in moves:
+            if not rule.get(what, what != "wifi") or h.get("managed") or (h.get("ssid") or "").startswith("vwire"):
+                continue
+            st = self.store.query("SELECT first_seen FROM host_state WHERE mac=?", (h["mac"],))
+            if not st or (st[0]["first_seen"] or now) > now - settle:
+                continue     # UniCLI has not known it long
+            prev = self.store.query("SELECT MAX(ts) AS ts FROM host_history WHERE mac=? AND kind=? AND ts<?",
+                                    (h["mac"], "network" if what == "network" else "moved", now))
+            if prev and prev[0]["ts"] and prev[0]["ts"] > now - settle:
+                continue     # it had only just moved there
+            who = f"{h['name']} ({h['mac']})" if h.get("name") else h["mac"]
+            msg = (f"{who} changed network: {net(old)} -> {net(new)}" if what == "network"
+                   else f"{who} moved from {old} to {new}")
+            self.alert("host-moved", msg, mac=h["mac"],
+                       data={"what": what, "from": old, "to": new, "ip": h.get("ip"), "name": h.get("name")})
 
     def api_host_history(self, mac: str | None = None, since: float | None = None, limit: int = 500,
                          kinds: list | None = None) -> list[dict]:
@@ -2620,7 +2835,9 @@ class Controller:
                 "open": self.store.query("SELECT count(*) AS n FROM alerts WHERE acked IS NULL")[0]["n"]}
 
     def api_alert_rule(self, kind: str, enabled: bool | None = None, random: bool | None = None,  # noqa: A002
-                       nets: list | None = None, interval: int | None = None) -> dict:
+                       nets: list | None = None, interval: int | None = None, wired: bool | None = None,
+                       wifi: bool | None = None, network: bool | None = None, settle: int | None = None,
+                       fix: bool | None = None) -> dict:
         if kind not in alerts.ALERT_KINDS:
             raise APIError(f"alert kinds: {', '.join(alerts.ALERT_KINDS)}")
         with self.lock:
@@ -2633,11 +2850,26 @@ class Controller:
                     raise APIError("--no-random is for new-host")
                 r["random"] = bool(random)
             if interval is not None:
-                if kind not in alerts.DHCP_KINDS:
-                    raise APIError("--interval is for rogue-dhcp and dhcp-down")
+                if kind not in (*alerts.DHCP_KINDS, "config-drift"):
+                    raise APIError("--interval is for rogue-dhcp, dhcp-down and config-drift")
                 if not 5 <= int(interval) <= 1440:
                     raise APIError("the interval is 5 to 1440 minutes")
                 r["interval"] = int(interval)
+            for opt, val in (("wired", wired), ("wifi", wifi), ("network", network)):
+                if val is not None:
+                    if kind != "host-moved":
+                        raise APIError(f"--{opt} is for host-moved")
+                    r[opt] = bool(val)
+            if settle is not None:
+                if kind != "host-moved":
+                    raise APIError("--settle is for host-moved")
+                if not 0 <= int(settle) <= 10080:
+                    raise APIError("settle is 0 to 10080 minutes")
+                r["settle"] = int(settle)
+            if fix is not None:
+                if kind != "config-drift":
+                    raise APIError("--fix is for config-drift")
+                r["fix"] = bool(fix)
             if nets is not None:
                 if kind != "new-host":
                     raise APIError("networks are for new-host")

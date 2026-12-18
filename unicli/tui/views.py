@@ -236,6 +236,7 @@ class SwitchView(ListView):
             ("Locate", "flashing" if d.get("locating") else f"flash the LEDs to find the {what}",
              self.app.toggle_locate, "action"),
             ("Re-send configuration", "force a full provision", self.act_provision, "action"),
+            ("Check for drift", "was its configuration changed on the device itself?", self.act_drift, "action"),
             ("Reboot", f"restart the {what} (a few minutes)", self.act_reboot, "action"),
             ("Upgrade firmware", f"running {d.get('version') or '?'}" + (
                 f" · {self.app.firmware[d['mac']]['latest']} available"
@@ -420,6 +421,32 @@ class SwitchView(ListView):
     # -- actions ---------------------------------------------------------
     def act_provision(self) -> None:
         self.app.command("provision", "provision")
+
+    def act_drift(self) -> None:
+        mac, name = self.m.mac, self.m.device.get("name") or self.m.mac
+
+        def work():
+            self.app.say("drift: reading the running configuration back...", C.warn, sticky=True)
+            try:
+                r = self.app.call("drift", device=mac)["devices"][0]
+            except Exception as e:  # noqa: BLE001
+                self.app.say(f"drift: {e}", C.err)
+                return
+            self.app.say("", 0)
+            st = r["status"]
+            if st == "drift":
+                lines = [(f"{name}'s configuration was changed on the device:", C.warn), ""]
+                lines += [f"  {i}" for i in r["items"][:14]]
+                lines += ["", ("Re-send configuration puts UniCLI's back; to keep the change,", C.dim),
+                          ("make it in UniCLI too.", C.dim)]
+            else:
+                lines = [{"ok": ("It runs UniCLI's configuration: nothing was changed on the device.", C.ok),
+                          "provisioning": "UniCLI is still applying its own change: check again shortly.",
+                          "offline": "The device is offline.",
+                          "unsupported": "This kind of device cannot be checked.",
+                          }.get(st, (f"Could not read it: {r.get('error')}", C.err))]
+            self.app.overlay = Message(f"configuration drift: {name}", lines, width=76)
+        threading.Thread(target=work, daemon=True).start()
 
     def act_reboot(self) -> None:
         self.app.overlay = Confirm("reboot", [f"Reboot {self.m.device.get('name') or 'the device'}?",

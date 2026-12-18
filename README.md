@@ -761,9 +761,10 @@ unicli clients new                       # hosts first seen in the last 7 days (
 Rules turn what UniCLI notices into alerts; an alert stays open until it
 is acknowledged, and the same open alert (kind and MAC) is not raised
 twice. Every alert goes to the event log, the service log and `unicli
-alerts`, and to each notifier. `device-offline`, `backup-failed` and
-`firmware-available` are on from the start (`unicli alerts disable KIND`
-turns one off); the others are off until enabled:
+alerts`, and to each notifier. `device-offline`, `backup-failed`,
+`firmware-available`, `host-moved` and `config-drift` are on from the
+start (`unicli alerts disable KIND` turns one off); the others are off
+until enabled:
 
 | Rule | Alerts when |
 |---|---|
@@ -773,6 +774,8 @@ turns one off); the others are off until enabled:
 | `firmware-available` | newer firmware is out for a device (see Firmware updates); while on, the service checks once a day |
 | `rogue-dhcp` | a DHCP server UniCLI does not know answers on a site network. The service runs `unicli dhcp probe` every `--interval` minutes (default 15, 5-1440) on the site networks this host has an address on; any offer from a server that isn't the network's expected one is an alert (with its MAC, vendor, the address and router it offered) |
 | `dhcp-down` | the DHCP server a site network should have doesn't answer that check |
+| `host-moved` | a host UniCLI has known for a while changes network (VLAN), or a wired host moves to another switch port. Options: `--network-change on\|off`, `--wired on\|off`, `--wifi on\|off` (roaming between access points; off by default, it is normal), `--settle MIN` (default 60): a host that arrived at its old place less than this long ago (or that UniCLI first saw less than this long ago) is not reported, so a laptop moving between docks, or flapping between two ports, does not alert each time. Not for UniCLI's own devices or mesh links |
+| `config-drift` | a device's running configuration no longer matches UniCLI's: someone changed it on the device itself (see Configuration drift). Checked every `--interval` minutes (default 60); with `--fix on` UniCLI sends its own configuration again right away |
 
 New hosts are found by the client history snapshot, so an alert comes
 within about two minutes (in service mode).
@@ -781,6 +784,8 @@ within about two minutes (in service mode).
 unicli alerts enable new-host [--no-random] [--network 20]
 unicli alerts enable rogue-dhcp [--interval 15]     # and dhcp-down
 unicli alerts disable device-offline
+unicli alerts enable host-moved --wifi on --settle 30
+unicli alerts enable config-drift --interval 30 --fix on
 unicli alerts rules                      # rules, notifiers, open count
 unicli alerts                            # open alerts (--all: also acknowledged)
 unicli alerts ack 3 4 | all | --mac 02:00:00:00:fa:01
@@ -806,6 +811,62 @@ event. Alerts are kept for `history_retention_days`.
 In the TUI the top bar shows `! N alerts · A` on every tab while any are
 open: `A` (from any tab) lists them, `x` acknowledges the selected one,
 `X` all of them, and `!` goes back to the event log.
+
+#### Configuration drift
+
+UniCLI knows the configuration it sent; drift is a device that runs
+something else because it was changed on the device itself (its web page,
+SSH, a factory reset of one setting). `unicli drift` reads each device's
+running configuration back and compares:
+
+| Devices | What is compared |
+|---|---|
+| UniFi switches and access points | the running `/tmp/system.cfg` (over SSH) with the one UniCLI renders, key by key; secrets (passwords, keys, PSKs) are never shown, only that they changed |
+| RTLPlayground, Easy Smart | the polled VLANs, port membership, PVIDs, LAGs, mirroring and other settings UniCLI sets, with UniCLI's plan |
+| OPNsense, Omada EAP | the site networks' state on the device (VLAN interfaces, addresses, DHCP ranges, firewall rules; SSIDs, security, VLANs) |
+
+```sh
+unicli drift                     # every adopted device (or: unicli drift DEVICE)
+unicli drift --last              # what the last check found, asking no device
+unicli drift DEVICE --fix        # send UniCLI's configuration again (= unicli config provision)
+```
+
+A device still applying UniCLI's own change is not checked ("applying"),
+nor is an offline one. To keep a change made on the device, make it in
+UniCLI too; otherwise UniCLI puts its own back at the next provisioning.
+The service checks every hour (the `config-drift` alert rule; `--fix on`
+re-sends automatically); one alert per new difference. In the TUI: Device
+tab, "Check for drift". `unicli drift` exits with 3 when a device drifted.
+
+#### Metrics (Prometheus)
+
+```sh
+unicli metrics                                   # the metrics, once (service or on-demand)
+unicli metrics config --listen 127.0.0.1:9131    # the service serves http://127.0.0.1:9131/metrics
+unicli metrics config --token "$(openssl rand -hex 16)"   # then require Authorization: Bearer TOKEN
+unicli metrics config --listen off               # stop (the default)
+```
+
+Off by default; only root may turn it on (it opens a network port).
+`:9131` listens on every address: use a token then. The metrics: per
+device `unicli_device_up`, `_uptime_seconds`, `_cpu_percent`,
+`_memory_percent`, `_temperature_celsius`, `_poe_used_watts`, `_in_sync`,
+`_firmware_update_available`, `_config_drift` (labels device, mac, model,
+role); per port `unicli_port_up`, `_speed_mbps`, `_poe_watts` and the
+counters `_{rx,tx}_{bytes,packets,errors,dropped}_total` (labels device,
+port, name); `unicli_ap_clients` (device, band), `unicli_network_hosts_online`
+(network, vlan), `unicli_alerts_open` (kind),
+`unicli_backup_last_timestamp_seconds`, `unicli_backup_last_ok` and
+`unicli_info`. No client MACs, addresses or host names are exported.
+A Prometheus job:
+
+```yaml
+scrape_configs:
+  - job_name: unicli
+    scrape_interval: 30s
+    authorization: {credentials: TOKEN}     # when a token is set
+    static_configs: [{targets: ["127.0.0.1:9131"]}]
+```
 
 #### Firmware updates
 

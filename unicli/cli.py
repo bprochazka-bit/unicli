@@ -1936,6 +1936,12 @@ def cmd_alerts(app: App):
                             else "every network")
             if k in ("rogue-dhcp", "dhcp-down"):
                 opts.append(f"every {v.get('interval') or 15} min")
+            if k == "host-moved":
+                opts.append(", ".join(x for x in ("network", "wired", "wifi") if v.get(x)) or "nothing")
+                opts.append(f"settle {v.get('settle', 60)} min")
+            if k == "config-drift":
+                opts.append(f"every {v.get('interval') or 60} min")
+                opts.append("re-sends UniCLI's configuration" if v.get("fix") else "alert only")
             rows.append([k, "on" if v.get("enabled") else "off", "; ".join(opts) or "-", r["kinds"][k]])
         table(rows, ["RULE", "STATE", "OPTIONS", "ALERTS WHEN"])
         print()
@@ -1946,7 +1952,7 @@ def cmd_alerts(app: App):
         print(f"\n{r['open']} open alert(s)")
     elif act in ("enable", "disable"):
         if len(rest) != 1:
-            sys.exit(f"usage: unicli alerts {act} new-host|device-offline|rogue-dhcp|dhcp-down")
+            sys.exit(f"usage: unicli alerts {act} RULE   (rules: unicli alerts rules)")
         kw = {"kind": rest[0], "enabled": act == "enable"}
         if a.no_random:
             kw["random"] = False
@@ -1956,6 +1962,11 @@ def cmd_alerts(app: App):
             kw["nets"] = [] if a.network == ["all"] else a.network
         if a.interval is not None:
             kw["interval"] = a.interval
+        for opt in ("wired", "wifi", "network_moves", "fix"):
+            if getattr(a, opt) is not None:
+                kw["network" if opt == "network_moves" else opt] = getattr(a, opt)
+        if a.settle is not None:
+            kw["settle"] = a.settle
         r = app.be.call("alert_rule", **kw)
         if not app.out(r):
             print(f"{r['kind']}: {'on' if r['enabled'] else 'off'}")
@@ -2136,6 +2147,74 @@ def cmd_firmware(app: App):
         for d in ups:
             print(f"  unicli upgrade {shlex.quote(d['name'])} --url {d['url']}"
                   + (f" --sha256 {d['sha256']}" if d.get("sha256") else ""))
+
+
+DRIFT_TEXT = {"ok": "matches", "drift": "CHANGED", "provisioning": "applying UniCLI's change",
+              "offline": "offline", "unsupported": "cannot tell", "unknown": "could not read"}
+
+
+def cmd_drift(app: App):
+    """unicli drift [DEVICE] [--fix] [--last]"""
+    a = app.a
+    if a.last:
+        r = app.be.call("drift_status")
+        if app.out(r):
+            return
+        if not r["time"]:
+            print("no drift check yet: unicli drift")
+            return
+        print(f"last check {time.strftime('%Y-%m-%d %H:%M', time.localtime(r['time']))}")
+        names = {d["mac"]: d["name"] for d in app.be.call("devices")}
+        for mac, e in sorted(r["devices"].items(), key=lambda kv: (names.get(kv[0]) or kv[0]).lower()):
+            print(f"  {names.get(mac) or mac}: " + ("matches" if not e.get("items") else
+                                                    f"CHANGED since {time.strftime('%Y-%m-%d %H:%M', time.localtime(e['since']))}"
+                                                    if e.get("since") else "CHANGED"))
+            for i in e.get("items") or []:
+                print(f"      {i}")
+        return
+    app.note("reading the running configuration back from the devices...")
+    r = app.be.call("drift", device=a.device, fix=a.fix)
+    if app.out(r):
+        return
+    table([[d["name"], DRIFT_TEXT.get(d["status"], d["status"]) + (" (UniCLI's configuration sent again)"
+                                                                   if d.get("fixed") else ""),
+            d["items"][0] if d["items"] else (d["error"] or "")] for d in r["devices"]],
+          ["DEVICE", "CONFIGURATION", "DIFFERENCE"])
+    for d in r["devices"]:
+        if len(d["items"]) > 1:
+            print(f"\n{d['name']}:")
+            for i in d["items"]:
+                print(f"  {i}")
+    drifted = [d for d in r["devices"] if d["status"] == "drift" and not d.get("fixed")]
+    if drifted:
+        app.rc = EXIT_UNCONFIRMED
+        print("\nto put UniCLI's configuration back: unicli drift DEVICE --fix   (or unicli config provision DEVICE)"
+              "\nto keep the device's change, make it in UniCLI too (unicli config / port / vlan ...)")
+
+
+def cmd_metrics(app: App):
+    """unicli metrics [config [--listen ADDR:PORT|off] [--token T|--no-token]]"""
+    a = app.a
+    if a.action == "config":
+        kw = {}
+        if a.listen is not None:
+            kw["listen"] = "" if a.listen in ("off", "") else a.listen
+        if a.token is not None:
+            kw["token"] = a.token
+        if a.no_token:
+            kw["token"] = ""
+        r = app.be.call("metrics_config", **kw)
+        if app.out(r):
+            return
+        if not r["listen"]:
+            print("metrics listener: off   (turn on: unicli metrics config --listen 127.0.0.1:9131)")
+        else:
+            print(f"metrics listener: http://{r['listen']}/metrics"
+                  + (" (bearer token required)" if r["token"] else " (no token)")
+                  + ("" if r["running"] else ("   NOT RUNNING: see journalctl -u unicli" if r["service"]
+                                              else "   (served by the service)")))
+        return
+    sys.stdout.write(app.be.call("metrics"))
 
 
 def cmd_ssh_creds(app: App):
@@ -2422,8 +2501,7 @@ def build_parser() -> argparse.ArgumentParser:
             dev=False)
     p.add_argument("action", nargs="?", default="list",
                    choices=("list", "ack", "rules", "enable", "disable", "notify", "test"))
-    p.add_argument("rest", nargs="*", help="ack: IDs or all; enable/disable: a rule (new-host, device-offline, "
-                   "rogue-dhcp, dhcp-down); "
+    p.add_argument("rest", nargs="*", help="ack: IDs or all; enable/disable: a rule (see unicli alerts rules); "
                    "notify: add webhook URL | add command PATH | remove N")
     p.add_argument("--all", action="store_true", help="list: also acknowledged alerts")
     p.add_argument("-n", "--limit", type=int, default=100)
@@ -2432,10 +2510,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--random", action="store_true", help="enable new-host: include random MACs again")
     p.add_argument("--network", action="append", metavar="VLAN|untagged|all",
                    help="enable new-host: only on this site network (repeat; 'all' clears)")
-    p.add_argument("--interval", type=int, metavar="MIN", help="enable rogue-dhcp / dhcp-down: minutes between "
-                   "DHCP checks (5-1440, default 15)")
+    p.add_argument("--interval", type=int, metavar="MIN", help="enable rogue-dhcp / dhcp-down / config-drift: "
+                   "minutes between checks (5-1440; default 15, drift 60)")
+    for opt, what in (("wired", "a wired host moving to another switch port"),
+                      ("wifi", "a Wi-Fi host roaming to another access point"),
+                      ("network-change", "a host changing network (VLAN)")):
+        p.add_argument(f"--{opt}", dest="network_moves" if opt == "network-change" else opt,
+                       type=parse_bool, metavar="on|off", help=f"enable host-moved: alert on {what}")
+    p.add_argument("--settle", type=int, metavar="MIN",
+                   help="enable host-moved: minutes a host must have been at its old place (default 60)")
+    p.add_argument("--fix", type=parse_bool, metavar="on|off",
+                   help="enable config-drift: re-send UniCLI's configuration when a device drifts (default off)")
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
                    "instead of JSON")
+    p = add("metrics", cmd_metrics, "metrics in the Prometheus format: print them, or serve them (config)",
+            dev=False)
+    p.add_argument("action", nargs="?", default="show", choices=("show", "config"))
+    p.add_argument("--listen", metavar="ADDR:PORT|off",
+                   help="config: serve /metrics there (e.g. 127.0.0.1:9131, or :9131 for all addresses); off stops it")
+    p.add_argument("--token", help="config: require 'Authorization: Bearer TOKEN' (16+ characters)")
+    p.add_argument("--no-token", action="store_true", help="config: no token")
+    p = add("drift", cmd_drift, "has a device's configuration been changed on the device itself?", dev=False)
+    p.add_argument("device", nargs="?", help="only this device")
+    p.add_argument("--fix", action="store_true", help="send UniCLI's configuration again to drifted devices")
+    p.add_argument("--last", action="store_true", help="show the last check (scheduled or not); asks no device")
     p = add("rename", cmd_rename, "rename a device (UniFi and RTLPlayground also take it as their hostname)")
     p.add_argument("name", nargs="+", help="the new name (spaces allowed)")
     p = add("firmware", cmd_firmware, "is newer firmware out? (looks it up online; installs nothing)", dev=False)

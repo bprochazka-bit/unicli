@@ -245,6 +245,13 @@ class Driver:
         source for this kind of device."""
         return None
 
+    def drift(self, dev: dict) -> list[str] | None:
+        """What the device runs that differs from UniCLI's configuration of
+        it, read back from the device (someone changed it there): [] when
+        nothing differs, None when this driver cannot tell. Only asked for a
+        device that is in sync (UniCLI's last configuration was applied)."""
+        return None
+
     def backup(self, dev: dict) -> list[tuple[str, bytes]]:
         """Files of the device's own configuration for a backup:
         [(file name, content)].  UniCLI's configuration of the device is

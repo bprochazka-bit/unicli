@@ -42,6 +42,35 @@ def _full(payload: dict) -> bool:
 
 # Written by ubntconf on a full provision: read by wevent.
 PEER_INFO = "/var/run/ubnt_protocol.info"
+_SECRET = re.compile(r"passw|psk|secret|key|hash|crypt|pin", re.I)
+
+
+def cfg_diff(want: str, have: str, limit: int = 30) -> list[str]:
+    """Key by key differences between two system.cfg texts (secrets masked)."""
+    def parse(t):
+        out = {}
+        for line in t.splitlines():
+            k, sep, v = line.partition("=")
+            if sep and k.strip():
+                out[k.strip()] = v
+        return out
+    w, h = parse(want), parse(have)
+    out = []
+    for k in sorted(set(w) | set(h)):
+        if w.get(k) == h.get(k):
+            continue
+        hide = bool(_SECRET.search(k))
+        def show(v):
+            return "(absent)" if v is None else ("(hidden)" if hide else repr(v))
+        if k not in h:
+            out.append(f"{k} missing (UniCLI sets {show(w[k])})")
+        elif k not in w:
+            out.append(f"{k} added on the device: {show(h[k])}")
+        else:
+            out.append(f"{k} = {show(h[k])} (UniCLI sets {show(w[k])})" if not hide else f"{k} changed")
+    if len(out) > limit:
+        out = out[:limit] + [f"... and {len(out) - limit} more"]
+    return out
 
 class UniFiDriver(Driver):
     name = "unifi"
@@ -881,6 +910,22 @@ class UniFiDriver(Driver):
                 if not retry:
                     self.store.event(mac, "provision_held", msg)
                 log.warning("%s: %s", mac, msg)
+
+    def drift(self, dev: dict) -> list[str] | None:
+        """The running /tmp/system.cfg (over SSH) against the one UniCLI
+        renders: _verify found them identical when it was applied."""
+        try:
+            want = self.render(dev)[0]
+        except (APIError, ConfigError):
+            return None
+        for u, p in self.ssh_candidates(dev):
+            try:
+                with DeviceSSH(dev["ip"], u, p, timeout=8) as s:
+                    _, have = s.run("cat /tmp/system.cfg")
+                return cfg_diff(want, have)
+            except SSHError:
+                continue
+        raise APIError("device SSH unavailable")
 
     def _verify(self, mac: str, version: str, sys_cfg: str) -> None:
         want = hashlib.md5(sys_cfg.encode()).hexdigest()

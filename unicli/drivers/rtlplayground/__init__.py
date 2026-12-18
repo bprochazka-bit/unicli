@@ -688,6 +688,12 @@ class RTLPlaygroundDriver(PushDriver):
     # ------------------------------------------------------------------
     # applying
     # ------------------------------------------------------------------
+    def drift(self, dev: dict) -> list[str] | None:
+        raw = self.raw(dev)          # polled every 30 s
+        if not raw:
+            return None
+        return self._differences(raw, self.plan(self.ctl.cfg(dev), raw))
+
     def _differences(self, raw: dict, plan: dict) -> list[str]:
         return [d for d, _ in self._changes(raw, plan)]
 

@@ -35,13 +35,20 @@ ALERT_KINDS = {
     "dhcp-down": "the DHCP server a site network should have stops answering (same check)",
     "backup-failed": "a configuration backup (scheduled or unicli backup now) could not save everything",
     "firmware-available": "newer firmware is out for a device (checked daily while this rule is on)",
+    "host-moved": "a known host changes network (VLAN), or a wired host moves to another switch port; "
+                  "options: wifi (access point roaming, off), wired, network, settle (minutes at the old "
+                  "place before a move counts, 60)",
+    "config-drift": "a device's running configuration no longer matches UniCLI's (changed on the device "
+                    "itself); checked every 'interval' minutes (60); with fix on UniCLI re-sends its own",
 }
 DEFAULT_RULES = {"new-host": {"enabled": False, "random": True, "networks": None},
                  "device-offline": {"enabled": True},    # UniCLI's own devices only, not clients
                  "rogue-dhcp": {"enabled": False, "interval": 15},
                  "dhcp-down": {"enabled": False, "interval": 15},
                  "backup-failed": {"enabled": True},
-                 "firmware-available": {"enabled": True}}    # a daily lookup online (unicli/firmware.py)
+                 "firmware-available": {"enabled": True},
+                 "host-moved": {"enabled": True, "wired": True, "wifi": False, "network": True, "settle": 60},
+                 "config-drift": {"enabled": True, "interval": 60, "fix": False}}    # a daily lookup online (unicli/firmware.py)
 DHCP_KINDS = ("rogue-dhcp", "dhcp-down")
 NOTIFY_TYPES = ("webhook", "command")
 

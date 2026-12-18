@@ -407,6 +407,13 @@ class OmadaEAPDriver(PushDriver):
     # ------------------------------------------------------------------
     # commands and status
     # ------------------------------------------------------------------
+    def drift(self, dev: dict) -> list[str] | None:
+        from ...networks import label
+        nets = self.ctl.networks()
+        return [f"{label(vid)}: {detail}" for vid, (st, detail) in sorted(self.network_state(dev, nets).items(),
+                                                                          key=lambda kv: int(kv[0]))
+                if st not in ("ok", "n/a")]
+
     def network_state(self, dev: dict, nets: dict) -> dict[str, tuple[str, str]]:
         skip = {vid: ("n/a", "this access point does not serve this network (unicli serve)")
                 for vid in nets if not self.serves(dev, vid)}
