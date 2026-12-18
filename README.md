@@ -120,6 +120,7 @@ unicli config provision usw           # force a re-push
 
 unicli locate usw [--off] | reboot usw | power-cycle usw 2 | clear-counters usw [port]
 unicli upgrade usw --file US.rtl838x.bin   # served by the controller, or --url
+unicli upgrade ap1 ap2 ap3 --url URL --sha256 SUM   # several devices, one download (see Firmware updates)
 unicli forget usw                     # factory-resets the device and removes it
 
 unicli tui [usw]                      # full-screen view and editor (see below)
@@ -828,6 +829,28 @@ command that installs it. It installs nothing itself. Where it looks:
 | OPNsense | the router's own update status (System > Firmware); the router checks its mirror itself, on its schedule or with its Check button, and UniCLI only reads the answer |
 | Omada, Easy Smart | none: TP-Link publishes no machine-readable list; see TP-Link's support page for the model |
 | RTLPlayground | none: a local build |
+
+**Who downloads the image.** With `--url`, by default the controller
+downloads the image once, checks its SHA-256 (when given), keeps it and
+serves it to the devices from its own HTTP server. The same file goes to
+any number of devices, so ten identical access points cost one download
+upstream, and devices without internet access (a lab network) can still
+be upgraded from a vendor URL. Only the controller needs internet access.
+
+```sh
+unicli upgrade ap1 ap2 ap3 --url URL --sha256 SUM   # one download, then all three
+unicli upgrade ap1 --url URL --fetch device         # this time the device downloads it itself
+unicli firmware config                     # who downloads (controller|device), images kept
+unicli firmware config --fetch device      # devices download URLs themselves (the old behaviour)
+unicli firmware config --keep 10           # downloaded images kept (default 5, least recently used go first)
+unicli firmware cache                      # the downloaded images: size, when, from where
+```
+
+Images are reused by SHA-256 (or, without one, by URL). Concurrent
+upgrades of the same image wait for one download. With several devices
+`unicli upgrade` queues them all at once, so they flash at the same time;
+upgrade in batches if they must not all be down together. The TUI's
+upgrade form has the same "downloaded by" choice, preset from this setting.
 
 UniCLI looks things up online only when you run `unicli firmware check`
 or the `firmware-available` rule is on (it is by default: `unicli alerts

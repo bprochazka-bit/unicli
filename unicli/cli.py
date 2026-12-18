@@ -1484,19 +1484,41 @@ def _simple(method, label):
 
 
 def cmd_upgrade(app: App):
+    """unicli upgrade DEVICE [DEVICE...] --url URL | --file FILE: with several
+    devices they all get the same image; a URL is downloaded once (by the
+    controller, unless --fetch device)."""
     if bool(app.a.url) == bool(app.a.file):
         raise APIError("give exactly one of --url or --file")
     f = os.path.abspath(app.a.file) if app.a.file else None
-    before = app.be.call("device", device=app.a.device)
+    refs = [app.a.device, *(app.a.more or [])]
+    devs = [app.be.call("device", device=r) for r in refs]
+    if len({d["mac"] for d in devs}) != len(devs):
+        raise APIError("a device is named twice")
+    fetch = app.a.fetch or (app.be.call("firmware_config")["fetch"] if app.a.url else None)
+    if app.a.url and fetch == "controller":
+        app.note("upgrade: the controller fetches the image (once for all devices)...")
+        e = app.be.call("firmware_fetch", url=app.a.url, sha256=app.a.sha256)
+        app.note(f"upgrade: {'already downloaded' if e['cached'] else 'downloaded'} {e['name']} "
+                 f"({e['size'] / 1048576:.1f} MB, sha256 {e['sha256'][:16]}...)")
     start = time.time()
-    r = app.be.call("upgrade", device=app.a.device, url=app.a.url, file=f, sha256=app.a.sha256)
-    app.note("the device downloads and flashes the firmware, then reboots (several minutes)")
+    queued = []
+    for d in devs:
+        r = app.be.call("upgrade", device=d["mac"], url=app.a.url, file=f, sha256=app.a.sha256, fetch=fetch)
+        queued.append((d, r))
+    app.note("the device downloads and flashes the firmware, then reboots (several minutes)" if len(devs) == 1
+             else f"{len(devs)} devices download and flash the firmware, then reboot (several minutes)")
     timeout = max(app.a.timeout, 600)
-    res = app.deliver(r["mac"], "upgrade", timeout, done="the device has the image")
-    if res == "done":
-        res = _upgrade_settle(app, r["mac"], before.get("version"), start, start + timeout)
+    results = {}
+    for d, r in queued:
+        if len(devs) > 1:
+            app.note(f"upgrade: {d['name'] or d['mac']}")
+        res = app.deliver(r["mac"], "upgrade", max(30, start + timeout - time.time()), done="the device has the image")
+        if res == "done":
+            res = _upgrade_settle(app, r["mac"], d.get("version"), start, start + timeout)
+        results[r["mac"]] = {**r, "result": res}
     if app.a.json:
-        print(json.dumps({**r, "result": res}, indent=2, default=str))
+        out = next(iter(results.values())) if len(results) == 1 else list(results.values())
+        print(json.dumps(out, indent=2, default=str))
 
 
 def _upgrade_settle(app: App, mac: str, old: str | None, start: float, end: float) -> str:
@@ -2075,6 +2097,24 @@ def cmd_rename(app: App):
 def cmd_firmware(app: App):
     """unicli firmware [check] [DEVICE]"""
     a = app.a
+    if a.action in ("config", "cache"):
+        if a.action == "config" and (a.fetch or a.keep is not None):
+            r = app.be.call("firmware_config", fetch=a.fetch, keep=a.keep)
+        else:
+            r = app.be.call("firmware_config")
+        if app.out(r if a.action == "config" else r["cache"]):
+            return
+        if a.action == "config":
+            print(f"fetch  {r['fetch']}   ({'the controller downloads an upgrade URL once and serves it' if r['fetch'] == 'controller' else 'each device downloads the URL itself'})")
+            print(f"keep   {r['keep']} downloaded images")
+        if not r["cache"]:
+            print("no downloaded images")
+            return
+        table([[e["name"], f"{e['size'] / 1048576:.1f} MB",
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(e["at"])),
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(e["used"])), e["url"]]
+               for e in r["cache"]], ["IMAGE", "SIZE", "DOWNLOADED", "LAST USED", "FROM"])
+        return
     if a.action == "check" or a.device:
         app.note("looking up firmware...")
         r = app.be.call("firmware_check", device=a.device, fresh=True)
@@ -2208,10 +2248,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("port", type=int, help="port number")
     p = add("clear-counters", _simple("clear_counters", "clear-counters"), "reset port counters")
     p.add_argument("port", type=int, nargs="?", help="port number (default: all ports)")
-    p = add("upgrade", cmd_upgrade, "upgrade firmware")
-    p.add_argument("--url", help="firmware URL the device can download")
+    p = add("upgrade", cmd_upgrade, "upgrade firmware (one or several devices, same image)")
+    p.add_argument("more", nargs="*", metavar="DEVICE", help="more devices to get the same image")
+    p.add_argument("--url", help="firmware URL (downloaded once by the controller, or by each device: --fetch)")
     p.add_argument("--file", help="local firmware file; served by the controller")
-    p.add_argument("--sha256", help="expected SHA-256 (checked here for --file, by the device for --url)")
+    p.add_argument("--sha256", help="expected SHA-256 (checked by the controller, and by the device)")
+    p.add_argument("--fetch", choices=("controller", "device"),
+                   help="who downloads --url (default: unicli firmware config; initially controller)")
 
     p = add("port", cmd_port, "change port settings")
     p.add_argument("port", type=int, help="port number")
@@ -2396,9 +2439,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("rename", cmd_rename, "rename a device (UniFi and RTLPlayground also take it as their hostname)")
     p.add_argument("name", nargs="+", help="the new name (spaces allowed)")
     p = add("firmware", cmd_firmware, "is newer firmware out? (looks it up online; installs nothing)", dev=False)
-    p.add_argument("action", nargs="?", default="show", choices=("show", "check"),
-                   help="show: the last check; check: look it up now")
+    p.add_argument("action", nargs="?", default="show", choices=("show", "check", "config", "cache"),
+                   help="show: the last check; check: look it up now; config: who downloads firmware URLs; "
+                        "cache: the images the controller downloaded")
     p.add_argument("device", nargs="?", help="check: only this device")
+    p.add_argument("--fetch", choices=("controller", "device"),
+                   help="config: the controller downloads an upgrade URL once and serves it to the devices "
+                        "(default), or each device downloads it itself")
+    p.add_argument("--keep", type=int, help="config: downloaded images kept (default 5)")
     p = add("backup", cmd_backup, "configuration backups: now, on a schedule, list, show, restore", dev=False)
     p.add_argument("action", nargs="?", default="list", choices=("list", "now", "show", "restore", "config"))
     p.add_argument("rest", nargs="*", help="now: devices (default: as configured); show: BACKUP (default latest); "

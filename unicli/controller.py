@@ -120,6 +120,7 @@ class Controller:
         self.started = time.time()
         self._online: dict[str, bool] = {}
         self._expect_down: dict[str, float] = {}   # mac -> until: restarts UniCLI started
+        self._fw_locks: dict[str, threading.Lock] = {}   # one download per image at a time
         self.site: sitekey.SiteKey | None = (sitekey.SiteKey.load(settings.site_key_file)
                                              if settings.site_key_file else None)
         self.drivers: dict[str, Driver] = {}
@@ -2966,15 +2967,109 @@ class Controller:
     def api_clear_counters(self, device: str, port: int | None = None) -> dict:
         return self._queue(device, "clear_counters", port=None if port is None else int(port))
 
+    # -- firmware images downloaded by the controller ----------------------
+    def api_firmware_config(self, fetch: str | None = None, keep: int | None = None) -> dict:
+        """Who downloads a firmware URL: the controller (once, then it serves
+        the image to every device; default) or each device itself; and how
+        many downloaded images to keep."""
+        c = firmware.fetch_config(self.store.get_setting("firmware_fetch"))
+        changes = {k: v for k, v in (("fetch", fetch), ("keep", keep)) if v is not None}
+        if changes:
+            try:
+                c = firmware.check_fetch_config({**c, **changes})
+            except firmware.FirmwareError as e:
+                raise APIError(str(e)) from None
+            self.store.set_setting("firmware_fetch", c)
+            self.store.event(None, "firmware", "firmware download settings: "
+                             + ", ".join(f"{k}={v}" for k, v in changes.items()))
+            self._fw_prune(c["keep"])
+        return {**c, "cache": self.api_firmware_cache()}
+
+    def api_firmware_cache(self) -> list[dict]:
+        """The images the controller downloaded, newest use first."""
+        idx = self.store.get_setting("firmware_cache") or {}
+        out = []
+        for name, e in idx.items():
+            if os.path.isfile(os.path.join(self.s.firmware_dir, name)):
+                out.append({"name": name, **e})
+        return sorted(out, key=lambda e: -e.get("used", 0))
+
+    def _fw_prune(self, keep: int) -> None:
+        with self.lock:
+            idx = self.store.get_setting("firmware_cache") or {}
+            order = sorted(idx, key=lambda n: -idx[n].get("used", 0))
+            for name in order[keep:]:
+                try:
+                    os.unlink(os.path.join(self.s.firmware_dir, name))
+                except FileNotFoundError:
+                    pass
+                idx.pop(name)
+            for name in [n for n in idx if not os.path.isfile(os.path.join(self.s.firmware_dir, n))]:
+                idx.pop(name)
+            self.store.set_setting("firmware_cache", idx)
+
+    def api_firmware_fetch(self, url: str, sha256: str | None = None) -> dict:
+        """Download a firmware image into the controller's cache, or reuse
+        the copy already there (same SHA-256, or the same URL when no
+        SHA-256 is given). Several upgrades of the same image wait for one
+        download. Returns the cache entry plus "cached": reused or not."""
+        sha256 = (sha256 or "").strip().lower() or None
+        if sha256 and not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise APIError("the SHA-256 is 64 hex digits")
+        with self.lock:
+            lk = self._fw_locks.setdefault(sha256 or url, threading.Lock())
+        with lk:
+            for e in self.api_firmware_cache():
+                if (e["sha256"] == sha256) if sha256 else (e["url"] == url):
+                    if os.path.getsize(os.path.join(self.s.firmware_dir, e["name"])) == e["size"]:
+                        self._fw_touch(e["name"])
+                        return {**e, "cached": True}
+            try:
+                r = firmware.download(url, self.s.firmware_dir, sha256)
+            except firmware.FirmwareError as e:
+                raise APIError(str(e)) from None
+            now = time.time()
+            with self.lock:
+                idx = self.store.get_setting("firmware_cache") or {}
+                idx[r["name"]] = {"url": url, "sha256": r["sha256"], "md5": r["md5"], "size": r["size"],
+                                  "at": now, "used": now}
+                self.store.set_setting("firmware_cache", idx)
+            self.store.event(None, "firmware", f"downloaded {url} ({r['size'] >> 20} MB, sha256 {r['sha256'][:12]}...)")
+            self._fw_prune(firmware.fetch_config(self.store.get_setting("firmware_fetch"))["keep"])
+            return {**idx[r["name"]], "name": r["name"], "cached": False}
+
+    def _fw_touch(self, name: str) -> None:
+        with self.lock:
+            idx = self.store.get_setting("firmware_cache") or {}
+            if name in idx:
+                idx[name]["used"] = time.time()
+                self.store.set_setting("firmware_cache", idx)
+
     def api_upgrade(self, device: str, url: str | None = None, file: str | None = None,
-                    sha256: str | None = None) -> dict:
+                    sha256: str | None = None, fetch: str | None = None) -> dict:
         """Firmware upgrade. A local file is served by the controller's HTTP
-        server; the device verifies the checksums after downloading."""
+        server; so is a URL the controller downloads (fetch "controller", the
+        default setting: one download for any number of devices). With fetch
+        "device" the device downloads the URL itself. The device verifies the
+        checksums after downloading."""
         d = self.resolve(device)
         drv = self.driver_for(d)
         if "upgrade" not in drv.caps(d):
             raise APIError(f"{drv.title} devices do not support upgrade")
+        if fetch not in (None, "controller", "device"):
+            raise APIError("fetch is controller or device")
+        fetch = fetch or firmware.fetch_config(self.store.get_setting("firmware_fetch"))["fetch"]
         args: dict = {}
+        res: dict = {}
+        if url and not file and fetch == "controller":
+            e = self.api_firmware_fetch(url, sha256)
+            args.update(md5sum=e["md5"], sha256sum=e["sha256"])
+            res = {"fetched": "cached" if e["cached"] else "downloaded", "image": e["name"], "source": url}
+            self.store.event(d["mac"], "upgrade", f"firmware upgrade requested: {url} "
+                             f"(served by the controller as {e['name']})")
+            url = f"http://{self.s.resolved_inform_host()}:{self.s.inform_port}/firmware/{e['name']}"
+            self.expect_down(d["mac"], "upgrade")
+            return {**self._queue(device, "upgrade", url=url, **args), **res}
         if file:
             os.makedirs(self.s.firmware_dir, exist_ok=True)
             name = os.path.basename(file)

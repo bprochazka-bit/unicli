@@ -6,6 +6,7 @@ import re
 import unittest
 import unittest.mock
 from types import SimpleNamespace
+import threading
 import time
 
 from unicli import devcfg
@@ -656,6 +657,10 @@ class UpgradeWaitTest(unittest.TestCase):
                 return {"mac": UpgradeWaitTest.MAC, "version": v, "online": True}
             if method == "upgrade":
                 return {"mac": UpgradeWaitTest.MAC}
+            if method == "firmware_config":
+                return {"fetch": "controller", "keep": 5, "cache": []}
+            if method == "firmware_fetch":
+                return {"name": "0123456789abcdef-fw.bin", "size": 1 << 20, "sha256": "ab" * 32, "cached": False}
             if method == "wait":
                 return {"ok": True, "status": "in sync"}
             if method == "events":
@@ -680,6 +685,46 @@ class UpgradeWaitTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("now running 1.1", out)
         self.assertNotIn("upgrade: done\n", out.replace("now running", ""))
+
+    def test_several_devices_one_fetch(self):
+        import io
+        from contextlib import redirect_stderr
+        from unicli import cli
+        calls = []
+
+        class Be:
+            mode = "service"
+            ver: dict = {}
+
+            def call(self, method, **kw):
+                calls.append((method, kw))
+                if method == "device":
+                    mac = {"ap1": "02:00:00:00:fa:01", "ap2": "02:00:00:00:fa:02"}.get(kw["device"], kw["device"])
+                    n = Be.ver[mac] = Be.ver.get(mac, 0) + 1
+                    return {"mac": mac, "name": kw["device"], "version": "1.0" if n < 3 else "1.1", "online": True}
+                if method == "firmware_config":
+                    return {"fetch": "controller"}
+                if method == "firmware_fetch":
+                    return {"name": "x-fw.bin", "size": 1 << 20, "sha256": "ab" * 32, "cached": False}
+                if method == "upgrade":
+                    return {"mac": kw["device"]}
+                if method == "wait":
+                    return {"ok": True, "status": "in sync"}
+                if method == "events":
+                    return []
+                raise AssertionError(method)
+        a = cli.build_parser().parse_args(["upgrade", "ap1", "ap2", "--url", "http://x/fw.bin"])
+        app = cli.App(a, Be(), None)
+        with redirect_stderr(io.StringIO()):
+            cli.cmd_upgrade(app)
+        self.assertEqual(app.rc, 0)
+        self.assertEqual([m for m, _ in calls].count("firmware_fetch"), 1)
+        ups = [kw for m, kw in calls if m == "upgrade"]
+        self.assertEqual([u["device"] for u in ups], ["02:00:00:00:fa:01", "02:00:00:00:fa:02"])
+        self.assertTrue(all(u["fetch"] == "controller" for u in ups))
+        with self.assertRaises(SystemExit):
+            with redirect_stderr(io.StringIO()):
+                cli.build_parser().parse_args(["upgrade", "ap1", "--url", "u", "--fetch", "nobody"])
 
     def test_restart_without_new_version(self):
         rc, out = self.run_cli(self.Backend(["1.0"], restart_at=3))
@@ -2429,6 +2474,136 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(acks[-1], {"all": True})
         v.key("!")
         self.assertFalse(v.alerts_mode)
+
+
+class FirmwareFetchTest(unittest.TestCase):
+    """The controller downloads an upgrade URL once and serves it."""
+
+    def setUp(self):
+        import hashlib
+        import http.server
+        import tempfile
+        from unicli import controller
+        from unicli.settings import Settings
+        from unicli.store import Store
+        self.tmp = tempfile.mkdtemp()
+        self.ctl = controller.Controller(Settings(state_dir=self.tmp, inform_host="127.0.0.1"), Store(os.path.join(self.tmp, "s.db")))
+        for mac, name in (("aa:bb:cc:00:00:01", "ap1"), ("aa:bb:cc:00:00:02", "ap2")):
+            self.ctl.store.upsert_device(mac, name=name, model="UAP6MP", state="adopted", driver="unifi",
+                                         last_seen=time.time(), desired_cfg=json.dumps({"name": name}))
+        self.images = {"/fw/a.bin": b"A" * 300000, "/fw/b.bin": b"B" * 1000, "/fw/c%20d.bin": b"C" * 10}
+        self.sha = {k: hashlib.sha256(v).hexdigest() for k, v in self.images.items()}
+        self.hits: list = []
+        test = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                test.hits.append(self.path)
+                data = test.images.get(self.path)
+                if data is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                time.sleep(0.2)                               # long enough for concurrent callers to queue up
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        self.queued: list = []
+        self.ctl._queue = lambda device, action, **a: self.queued.append((device, action, a)) or {
+            "mac": self.ctl.resolve(device)["mac"]}
+
+    def tearDown(self):
+        self.srv.shutdown()
+
+    def test_config(self):
+        from unicli.errors import APIError
+        c = self.ctl.api_firmware_config()
+        self.assertEqual((c["fetch"], c["keep"], c["cache"]), ("controller", 5, []))
+        self.assertEqual(self.ctl.api_firmware_config(fetch="device", keep=3)["fetch"], "device")
+        self.assertEqual(self.ctl.api_firmware_config()["keep"], 3)
+        with self.assertRaises(APIError):
+            self.ctl.api_firmware_config(fetch="nobody")
+        with self.assertRaises(APIError):
+            self.ctl.api_firmware_config(keep=0)
+
+    def test_upgrade_two_devices_one_download(self):
+        url = self.base + "/fw/a.bin"
+        r1 = self.ctl.api_upgrade("ap1", url=url, sha256=self.sha["/fw/a.bin"].upper())
+        r2 = self.ctl.api_upgrade("ap2", url=url, sha256=self.sha["/fw/a.bin"])
+        self.assertEqual(self.hits, ["/fw/a.bin"])
+        self.assertEqual((r1["fetched"], r2["fetched"]), ("downloaded", "cached"))
+        name = r1["image"]
+        self.assertEqual(name, self.sha["/fw/a.bin"][:16] + "-a.bin")
+        for dev, action, a in self.queued:
+            self.assertEqual(action, "upgrade")
+            self.assertTrue(a["url"].endswith("/firmware/" + name))          # served by the controller
+            self.assertEqual(a["sha256sum"], self.sha["/fw/a.bin"])
+            self.assertTrue(a["md5sum"])
+        path = os.path.join(self.ctl.s.firmware_dir, name)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), self.images["/fw/a.bin"])
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+        # without a SHA-256 the same URL is reused too
+        self.ctl.api_upgrade("ap1", url=url)
+        self.assertEqual(len(self.hits), 1)
+        # the device fetches it itself when asked
+        self.ctl.api_upgrade("ap2", url=url, fetch="device")
+        self.assertEqual(self.queued[-1][2]["url"], url)
+        self.assertEqual(len(self.hits), 1)
+
+    def test_concurrent_fetches_download_once(self):
+        url = self.base + "/fw/a.bin"
+        out, errs = [], []
+
+        def go():
+            try:
+                out.append(self.ctl.api_firmware_fetch(url))
+            except Exception as e:  # noqa: BLE001
+                errs.append(e)
+        ts = [threading.Thread(target=go) for _ in range(6)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(10)
+        self.assertEqual(errs, [])
+        self.assertEqual(self.hits, ["/fw/a.bin"])
+        self.assertEqual(sorted(r["cached"] for r in out), [False] + [True] * 5)
+
+    def test_bad_downloads_leave_nothing(self):
+        from unicli.errors import APIError
+        with self.assertRaises(APIError) as e:
+            self.ctl.api_firmware_fetch(self.base + "/fw/b.bin", sha256="0" * 64)
+        self.assertIn("mismatch", str(e.exception))
+        with self.assertRaises(APIError):
+            self.ctl.api_firmware_fetch(self.base + "/fw/missing.bin")
+        with self.assertRaises(APIError):
+            self.ctl.api_firmware_fetch("ftp://example/x.bin")
+        with self.assertRaises(APIError):
+            self.ctl.api_firmware_fetch(self.base + "/fw/b.bin", sha256="xyz")
+        self.assertEqual(os.listdir(self.ctl.s.firmware_dir), [])
+        self.assertEqual(self.ctl.api_firmware_cache(), [])
+
+    def test_keep_prunes_least_recently_used(self):
+        self.ctl.api_firmware_config(keep=2)
+        a = self.ctl.api_firmware_fetch(self.base + "/fw/a.bin")
+        time.sleep(0.01)
+        b = self.ctl.api_firmware_fetch(self.base + "/fw/b.bin")
+        time.sleep(0.01)
+        self.ctl.api_firmware_fetch(self.base + "/fw/a.bin")                      # a used again
+        time.sleep(0.01)
+        c = self.ctl.api_firmware_fetch(self.base + "/fw/c%20d.bin")
+        names = [e["name"] for e in self.ctl.api_firmware_cache()]
+        self.assertEqual(names, [c["name"], a["name"]])                            # b went
+        self.assertTrue(c["name"].endswith("-c_20d.bin"))
+        self.assertEqual(sorted(os.listdir(self.ctl.s.firmware_dir)), sorted(names))
+        self.assertNotIn(b["name"], os.listdir(self.ctl.s.firmware_dir))
 
 
 class TuiApTest(unittest.TestCase):

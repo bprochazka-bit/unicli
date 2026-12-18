@@ -455,6 +455,10 @@ class SwitchView(ListView):
 
     def form_upgrade(self) -> None:
         d = self.m.device
+        try:
+            fetch = self.app.call("firmware_config")["fetch"]
+        except Exception:  # noqa: BLE001 - an older service: devices download URLs themselves
+            fetch = None
 
         def submit(v):
             src = v["source"].strip()
@@ -466,27 +470,35 @@ class SwitchView(ListView):
                 if not os.path.isfile(path):
                     return f"no such file: {path}"
                 params["file"] = os.path.abspath(path)
+                how = "The controller serves the file; the device"
             else:
                 if not src.startswith(("http://", "https://")):
                     return "URL must start with http:// or https://"
                 params["url"] = src
+                if fetch:
+                    params["fetch"] = v["fetch"]
+                how = ("The controller downloads the image (or reuses its copy) and serves it; the device"
+                       if v.get("fetch") == "controller" else "The device downloads the image,")
             self.app.overlay = Confirm("upgrade firmware", [
                 f"Flash {os.path.basename(src)} to {d.get('name')} (running {d.get('version')})?",
-                "The device downloads the image, verifies it, flashes it and reboots. "
-                "Expect several minutes without traffic."],
+                f"{how} verifies it, flashes it and reboots. Expect several minutes without traffic."],
                 lambda: self.app.command("upgrade", "upgrade", follow=False, **params), danger=True)
             return None
         fw = self.app.firmware.get(d["mac"], {})
         new = fw if fw.get("available") and fw.get("url") else {}
         self.app.overlay = Form("Upgrade firmware", [
             *([info(f"{new['latest']} is out (from the last firmware check): its download URL and SHA-256 are "
-                    "filled in. The device must reach the internet; otherwise download it here and pick the file.")]
+                    "filled in.")]
               if new else []),
             Field("kind", "source", "url" if new else "file", "choice",
-                  [("file", "local file (served by the controller)"), ("url", "URL the device can reach")]),
+                  [("file", "local file (served by the controller)"), ("url", "URL")]),
             Field("source", "path / URL", new.get("url") or ""),
+            *([Field("fetch", "downloaded by", fetch, "choice",
+                     [("controller", "the controller, once for all devices (it needs internet)"),
+                      ("device", "the device itself (it needs internet)")],
+                     visible=lambda v: v["kind"] == "url")] if fetch else []),
             Field("sha256", "SHA-256 (optional)", new.get("sha256") or "",
-                  help="checked before sending (file) or by the device (URL)"),
+                  help="checked by the controller (file, or a URL it downloads) and by the device"),
         ], submit, width=72, submit_label="next")
 
 
