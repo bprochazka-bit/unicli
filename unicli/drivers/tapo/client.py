@@ -22,6 +22,7 @@ import base64
 import hashlib
 import http.client
 import json
+import time
 import secrets
 import socket
 import ssl
@@ -232,7 +233,10 @@ class Tapo:
                 ("clock", "getClockStatus", {"system": {"name": "clock_status"}}),
                 ("connection", "getConnectionType", {"network": {"get_connection_type": []}}),
                 ("third_account", "getThirdAccount", {"user_management": {"name": ["third_account"]}}),
-                ("motion", "getDetectionConfig", {"motion_detection": {"name": ["motion_det"]}})]
+                ("motion", "getDetectionConfig", {"motion_detection": {"name": ["motion_det"]}}),
+                ("record_plan", "getRecordPlan", {"record_plan": {"name": ["chn1_channel"]}}),
+                ("sd", "getSdCardStatus", {"harddisk_manage": {"table": ["hd_info"]}}),
+                ("loop", "getCircularRecordingConfig", {"harddisk_manage": {"name": "harddisk"}})]
         res = self.multi([{"method": m, "params": p} for _, m, p in reqs])
         out: dict = {"errors": {}}
         for (key, m, _), r in zip(reqs, res):
@@ -241,6 +245,47 @@ class Tapo:
             else:
                 out["errors"][key] = r.get("error_code")
         return out
+
+    # -- SD card recordings ----------------------------------------------------------
+    def user_id(self, fresh: bool = False) -> int:
+        """The id the camera wants in recording searches (it expires: -71103/-71105)."""
+        if fresh or getattr(self, "_uid", None) is None:
+            self._uid = self.call("getUserID", {"system": {"get_user_id": "null"}}).get("user_id")
+        return self._uid
+
+    def _search(self, method: str, params: dict) -> dict:
+        key = next(iter(params))
+        for fresh in (False, True):
+            try:
+                return self.call(method, {"playback": {key: {**params[key], "id": self.user_id(fresh)}}})
+            except TapoError as e:
+                if fresh or not any(c in str(e) for c in ("-71103", "-71105")):
+                    raise
+        raise TapoError(method)   # not reached
+
+    def recording_days(self, start: str = "20000101", end: str | None = None) -> list[str]:
+        """Days (YYYYMMDD) with recordings on the SD card. The camera fails
+        (-71105) a search ending after 2037 (32-bit time): end a year ahead."""
+        end = end or time.strftime("%Y%m%d", time.gmtime(min(time.time() + 366 * 86400, 2145830400)))
+        r = self.call("searchDateWithVideo", {"playback": {"search_year_utility": {
+            "channel": [0], "start_date": start, "end_date": end}}})
+        return sorted(d["date"] for x in (r.get("playback") or {}).get("search_results") or []
+                      for d in x.values() if isinstance(d, dict) and d.get("date"))
+
+    def recordings(self, start: int, end: int) -> list[dict]:
+        """Clips between two Unix times: [{"start", "end", "type"}] (type 1 continuous, 2 motion)."""
+        r = self._search("searchVideoWithUTC", {"search_video_with_utc": {
+            "channel": 0, "start_time": int(start), "end_time": int(end), "start_index": 0, "end_index": 99999}})
+        out = []
+        for x in (r.get("playback") or {}).get("search_video_results") or []:
+            for v in x.values():
+                if isinstance(v, dict) and "startTime" in v:
+                    out.append({"start": int(v["startTime"]), "end": int(v["endTime"]),
+                                "type": int(v.get("vedio_type", v.get("video_type", 0)) or 0)})
+        return sorted(out, key=lambda c: c["start"])
+
+    def format_sd(self) -> None:
+        self.call("formatSdCard", {"harddisk_manage": {"format_hd": "1"}})
 
     def set_third_account(self, username: str, password: str, enabled: bool = True) -> None:
         reqs = [{"method": "setAccountEnabled", "params": {"user_management": {"set_account_enabled": {

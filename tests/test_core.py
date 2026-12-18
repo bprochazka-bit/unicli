@@ -2959,9 +2959,12 @@ class FakeTapoCamera:
             st["lens"] = p["lens_mask"]["lens_mask_info"]["enabled"]
             return ok()
         if m == "getDetectionConfig":
-            return ok({"motion_detection": {"motion_det": {"enabled": st["motion"]}}})
+            return ok({"motion_detection": {"motion_det": {"enabled": st["motion"], "sensitivity": st.get("sens") or "medium",
+                                                           "digital_sensitivity": st.get("dsens") or "50"}}})
         if m == "setDetectionConfig":
-            st["motion"] = p["motion_detection"]["motion_det"]["enabled"]
+            md = p["motion_detection"]["motion_det"]
+            st["motion"] = md["enabled"]
+            st["sens"], st["dsens"] = md.get("sensitivity", st.get("sens")), md.get("digital_sensitivity", st.get("dsens"))
             return ok()
         if m == "getTimezone":
             return ok({"system": {"basic": {"zone_id": st["zone"], "timezone": "UTC+00:00"}}})
@@ -2996,6 +2999,41 @@ class FakeTapoCamera:
             c = p["onboarding"]["connect"]
             st["connected"] = {"ssid": c["ssid"], "psk": self.decrypt(c["password"]), "unique_key": c["unique_key"]}
             return ok()
+        if m == "getRecordPlan":
+            return ok({"record_plan": {"chn1_channel": dict(st.setdefault("plan", {
+                "enabled": "off", **{d: '["0000-2400:2"]' for d in ("monday", "tuesday", "wednesday", "thursday",
+                                                                    "friday", "saturday", "sunday")}}))}})
+        if m == "setRecordPlan":
+            st.setdefault("plan", {}).update(p["record_plan"]["chn1_channel"])
+            return ok()
+        if m == "getSdCardStatus":
+            return ok({"harddisk_manage": {"hd_info": [{"hd_info_1": {
+                "status": st.get("sd", "normal"), "detect_status": "normal", "rw_attr": "rw",
+                "total_space_accurate": "31000000000B", "free_space_accurate": "29000000000B"}}]}})
+        if m == "formatSdCard":
+            st["sd"] = "normal"
+            st["formatted"] = st.get("formatted", 0) + 1
+            return ok()
+        if m == "getCircularRecordingConfig":
+            return ok({"harddisk_manage": {"harddisk": {"loop": st.get("loop", "on")}}})
+        if m == "setCircularRecordingConfig":
+            st["loop"] = p["harddisk_manage"]["harddisk"]["loop"]
+            return ok()
+        if m == "getUserID":
+            st["uid"] = st.get("uid", 0) + 1
+            return ok({"user_id": st["uid"]})
+        if m == "searchDateWithVideo":
+            if p["playback"]["search_year_utility"]["end_date"] > "20371231":   # as the real C125
+                return {"method": m, "error_code": -71105}
+            return ok({"playback": {"search_results": [{"search_results_1": {"date": "20261217"}}]}})
+        if m == "searchVideoWithUTC":
+            q = p["playback"]["search_video_with_utc"]
+            if q["id"] != st.get("uid") or st.pop("expire_uid", False):
+                return {"method": m, "error_code": -71103}
+            clips = [c for c in st.get("clips", []) if q["start_time"] <= c[0] <= q["end_time"]]
+            return ok({"playback": {"search_video_results": [
+                {f"search_video_results_{i + 1}": {"startTime": a, "endTime": b, "vedio_type": t}}
+                for i, (a, b, t) in enumerate(clips)]}})
         if m == "rebootDevice":
             st["rebooted"] += 1
             return ok()
@@ -3122,6 +3160,76 @@ class TapoTest(unittest.TestCase):
         with unittest.mock.patch.object(ctl, "_caller_is_root", lambda: False):
             with self.assertRaises(APIError):
                 ctl.api_camera_rtsp(mac)
+        # a status from before the camera reported its recording (older UniCLI): left alone, not "off"
+        st["plan"] = {"enabled": "on", **{x: '["0000-2400:2"]' for x in ("monday", "tuesday", "wednesday", "thursday",
+                                                                       "friday", "saturday", "sunday")}}
+        stale = {k: v for k, v in json.loads(ctl.store.get_device(mac)["last_inform"]).items()
+                 if k not in ("record_plan", "loop")}
+        old_cfg = {k: v for k, v in json.loads(ctl.store.get_device(mac)["desired_cfg"]).items()
+                   if k not in ("recording", "record_schedule", "motion_sensitivity", "loop_recording")}
+        ctl.store.upsert_device(mac, last_inform=json.dumps(stale), desired_cfg=json.dumps(old_cfg))
+        d = ctl.store.get_device(mac)
+        self.assertIsNone(drv.validate(ctl.cfg(d), d)["recording"])
+        drv.apply(d)
+        self.assertEqual(st["plan"]["enabled"], "on")                     # still recording
+        st["plan"]["enabled"] = "off"
+        raw, _ = drv.poll(d)
+        ctl.store.upsert_device(mac, last_inform=json.dumps(raw))
+        # recording: imported from the camera (off now), then set
+        d = ctl.store.get_device(mac)
+        cfg = drv.validate(ctl.cfg(d), d)
+        self.assertEqual((cfg["recording"], cfg["motion_sensitivity"], cfg["loop_recording"]), ("off", "medium", True))
+        cfg.update(recording="motion", motion_sensitivity="high", loop_recording="off")   # "off" from config set
+        cfg = drv.validate(cfg, d)
+        self.assertIs(cfg["loop_recording"], False)
+        ctl.store.upsert_device(mac, desired_cfg=json.dumps(cfg))
+        drv.apply(ctl.store.get_device(mac))
+        self.assertEqual(st["plan"]["enabled"], "on")
+        self.assertEqual(st["plan"]["monday"], '["0000-2400:2"]')
+        self.assertEqual((st["sens"], st["dsens"], st["loop"]), ("high", "80", "off"))
+        raw, _ = drv.poll(d)
+        ctl.store.upsert_device(mac, last_inform=json.dumps(raw))
+        self.assertEqual(drv.drift(ctl.store.get_device(mac)), [])
+        # a schedule
+        cfg.update(recording="schedule", record_schedule={"all": ["0000-0700 continuous", "0700-2400 motion"],
+                                                          "sunday": []})
+        ctl.store.upsert_device(mac, desired_cfg=json.dumps(drv.validate(cfg, d)))
+        drv.apply(ctl.store.get_device(mac))
+        self.assertEqual(st["plan"]["friday"], '["0000-0700:1","0700-2400:2"]')
+        self.assertEqual(st["plan"]["sunday"], "[]")
+        raw, _ = drv.poll(d)
+        ctl.store.upsert_device(mac, last_inform=json.dumps(raw))
+        self.assertEqual(drv.drift(ctl.store.get_device(mac)), [])
+        self.assertEqual(drv.state(raw)["record_schedule"]["monday"], ["0000-0700 continuous", "0700-2400 motion"])
+        for bad in ({"recording": "sometimes"}, {"recording": "schedule", "record_schedule": None},
+                    {"recording": "schedule", "record_schedule": {"all": ["0700-0600 motion"]}},
+                    {"recording": "schedule", "record_schedule": {"all": ["0000-0800 motion", "0700-0900 continuous"]}},
+                    {"recording": "schedule", "record_schedule": {"moonday": ["0000-2400 motion"]}},
+                    {"motion_sensitivity": "extreme"}):
+            with self.assertRaises(APIError, msg=bad):
+                drv.validate({**cfg, **bad}, d)
+        self.assertTrue(drv.warnings(drv.validate({**cfg, "recording": "motion", "motion": False}, d)))
+        cfg.update(recording="off")
+        ctl.store.upsert_device(mac, desired_cfg=json.dumps(drv.validate(cfg, d)))
+        drv.apply(ctl.store.get_device(mac))
+        self.assertEqual(st["plan"]["enabled"], "off")
+        # clips (the user id expires once on the way) and the SD card
+        now = int(time.time())
+        st["clips"] = [(now - 3600, now - 3534, 2), (now - 600, now - 540, 1), (now - 200000, now - 199000, 2)]
+        st["expire_uid"] = True
+        r = ctl.api_camera_clips(mac)
+        self.assertEqual([(c["seconds"], c["kind"]) for c in r["clips"]], [(66, "motion"), (60, "continuous")])
+        self.assertEqual(r["days"], ["20261217"])
+        with self.assertRaises(APIError):
+            ctl.api_camera_clips(mac, start=now - 40 * 86400)
+        self.assertEqual(ctl.api_camera_sd(mac)["sd_card"]["status"], "ok")
+        with unittest.mock.patch.object(ctl, "_caller_is_root", lambda: False):
+            with self.assertRaises(APIError):
+                ctl.api_camera_sd(mac, format=True)
+        st["sd"] = "unformatted"
+        with unittest.mock.patch("time.sleep", lambda s: None):
+            self.assertEqual(ctl.api_camera_sd(mac, format=True)["sd_card"]["status"], "ok")
+        self.assertEqual(st["formatted"], 1)
         # set up again (reset + onboard): the record is updated, the new admin password kept
         with self.assertRaises(APIError):
             drv.adopt(None, "127.0.0.1", "admin", "cam-admin-pw-1")       # a plain adopt still refuses
@@ -3153,6 +3261,30 @@ class TuiApTest(unittest.TestCase):
         t.s = SimpleNamespace(put=lambda y, x, txt, a=0, maxw=None: drawn.append(txt) or x + len(txt),
                               hbar=lambda *a, **k: None, size=(30, 100))
         return t, drawn
+
+    def test_camera_tabs(self):
+        dev = {"mac": "02:00:00:00:fa:02", "name": "cam", "driver": "tapo", "role": None, "kind": "camera",
+               "state": "adopted", "version": "1.4.2", "capabilities": ["reboot"], "ports": 0,
+               "sd_card": {"status": "ok", "free": 27_300_000_000}}
+        cfg = {"name": "cam", "led": True, "privacy": False, "motion": True, "rtsp": True, "timezone": "UTC",
+               "recording": "motion", "record_schedule": None, "motion_sensitivity": "medium", "loop_recording": True}
+        t, drawn = self.make(dev, cfg, [])
+        for v in t.views[t.device_tabs:]:
+            t.tab = t.views.index(v)
+            drawn.clear()
+            if not t.not_here():
+                v.draw(2, 25, 100)
+        t.goto("Device")
+        items = {i[0]: i[1] for i in t.view.items()}
+        self.assertIn("on motion, all day", items["Recording"])
+        self.assertIn("27.3 GB free", items["Recordings"])
+        self.assertIn("Format SD card", items)
+        self.assertNotIn("Spanning tree", items)
+        self.assertNotIn("Locate", items)                              # not a camera capability
+        t.tab = 0
+        t.select_device = lambda mac: None
+        t.views[0].key(10)
+        self.assertEqual(t.view.name, "Device")                        # a camera has no Ports tab to open
 
     def test_ap_tabs(self):
         dev = {"mac": "02:00:00:00:fa:01", "name": "ap1", "driver": "unifi", "role": "ap", "state": "adopted",

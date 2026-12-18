@@ -31,7 +31,61 @@ from ..base import PushDriver
 from .client import SETUP_HOST, Tapo, TapoAuthError, TapoError
 
 SECRET_KEY = "tapo:{}"          # setting: {"rtsp_user", "rtsp_password", "cert"}
-CFG_KEYS = {"name": str, "led": bool, "privacy": bool, "motion": bool, "rtsp": bool, "timezone": (str, type(None))}
+CFG_KEYS = {"name": str, "led": bool, "privacy": bool, "motion": bool, "rtsp": bool, "timezone": (str, type(None)),
+            "recording": (str, type(None)), "record_schedule": (dict, type(None)),
+            "motion_sensitivity": (str, type(None)), "loop_recording": (bool, type(None))}
+# None for these: not known yet (the camera has not reported it): UniCLI leaves the camera's setting alone
+ONOFF = {"on": True, "yes": True, "true": True, "1": True, "off": False, "no": False, "false": False, "0": False}
+DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+REC_MODES = {"continuous": 1, "motion": 2}
+SENSITIVITY = {"low": "20", "medium": "50", "high": "80"}
+PERIOD_RE = re.compile(r"^(\d{4})-(\d{4})\s*[: ]\s*(continuous|motion|1|2)$")
+
+
+def _period(text: str) -> tuple[str, int]:
+    """'0700-0900 motion' (or the camera's '0700-0900:2') -> ('0700-0900', 2)."""
+    m = PERIOD_RE.match(str(text).strip().lower())
+    if not m:
+        raise APIError(f"recording period {text!r}: write HHMM-HHMM continuous|motion, e.g. 0700-1800 motion")
+    a, b, mode = m.groups()
+    if not (int(a[:2]) <= 24 and int(a[2:]) < 60 and int(b[:2]) <= 24 and int(b[2:]) < 60 and a < b <= "2400"):
+        raise APIError(f"recording period {text!r}: times 0000-2400, the end after the start")
+    return f"{a}-{b}", REC_MODES.get(mode) or int(mode)
+
+
+def plan_days(cfg: dict) -> dict[str, list[str]]:
+    """The camera's per-day period lists for a configuration."""
+    if cfg["recording"] in REC_MODES:
+        return {d: [f"0000-2400:{REC_MODES[cfg['recording']]}"] for d in DAYS}
+    sched = cfg.get("record_schedule") or {}
+    out = {}
+    for d in DAYS:
+        periods = sorted(_period(x) for x in sched.get(d, sched.get("all", [])))
+        for (a, _), (b, _) in zip(periods, periods[1:]):
+            if b.split("-")[0] < a.split("-")[1]:
+                raise APIError(f"record_schedule {d}: {a} and {b} overlap")
+        out[d] = [f"{r}:{m}" for r, m in periods]
+    return out
+
+
+def plan_mode(plan: dict) -> tuple[str | None, dict | None]:
+    """(recording, record_schedule) from the camera's record plan (None: unknown)."""
+    if not plan:
+        return None, None
+    if plan.get("enabled") != "on":
+        return "off", None
+    days = {}
+    for d in DAYS:
+        try:
+            days[d] = json.loads(plan.get(d) or "[]")
+        except ValueError:
+            days[d] = []
+    for name, n in REC_MODES.items():
+        if all(v == [f"0000-2400:{n}"] for v in days.values()):
+            return name, None
+    names = {v: k for k, v in REC_MODES.items()}
+    return "schedule", {d: [f"{p.split(':')[0]} {names.get(int(p.split(':')[1]), p.split(':')[1])}" for p in v]
+                        for d, v in days.items()}
 RTSP_USER_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 
 
@@ -82,7 +136,8 @@ class TapoDriver(PushDriver):
     site_role = None            # not part of the site networks: a client of them
     kind = "camera"
     capabilities = frozenset({"reboot"})
-    template_keys = ("led", "privacy", "motion", "rtsp", "timezone")
+    template_keys = ("led", "privacy", "motion", "rtsp", "timezone", "recording", "record_schedule",
+                     "motion_sensitivity", "loop_recording")
     poll_interval = 60
     default_login = ("admin", "")
 
@@ -132,12 +187,23 @@ class TapoDriver(PushDriver):
         """The managed settings as the camera reports them (None: unknown)."""
         tz = _find(raw.get("timezone"), "basic") or {}
         third = _find(raw.get("third_account"), "third_account") or {}
+        plan = _find(raw.get("record_plan"), "chn1_channel") or {}
+        rec, sched = plan_mode(plan)
+        md = _find(raw.get("motion"), "motion_det") or {}
+        sens = md.get("sensitivity")
+        if sens not in SENSITIVITY and str(md.get("digital_sensitivity", "")).isdigit():
+            n = int(md["digital_sensitivity"])
+            sens = "low" if n <= 20 else "medium" if n <= 50 else "high"
+        sens = "medium" if sens == "normal" else sens
         return {"led": _on(_find(raw.get("led"), "enabled")),
                 "privacy": _on(_find(raw.get("lens_mask"), "enabled")),
                 "motion": _on(_find(raw.get("motion"), "enabled")),
                 "rtsp": _on(third.get("enabled")) if "enabled" in third else (True if third.get("username") else None),
                 "rtsp_user": third.get("username"),
-                "timezone": tz.get("zone_id")}
+                "timezone": tz.get("zone_id"),
+                "recording": rec, "record_schedule": sched, "plan": plan,
+                "motion_sensitivity": sens,
+                "loop_recording": _on(_find(raw.get("loop"), "loop"))}
 
     def info(self, dev: dict) -> dict:
         raw = self.raw(dev)
@@ -145,7 +211,33 @@ class TapoDriver(PushDriver):
         conn = raw.get("connection") or {}
         return {"hostname": bi.get("device_alias") or dev.get("name"), "hardware": bi.get("hw_version"),
                 "model": bi.get("device_model"), "ssid": _find(conn, "ssid"), "signal": _find(conn, "rssiValue")
-                or _find(conn, "rssi"), "link": _find(conn, "link_type")}
+                or _find(conn, "rssi"), "link": _find(conn, "link_type"), "sd_card": self.sd(raw),
+                "warnings": self.warnings(self.validate(self.ctl.cfg(dev), dev)) if raw else []}
+
+    @staticmethod
+    def warnings(cfg: dict) -> list[str]:
+        """Settings that work against each other."""
+        if cfg.get("recording") is None:
+            return []
+        uses_motion = cfg["recording"] == "motion" or (cfg["recording"] == "schedule" and any(
+            p.endswith(":2") for v in plan_days(cfg).values() for p in v))
+        return ["recording on motion, but motion detection is off: nothing is recorded then (motion=on)"] \
+            if uses_motion and not cfg["motion"] else []
+
+    @staticmethod
+    def sd(raw: dict) -> dict | None:
+        """The SD card as the camera reports it."""
+        hd = _find(raw.get("sd"), "hd_info")
+        hd = (hd[0].get("hd_info_1") if isinstance(hd, list) and hd and isinstance(hd[0], dict) else None) or {}
+        if not hd:
+            return None
+        num = lambda k: int(str(hd.get(k) or "0").rstrip("B") or 0) if str(hd.get(k) or "0").rstrip("B").isdigit() else None  # noqa: E731
+        st = hd.get("status")
+        return {"status": {"normal": "ok"}.get(st, st), "detect": hd.get("detect_status"),
+                "writable": hd.get("rw_attr") == "rw", "total": num("total_space_accurate"),
+                "free": num("free_space_accurate"), "video_total": num("video_total_space_accurate"),
+                "video_free": num("video_free_space_accurate"), "percent": hd.get("percent"),
+                "record_duration": num("record_duration"), "record_start": num("record_start_time")}
 
     def ports(self, dev: dict) -> list[dict]:
         return []
@@ -162,7 +254,9 @@ class TapoDriver(PushDriver):
         st = self.state(self.raw(dev))
         return {"name": dev.get("name") or "camera", "led": st["led"] if st["led"] is not None else True,
                 "privacy": bool(st["privacy"]), "motion": st["motion"] if st["motion"] is not None else True,
-                "rtsp": True, "timezone": host_zone()}
+                "rtsp": True, "timezone": host_zone(),
+                "recording": st["recording"], "record_schedule": st["record_schedule"],
+                "motion_sensitivity": st["motion_sensitivity"], "loop_recording": st["loop_recording"]}
 
     def validate(self, cfg: dict, dev: dict) -> dict:
         if not isinstance(cfg, dict):
@@ -172,8 +266,26 @@ class TapoDriver(PushDriver):
             raise APIError(f"camera settings are {', '.join(CFG_KEYS)}; not {', '.join(sorted(bad))}")
         out = {**self.default_config(dev), **cfg}
         for k, t in CFG_KEYS.items():
+            is_bool = bool in (t if isinstance(t, tuple) else (t,))
+            if is_bool and isinstance(out[k], str) and out[k].lower() in ONOFF:
+                out[k] = ONOFF[out[k].lower()]
+            if k == "record_schedule" and isinstance(out[k], str) and out[k].lower() in ("", "none", "null"):
+                out[k] = None
             if not isinstance(out[k], t):
-                raise APIError(f"{k}: expected {'on/off' if t is bool else 'text'}")
+                raise APIError(f"{k}: expected {'on/off' if is_bool else 'text'}")
+        if out["recording"] is not None and out["recording"] not in ("off", "schedule", *REC_MODES):
+            raise APIError("recording: off, motion, continuous or schedule")
+        if out["recording"] == "schedule":
+            sch = out.get("record_schedule")
+            if not sch:
+                raise APIError("recording=schedule needs record_schedule, e.g. {\"all\": [\"0000-0700 continuous\", "
+                               "\"0700-2400 motion\"]} (keys: all or monday..sunday)")
+            bad = set(sch) - {"all", *DAYS}
+            if bad or not all(isinstance(v, list) for v in sch.values()):
+                raise APIError("record_schedule: keys all or monday..sunday, each a list of \"HHMM-HHMM motion|continuous\"")
+            plan_days(out)   # checks the periods
+        if out["motion_sensitivity"] is not None and out["motion_sensitivity"] not in SENSITIVITY:
+            raise APIError("motion_sensitivity: low, medium or high")
         if out["timezone"]:
             try:
                 utc_offset(out["timezone"])
@@ -196,7 +308,34 @@ class TapoDriver(PushDriver):
                 out.append(f"{what} {'on' if st[k] else 'off'} (UniCLI: {'on' if cfg[k] else 'off'})")
         if cfg["timezone"] and st["timezone"] and st["timezone"] != cfg["timezone"]:
             out.append(f"time zone {st['timezone']} (UniCLI: {cfg['timezone']})")
+        if st["recording"] is not None and cfg["recording"] is not None and self._plan_differs(st, cfg):
+            out.append(f"recording {st['recording']} (UniCLI: {cfg['recording']})" if st["recording"] != cfg["recording"]
+                       else "recording schedule differs")
+        if st["motion_sensitivity"] and cfg["motion_sensitivity"] and cfg["motion"] and \
+                st["motion_sensitivity"] != cfg["motion_sensitivity"]:
+            out.append(f"motion sensitivity {st['motion_sensitivity']} (UniCLI: {cfg['motion_sensitivity']})")
+        if st["loop_recording"] is not None and cfg["loop_recording"] is not None and \
+                    st["loop_recording"] != cfg["loop_recording"]:
+            out.append(f"loop recording {'on' if st['loop_recording'] else 'off'} "
+                       f"(UniCLI: {'on' if cfg['loop_recording'] else 'off'})")
         return out
+
+    @staticmethod
+    def _plan_differs(st: dict, cfg: dict) -> bool:
+        if cfg["recording"] == "off":
+            return st["recording"] != "off"
+        plan = st.get("plan") or {}
+        if plan.get("enabled") != "on":
+            return True
+        want = plan_days(cfg)
+        for d in DAYS:
+            try:
+                have = json.loads(plan.get(d) or "[]")
+            except ValueError:
+                have = None
+            if have != want[d]:
+                return True
+        return False
 
     def drift(self, dev: dict) -> list[str] | None:
         raw = self.raw(dev)
@@ -222,9 +361,22 @@ class TapoDriver(PushDriver):
             if st["privacy"] != cfg["privacy"]:
                 reqs.append({"method": "setLensMaskConfig", "params": {"lens_mask": {"lens_mask_info": {
                     "enabled": "on" if cfg["privacy"] else "off"}}}})
-            if st["motion"] != cfg["motion"]:
-                reqs.append({"method": "setDetectionConfig", "params": {"motion_detection": {"motion_det": {
-                    "enabled": "on" if cfg["motion"] else "off"}}}})
+            if st["motion"] != cfg["motion"] or (cfg["motion"] and cfg["motion_sensitivity"] and
+                                                 st["motion_sensitivity"] != cfg["motion_sensitivity"]):
+                md = {"enabled": "on" if cfg["motion"] else "off"}
+                if cfg["motion"] and cfg["motion_sensitivity"]:
+                    md.update(sensitivity=cfg["motion_sensitivity"],
+                              digital_sensitivity=SENSITIVITY[cfg["motion_sensitivity"]])
+                reqs.append({"method": "setDetectionConfig", "params": {"motion_detection": {"motion_det": md}}})
+            if st["recording"] is not None and cfg["recording"] is not None and self._plan_differs(st, cfg):
+                rp = {"enabled": "off" if cfg["recording"] == "off" else "on"}
+                if cfg["recording"] != "off":
+                    rp.update({d: json.dumps(v, separators=(",", ":")) for d, v in plan_days(cfg).items()})
+                reqs.append({"method": "setRecordPlan", "params": {"record_plan": {"chn1_channel": rp}}})
+            if st["loop_recording"] is not None and cfg["loop_recording"] is not None and \
+                    st["loop_recording"] != cfg["loop_recording"]:
+                reqs.append({"method": "setCircularRecordingConfig", "params": {"harddisk_manage": {"harddisk": {
+                    "loop": "on" if cfg["loop_recording"] else "off"}}}})
             if cfg["timezone"] and st["timezone"] != cfg["timezone"]:
                 reqs.append({"method": "setTimezone", "params": {"system": {"basic": {
                     "timing_mode": "ntp", "timezone": utc_offset(cfg["timezone"]), "zone_id": cfg["timezone"]}}}})
@@ -255,6 +407,36 @@ class TapoDriver(PushDriver):
             s = self.set_vault(mac, rtsp_user=user or s.get("rtsp_user") or "tapoadmin",
                                  rtsp_password=secrets.token_urlsafe(12).replace("-", "x").replace("_", "y"))
         return s
+
+    # -- SD card and recordings -----------------------------------------------------
+    def clips(self, dev: dict, start: int, end: int) -> list[dict]:
+        try:
+            out = self.client(dev).recordings(start, end)
+        except TapoError as e:
+            raise APIError(str(e)) from None
+        kinds = {1: "continuous", 2: "motion"}
+        return [{**c, "seconds": c["end"] - c["start"], "kind": kinds.get(c["type"], f"type {c['type']}")}
+                for c in out]
+
+    def recording_days(self, dev: dict) -> list[str]:
+        try:
+            return self.client(dev).recording_days()
+        except TapoError as e:
+            raise APIError(str(e)) from None
+
+    def format_sd(self, dev: dict) -> dict | None:
+        c = self.client(dev)
+        try:
+            c.format_sd()
+            for _ in range(60):
+                time.sleep(3)
+                sd = self.sd(c.read())
+                if sd and sd["status"] not in ("formatting",) and sd.get("detect") != "detecting":
+                    break
+        except TapoError as e:
+            raise APIError(str(e)) from None
+        self.store.event(dev["mac"], "camera", f"SD card formatted ({(sd or {}).get('status')})")
+        return sd
 
     def expand(self, dev: dict, cmd: dict) -> list[dict]:
         if cmd["action"] != "reboot":

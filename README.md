@@ -839,8 +839,28 @@ adopt-onboarded MAC [--ip IP]`). The camera's certificate is pinned at
 adoption. A password is checked against the camera's own confirm hash
 before it is sent, so a wrong one never counts as a failed login.
 
+Recording to the camera's microSD card:
+
+```sh
+unicli config set CAM recording=motion          # off | motion | continuous | schedule
+unicli config set CAM motion_sensitivity=high loop_recording=on
+unicli config set CAM recording=schedule \
+    record_schedule='{"all": ["0000-0700 continuous", "0700-2400 motion"], "sunday": []}'
+unicli camera clips CAM [--date 2026-12-17 | --since 3h]   # the recordings on the card
+unicli camera sd CAM [--format --yes]                       # card status; format it (erases it)
+```
+
+A schedule gives periods per day (`all` or `monday`..`sunday`; a day with
+`[]` records nothing). Recording on motion needs motion detection on.
+`loop_recording` overwrites the oldest recordings when the card is full.
+A new card must be formatted by the camera first. The camera needs a
+correct clock to record usefully, and it sets it only by NTP: a camera
+cut off from the internet needs the router to answer its NTP requests.
+Recording settings UniCLI has not read from the camera yet are left as
+they are on it.
+
 Managed: the status LED, privacy mode, motion detection, time zone, the
-RTSP/ONVIF account and reboot (also in the TUI: Device tab). Status: model,
+RTSP/ONVIF account, recording and reboot (also in the TUI: Device tab). Status: model,
 firmware, Wi-Fi signal. Streams: `rtsp://USER:PASS@IP:554/stream1` (high
 quality), `/stream2` (low); ONVIF on port 2020. Drift checks compare the
 camera's settings with UniCLI's.

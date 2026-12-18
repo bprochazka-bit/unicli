@@ -2217,6 +2217,17 @@ def cmd_metrics(app: App):
     sys.stdout.write(app.be.call("metrics"))
 
 
+def _print_sd(sd: dict | None) -> None:
+    if not sd:
+        print("SD card: none reported")
+        return
+    gb = lambda b: f"{b / 1e9:.1f} GB" if b is not None else "?"  # noqa: E731
+    print(f"SD card: {sd['status']}" + (f", {gb(sd['free'])} free of {gb(sd['total'])}" if sd.get("total") else
+                                        f", {gb(sd['free'])} free" if sd.get("free") else "")
+          + ("" if sd.get("writable", True) else ", read-only")
+          + ("  (format it: unicli camera sd DEVICE --format --yes)" if sd["status"] == "unformatted" else ""))
+
+
 def cmd_camera(app: App):
     """unicli camera onboard --ssid SSID | rtsp DEVICE [--user U] [--rotate] | adopt-onboarded MAC [--ip IP]"""
     a, rest = app.a, app.a.rest
@@ -2244,6 +2255,39 @@ def cmd_camera(app: App):
                                                                   "   (RTSP is OFF: unicli config set DEVICE rtsp=on)"))
         if a.user or a.rotate:
             app.note("the camera gets the new account at its next provisioning (seconds)")
+    elif a.action == "clips":
+        if len(rest) != 1:
+            sys.exit("usage: unicli camera clips DEVICE [--date YYYY-MM-DD | --since 2h]")
+        if a.date:
+            try:
+                t0 = time.mktime(time.strptime(a.date, "%Y-%m-%d"))
+            except ValueError:
+                sys.exit("--date: YYYY-MM-DD")
+            start, end = t0, t0 + 86400
+        else:
+            start, end = (time.time() - parse_since(a.since) if a.since else None), None
+        r = app.be.call("camera_clips", device=rest[0], start=start, end=end)
+        if app.out(r):
+            return
+        _print_sd(r.get("sd_card"))
+        fmt = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))  # noqa: E731
+        print(f"recordings {fmt(r['start'])} .. {fmt(r['end'])}: {len(r['clips'])}")
+        for c in r["clips"]:
+            print(f"  {fmt(c['start'])}  {c['seconds']:>5d} s  {c['kind']}")
+        days = r.get("days") or []
+        if days:
+            print("days with recordings: " + ", ".join(f"{x[:4]}-{x[4:6]}-{x[6:]}" for x in days[-14:])
+                  + (f" (+{len(days) - 14} earlier)" if len(days) > 14 else ""))
+    elif a.action == "sd":
+        if len(rest) != 1:
+            sys.exit("usage: unicli camera sd DEVICE [--format --yes]")
+        if a.format and not a.yes:
+            sys.exit("formatting erases every recording on the card: add --yes")
+        if a.format:
+            app.note("formatting the SD card (up to a few minutes)...")
+        r = app.be.call("camera_sd", device=rest[0], format=a.format)
+        if not app.out(r):
+            _print_sd(r.get("sd_card"))
     elif a.action == "adopt-onboarded":
         if len(rest) != 1:
             sys.exit("usage: unicli camera adopt-onboarded MAC [--ip ADDR]")
@@ -2559,8 +2603,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
                    "instead of JSON")
     p = add("camera", cmd_camera, "Tapo cameras without the cloud: set one up, its RTSP/ONVIF stream", dev=False)
-    p.add_argument("action", choices=("onboard", "rtsp", "adopt-onboarded"))
-    p.add_argument("rest", nargs="*", help="onboard: [NAME]; rtsp: DEVICE; adopt-onboarded: MAC")
+    p.add_argument("action", choices=("onboard", "rtsp", "clips", "sd", "adopt-onboarded"))
+    p.add_argument("rest", nargs="*", help="onboard: [NAME]; rtsp / clips / sd: DEVICE; adopt-onboarded: MAC")
+    p.add_argument("--date", help="clips: one day, YYYY-MM-DD (default: the last 24 hours)")
+    p.add_argument("--since", help="clips: from this long ago (e.g. 2h, 3d)")
+    p.add_argument("--format", action="store_true", help="sd: erase and format the card (with --yes)")
+    p.add_argument("--yes", action="store_true", help="sd --format: yes, erase the recordings")
     p.add_argument("--ssid", help="onboard: the site network SSID the camera joins (2.4 GHz, WPA2)")
     p.add_argument("--netns", default="unicli-wifi", help="onboard: the network namespace with the Wi-Fi card "
                    "(default unicli-wifi)")

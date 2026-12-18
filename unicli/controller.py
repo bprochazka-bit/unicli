@@ -3379,6 +3379,33 @@ class Controller:
                 raise APIError(f"{m} has no known address yet; give it: --ip ADDR")
         return self._tapo().adopt_onboarded(m, ip)
 
+    def _camera(self, device: str):
+        d = self.resolve(device)
+        drv = self.driver_for(d)
+        if drv.name != "tapo":
+            raise APIError(f"{d['name'] or d['mac']} is not a camera")
+        return d, drv
+
+    def api_camera_clips(self, device: str, start: float | None = None, end: float | None = None) -> dict:
+        """Recordings on the camera's SD card between two Unix times (default:
+        the last 24 hours), and the days that have any."""
+        d, drv = self._camera(device)
+        end = int(end or time.time())
+        start = int(start if start is not None else end - 86400)
+        if start >= end or end - start > 31 * 86400:
+            raise APIError("give a period of up to 31 days")
+        return {"mac": d["mac"], "start": start, "end": end, "clips": drv.clips(d, start, end),
+                "days": drv.recording_days(d), "sd_card": drv.sd(drv.raw(d))}
+
+    def api_camera_sd(self, device: str, format: bool = False) -> dict:
+        """The SD card; with format (root only): erase and format it."""
+        d, drv = self._camera(device)
+        if not format:
+            return {"mac": d["mac"], "sd_card": drv.sd(drv.raw(d))}
+        if not self._caller_is_root():
+            raise APIError("only root may format a camera's SD card")
+        return {"mac": d["mac"], "sd_card": drv.format_sd(d), "formatted": True}
+
     def api_camera_rtsp(self, device: str, user: str | None = None, rotate: bool = False) -> dict:
         """The camera's RTSP/ONVIF URLs and account (root only: it shows the
         password). With user or rotate: change the account (applied at once)."""

@@ -238,7 +238,10 @@ class SwitchView(ListView):
                 ("Settings", "", None, "heading"),
                 ("Camera", f"LED {onoff('led')} · privacy {onoff('privacy')} · motion {onoff('motion')} · "
                  f"RTSP {onoff('rtsp')} · {cfg.get('timezone') or 'camera time zone'}", self.form_camera, "setting"),
+                ("Recording", self._rec_text(cfg), self.form_recording, "setting"),
                 ("RTSP stream URLs", "the addresses for VLC, Frigate, an NVR...", self.act_rtsp, "action"),
+                ("Recordings", self._sd_text(d), self.act_clips, "action"),
+                ("Format SD card", "erase every recording and prepare the card", self.act_format_sd, "action"),
             ]
         actions = [
             ("Actions", "", None, "heading"),
@@ -443,6 +446,84 @@ class SwitchView(ListView):
                                   Field("rtsp", "RTSP / ONVIF", cfg.get("rtsp", True), "bool"),
                                   Field("timezone", "time zone", cfg.get("timezone") or "",
                                         help="e.g. America/Chicago; empty: leave the camera's")], apply)
+
+    @staticmethod
+    def _rec_text(cfg: dict) -> str:
+        rec = cfg.get("recording")
+        if rec is None:
+            return "as set on the camera (not read yet)"
+        if rec == "off":
+            return "off"
+        what = {"motion": "on motion, all day", "continuous": "continuous, all day",
+                "schedule": "by schedule (unicli config set ... record_schedule=...)"}.get(rec, rec)
+        return f"{what} · sensitivity {cfg.get('motion_sensitivity', 'medium')} · " \
+               f"{'loop (overwrite oldest)' if cfg.get('loop_recording', True) else 'stop when full'}"
+
+    @staticmethod
+    def _sd_text(d: dict) -> str:
+        sd = d.get("sd_card")
+        if not sd:
+            return "SD card: none reported"
+        free = f", {sd['free'] / 1e9:.1f} GB free" if sd.get("free") is not None else ""
+        return f"SD card {sd['status']}{free} · list the clips"
+
+    def form_recording(self) -> None:
+        cfg = self.m.cfg
+        modes = [("off", "off"), ("motion", "on motion"), ("continuous", "continuous")]
+        if cfg.get("recording") == "schedule":
+            modes.append(("schedule", "by schedule (keep)"))
+
+        def apply(c, v):
+            c.update(recording=v["recording"], motion_sensitivity=v["motion_sensitivity"],
+                     loop_recording=v["loop_recording"])
+            if v["recording"] == "motion":
+                c["motion"] = True
+        self._cfg_form("Recording to the SD card", [
+            Field("recording", "record", cfg.get("recording") or "off", "choice", modes,
+                  help="per-hour schedules: unicli config set CAM recording=schedule record_schedule='{...}'"),
+            Field("motion_sensitivity", "motion sensitivity", cfg.get("motion_sensitivity") or "medium", "choice",
+                  [("low", "low"), ("medium", "medium"), ("high", "high")]),
+            Field("loop_recording", "when full: overwrite the oldest", cfg.get("loop_recording", True), "bool")],
+            apply)
+
+    def act_clips(self) -> None:
+        name = self.m.device.get("name") or "camera"
+
+        def work():
+            try:
+                r = self.app.call("camera_clips", device=self.m.mac)
+            except Exception as e:  # noqa: BLE001
+                self.app.say(str(e), C.err)
+                return
+            fmt = lambda t: time.strftime("%m-%d %H:%M:%S", time.localtime(t))  # noqa: E731
+            lines = [(self._sd_text({"sd_card": r.get("sd_card")}).split(" · ")[0], C.text), "",
+                     (f"last 24 hours: {len(r['clips'])} recording(s)", C.accent)]
+            lines += [(f"  {fmt(c['start'])}  {c['seconds']:>5d} s  {c['kind']}", C.text)
+                      for c in r["clips"][-14:]]
+            if len(r["clips"]) > 14:
+                lines.append((f"  ... and {len(r['clips']) - 14} earlier: unicli camera clips", C.dim))
+            days = r.get("days") or []
+            if days:
+                lines += ["", (f"{len(days)} day(s) with recordings, from {days[0][:4]}-{days[0][4:6]}-{days[0][6:]}",
+                               C.dim)]
+            self.app.overlay = Message(f"recordings: {name}", lines, width=70)
+        self.app.say("asking the camera...", C.dim)
+        threading.Thread(target=work, daemon=True).start()
+
+    def act_format_sd(self) -> None:
+        name = self.m.device.get("name") or "the camera"
+
+        def go():
+            def work():
+                try:
+                    r = self.app.call("camera_sd", device=self.m.mac, format=True)
+                    self.app.say(f"SD card formatted: {(r.get('sd_card') or {}).get('status')}", C.ok)
+                except Exception as e:  # noqa: BLE001
+                    self.app.say(str(e), C.err)
+            self.app.say("formatting the SD card...", C.dim)
+            threading.Thread(target=work, daemon=True).start()
+        self.app.overlay = Confirm("format SD card", [f"Format the SD card in {name}?",
+                                                      "Every recording on it is erased."], go, danger=True)
 
     def act_rtsp(self) -> None:
         try:
