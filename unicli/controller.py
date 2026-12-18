@@ -134,6 +134,7 @@ class Controller:
         self.cond = threading.Condition(self.lock)
         self.started = time.time()
         self._online: dict[str, bool] = {}
+        self._came_back: set[str] = set()   # reported again after being seen offline: maintenance tells
         self._expect_down: dict[str, float] = {}   # mac -> until: restarts UniCLI started
         self._fw_locks: dict[str, threading.Lock] = {}   # one download per image at a time
         self._clip_lock = threading.Lock()                  # the record of downloaded recordings
@@ -418,6 +419,7 @@ class Controller:
         self.store.upsert_device(mac, **fields)
         if self._online.get(mac) is False:
             self.store.event(mac, "online", "device is back online")
+            self._came_back.add(mac)
         self._online[mac] = True
         dev = self.store.get_device(mac)
         up = self._uptime(drv, dev)
@@ -600,6 +602,11 @@ class Controller:
                 if online and not self._online.get(d["mac"], False):    # came back, or first look after a start
                     back.append(d)
                 self._online[d["mac"]] = online
+            for m in self._came_back - {d["mac"] for d in back}:   # an inform flipped it before this look
+                d = self.store.get_device(m)
+                if d and self.is_online(d):
+                    back.append(d)
+            self._came_back.clear()
         now = time.time()
         for m in [m for m, t in self._expect_down.items() if t < now]:
             self._expect_down.pop(m, None)

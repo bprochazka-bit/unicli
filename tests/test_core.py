@@ -3856,6 +3856,16 @@ class BackOnlineTest(unittest.TestCase):
         ctl.store.upsert_device(mac, last_seen=time.time())
         tick()
         self.assertEqual([a["kind"] for a in sent][-2:], ["device-offline", "device-online"])
+        # back by an inform (observe sets it online before maintenance looks), as UniFi devices do
+        ctl.store.upsert_device(mac, last_seen=time.time() - 600)
+        tick()
+        self.assertEqual(sent[-1]["kind"], "device-offline")
+        ctl.observe(mac, {"uptime": 100}, full=False)
+        tick()
+        self.assertEqual(sent[-1]["kind"], "device-online")
+        tick()
+        self.assertEqual(sent[-1]["kind"], "device-online")
+        self.assertEqual(sum(a["kind"] == "device-online" for a in sent), 3)
         # after a service restart (no memory of who was offline): the alert table tells
         ctl.store.upsert_device(other, last_seen=time.time() - 600)
         tick()
