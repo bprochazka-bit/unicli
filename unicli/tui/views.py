@@ -230,7 +230,16 @@ class SwitchView(ListView):
              self.form_mirror, "setting"),
         ]
         caps = set(d.get("capabilities") or ())
-        what = {"ap": "access point", "router": "router"}.get(self.app.device_role() or "switch", "switch")
+        what = {"ap": "access point", "router": "router", "camera": "camera"}.get(
+            self.app.device_role() or "switch", "switch")
+        if self.app.device_role() == "camera":
+            onoff = lambda k: "on" if cfg.get(k) else "off"   # noqa: E731
+            settings = [
+                ("Settings", "", None, "heading"),
+                ("Camera", f"LED {onoff('led')} · privacy {onoff('privacy')} · motion {onoff('motion')} · "
+                 f"RTSP {onoff('rtsp')} · {cfg.get('timezone') or 'camera time zone'}", self.form_camera, "setting"),
+                ("RTSP stream URLs", "the addresses for VLC, Frigate, an NVR...", self.act_rtsp, "action"),
+            ]
         actions = [
             ("Actions", "", None, "heading"),
             ("Locate", "flashing" if d.get("locating") else f"flash the LEDs to find the {what}",
@@ -248,7 +257,7 @@ class SwitchView(ListView):
         need = {self.app.toggle_locate: "locate", self.act_reboot: "reboot", self.form_upgrade: "upgrade",
                 self.act_ssh: "ssh_login"}
         actions = [a for a in actions if need.get(a[2]) is None or need[a[2]] in caps]
-        return (settings if self.app.device_role() in (None, "switch") else []) + actions
+        return (settings if self.app.device_role() in (None, "switch", "camera") else []) + actions
 
     def count(self) -> int:
         return len(self.items()) if self.m.cfg else 0
@@ -421,6 +430,31 @@ class SwitchView(ListView):
     # -- actions ---------------------------------------------------------
     def act_provision(self) -> None:
         self.app.command("provision", "provision")
+
+    def form_camera(self) -> None:
+        cfg = self.m.cfg
+
+        def apply(c, v):
+            c.update(led=v["led"], privacy=v["privacy"], motion=v["motion"], rtsp=v["rtsp"],
+                     timezone=v["timezone"].strip() or None)
+        self._cfg_form("Camera", [Field("led", "status LED", cfg.get("led", True), "bool"),
+                                  Field("privacy", "privacy mode (lens covered)", cfg.get("privacy", False), "bool"),
+                                  Field("motion", "motion detection", cfg.get("motion", True), "bool"),
+                                  Field("rtsp", "RTSP / ONVIF", cfg.get("rtsp", True), "bool"),
+                                  Field("timezone", "time zone", cfg.get("timezone") or "",
+                                        help="e.g. America/Chicago; empty: leave the camera's")], apply)
+
+    def act_rtsp(self) -> None:
+        try:
+            r = self.app.call("camera_rtsp", device=self.m.mac)
+        except Exception as e:  # noqa: BLE001
+            self.app.say(str(e), C.err)
+            return
+        self.app.overlay = Message("RTSP / ONVIF", [
+            ("high quality  " + r["urls"]["high"], C.accent), ("low quality   " + r["urls"]["low"], C.text),
+            ("ONVIF         " + r["onvif"], C.text), "",
+            (f"user {r['username']}, password {r['password']}", C.text),
+            ("the camera's own account for RTSP/ONVIF, set by UniCLI", C.dim)], width=96)
 
     def act_drift(self) -> None:
         mac, name = self.m.mac, self.m.device.get("name") or self.m.mac
@@ -760,7 +794,8 @@ class DevicesView(ListView):
                 return True
             if d["state"] == "adopted":
                 self.app.select_device(d["mac"])
-                self.app.goto("Ports" if d.get("ports") or d.get("role") in (None, "switch") else "Device")
+                self.app.goto("Ports" if d.get("ports") or (d.get("kind") or d.get("role")) in (None, "switch")
+                              else "Device")
             else:
                 self.form_adopt(d)
         elif ch == "s":

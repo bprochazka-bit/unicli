@@ -812,6 +812,46 @@ In the TUI the top bar shows `! N alerts · A` on every tab while any are
 open: `A` (from any tab) lists them, `x` acknowledges the selected one,
 `X` all of them, and `!` goes back to the event log.
 
+#### Tapo cameras (no cloud)
+
+TP-Link Tapo cameras (C125, C2xx and others with the "encrypt_type 3"
+local login) can be set up and run without the Tapo app, a TP-Link
+account or internet access. UniCLI uses the camera's local HTTPS API, as
+the open-source projects pytapo, tapo-onboarding and
+tapo-cloudless-setup document it.
+
+```sh
+# 1. reset the camera (hold its reset button ~5 s): it opens Wi-Fi "Tapo_Cam_XXXX"
+# 2. a Wi-Fi card in an isolated network namespace joins it; UniCLI sets the camera up:
+unicli camera onboard --ssid iot-ssid [--netns unicli-wifi] [--camera Tapo_Cam_XXXX] [Front door]
+unicli camera rtsp "Front door"            # stream URLs + the RTSP/ONVIF account (root)
+unicli camera rtsp "Front door" --rotate   # a new RTSP password
+unicli config set "Front door" led=off privacy=on motion=on rtsp=on timezone=America/Chicago
+unicli reboot "Front door"
+```
+
+Setup logs in with the factory password, creates the RTSP/ONVIF account,
+sets a random admin password of UniCLI's own, and sends the camera to the
+SSID of a site network (WPA2, 2.4 GHz; UniCLI knows its passphrase). It
+never binds the camera to a TP-Link account. UniCLI then finds the camera
+on the LAN by its MAC and adopts it (if it takes too long: `unicli camera
+adopt-onboarded MAC [--ip IP]`). The camera's certificate is pinned at
+adoption. A password is checked against the camera's own confirm hash
+before it is sent, so a wrong one never counts as a failed login.
+
+Managed: the status LED, privacy mode, motion detection, time zone, the
+RTSP/ONVIF account and reboot (also in the TUI: Device tab). Status: model,
+firmware, Wi-Fi signal. Streams: `rtsp://USER:PASS@IP:554/stream1` (high
+quality), `/stream2` (low); ONVIF on port 2020. Drift checks compare the
+camera's settings with UniCLI's.
+
+Notes: firmware updates come only through TP-Link's cloud (the camera
+fetches them itself). A camera set up by HomeKit or the Tapo app has an
+admin password UniCLI cannot know: reset it first. Newer firmware with
+the SPAKE2+ login (error -40211) needs the TP-Link cloud and is not
+supported. Keep the camera off the internet with a router rule if it must
+never reach it.
+
 #### Configuration drift
 
 UniCLI knows the configuration it sent; drift is a device that runs

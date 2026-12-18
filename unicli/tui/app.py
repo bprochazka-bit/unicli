@@ -243,7 +243,7 @@ class TUI:
         d = self.m.device or {}
         if not d.get("driver") and not d.get("role"):
             return None
-        return d.get("role") or self.roles.get(d.get("driver"), "switch")
+        return d.get("kind") or d.get("role") or self.roles.get(d.get("driver"), "switch")
 
     def draw_tabs(self, w: int) -> None:
         self.s.put(0, 0, " " * w, C.tab)

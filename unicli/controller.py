@@ -1115,7 +1115,7 @@ class Controller:
         }
 
     def api_drivers(self) -> list[dict]:
-        return [{"name": d.name, "title": d.title, "role": d.site_role, "capabilities": sorted(d.capabilities),
+        return [{"name": d.name, "title": d.title, "role": d.site_role or d.kind, "capabilities": sorted(d.capabilities),
                  "discovering": d.discovering} for d in self.drivers.values()]
 
     # -- site networks -----------------------------------------------------
@@ -2269,6 +2269,7 @@ class Controller:
         return {
             "mac": d["mac"], "name": d["name"], "model": d["model"], "model_display": d["model_display"],
             "driver": d.get("driver") or drivers.DEFAULT, "role": drv.role(d) if drv else None,
+            "kind": drv.device_kind(d) if drv else None,
             "ports": len(drv.ports(d)) if drv else 0,
             "ip": d["ip"], "version": d["version"], "state": d["state"], "online": self.is_online(d),
             "last_seen": d["last_seen"], "last_discovered": d["last_discovered"],
@@ -3344,6 +3345,62 @@ class Controller:
 
     def api_get_config(self, device: str) -> dict:
         return self.cfg(self.resolve(device))
+
+    # -- cameras (unicli/drivers/tapo) ------------------------------------------
+    def _tapo(self):
+        drv = self.drivers.get("tapo")
+        if not drv:
+            raise APIError("the tapo driver is not enabled (drivers in the config file)")
+        return drv
+
+    def api_camera_onboard(self, ssid: str, netns: str = "unicli-wifi", camera: str | None = None,
+                           iface: str | None = None, name: str | None = None, rtsp_user: str = "tapoadmin") -> dict:
+        """Cloud-free setup of a factory-fresh Tapo camera: a Wi-Fi card in
+        netns joins its setup network, UniCLI sets it up and sends it to the
+        site network SSID ssid, then adopts it. Root only (it runs Wi-Fi
+        tools in a network namespace)."""
+        if not self._caller_is_root():
+            raise APIError("only root may set up cameras (it drives a Wi-Fi card)")
+        steps: list[str] = []
+        try:
+            r = self._tapo().onboard(netns, ssid, camera, iface, name, rtsp_user, progress=steps.append)
+        except APIError as e:
+            raise APIError(f"{e}" + (f" (after: {steps[-1]})" if steps else "")) from None
+        return {**r, "steps": steps}
+
+    def api_camera_adopt_onboarded(self, mac: str, ip: str | None = None) -> dict:
+        """Adopt a camera UniCLI set up whose address was not found in time."""
+        m = networks.norm_mac(mac)
+        if not m:
+            raise APIError(f"{mac!r} is not a MAC address")
+        if not ip:
+            ip = next((h.get("ip") for h in self.api_hosts(max_age=3600)["hosts"] if h["mac"] == m), None)
+            if not ip:
+                raise APIError(f"{m} has no known address yet; give it: --ip ADDR")
+        return self._tapo().adopt_onboarded(m, ip)
+
+    def api_camera_rtsp(self, device: str, user: str | None = None, rotate: bool = False) -> dict:
+        """The camera's RTSP/ONVIF URLs and account (root only: it shows the
+        password). With user or rotate: change the account (applied at once)."""
+        if not self._caller_is_root():
+            raise APIError("only root may see or change camera stream passwords")
+        d = self.resolve(device)
+        drv = self.driver_for(d)
+        if drv.name != "tapo":
+            raise APIError(f"{d['name'] or d['mac']} is not a camera")
+        if user or rotate:
+            drv.rtsp_credentials(d["mac"], user=user, rotate=rotate)
+            self.store.event(d["mac"], "config", "RTSP account " + ("password changed" if rotate else f"user {user}"))
+            drv.changed(d["mac"])
+        v = drv.vault(d["mac"])
+        if not v.get("rtsp_password"):
+            raise APIError("UniCLI has no RTSP account for this camera yet (unicli camera rtsp DEVICE --rotate)")
+        from urllib.parse import quote
+        cred = f"{quote(v['rtsp_user'], safe='')}:{quote(v['rtsp_password'], safe='')}"
+        return {"mac": d["mac"], "username": v["rtsp_user"], "password": v["rtsp_password"],
+                "enabled": bool(self.cfg(d).get("rtsp", True)),
+                "urls": {"high": f"rtsp://{cred}@{d['ip']}:554/stream1", "low": f"rtsp://{cred}@{d['ip']}:554/stream2"},
+                "onvif": f"http://{d['ip']}:2020/onvif/device_service"}
 
     def api_rename(self, device: str, name: str) -> dict:
         """Rename an adopted device: its name in UniCLI, and on devices that

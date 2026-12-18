@@ -1,4 +1,6 @@
+import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -2839,6 +2841,290 @@ class MetricsTest(unittest.TestCase):
             self.assertIn(b"unicli_device_up", resp.read())
         self.ctl.api_metrics_config(listen="")
         self.assertIsNone(self.ctl._metrics_srv)
+
+
+class FakeTapoCamera:
+    """The camera side of the Tapo encrypt_type 3 local API, over HTTPS on localhost."""
+
+    def __init__(self, password):
+        import datetime as dt
+        import http.server
+        import ssl
+        import tempfile
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+        self.password = password
+        self.state = {"led": "on", "lens": "off", "motion": "on", "zone": "UTC", "third": None,
+                      "third_enabled": "off", "connected": None, "rebooted": 0}
+        self.calls: list = []
+        self.wifi_key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+        self.pub_b64 = base64.b64encode(self.wifi_key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)).decode()
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "tapo")])
+        now = dt.datetime.now(dt.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(1).not_valid_before(now).not_valid_after(now + dt.timedelta(days=1))
+                .sign(key, hashes.SHA256()))
+        d = tempfile.mkdtemp()
+        cp, kp = os.path.join(d, "c.pem"), os.path.join(d, "k.pem")
+        with open(cp, "wb") as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
+        with open(kp, "wb") as f:
+            f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                                      serialization.NoEncryption()))
+        cam = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                out = cam.handle(self.path, body, self.headers)
+                data = json.dumps(out).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cp, kp)
+        self.srv.socket = ctx.wrap_socket(self.srv.socket, server_side=True)
+        self.port = self.srv.server_address[1]
+        self.sess = None
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+
+    def handle(self, path, body, headers):
+        from unicli.drivers.tapo import client as tc
+        req = json.loads(body)
+        if path == "/" and req["method"] == "login":
+            p = req["params"]
+            if "digest_passwd" not in p:
+                self.nonce = "ABCDEF0123456789"
+                self.cnonce = p["cnonce"]
+                hp = tc.sha256(self.password)
+                return {"error_code": -40413, "result": {"data": {
+                    "code": -40401, "encrypt_type": ["3"], "nonce": self.nonce, "key": self.pub_b64,
+                    "device_confirm": tc.sha256(self.cnonce + hp + self.nonce) + self.nonce + self.cnonce}}}
+            hp = tc.sha256(self.password)
+            if p["digest_passwd"] != tc.sha256(hp + self.cnonce + self.nonce) + self.cnonce + self.nonce:
+                self.calls.append(("bad-login",))
+                return {"error_code": -40401, "result": {"data": {"code": -40401}}}
+            hk = tc.sha256(self.cnonce + hp + self.nonce)
+            self.sess = {"key": hashlib.sha256(("lsk" + self.cnonce + self.nonce + hk).encode()).digest()[:16],
+                         "iv": hashlib.sha256(("ivb" + self.cnonce + self.nonce + hk).encode()).digest()[:16],
+                         "tag": tc.sha256(hp + self.cnonce), "seq": 100, "stok": "STOK" + self.nonce}
+            return {"error_code": 0, "result": {"stok": self.sess["stok"], "start_seq": 100, "user_group": "root"}}
+        if path == "/" :
+            self.calls.append(("legacy", req["method"]))
+            return {"error_code": -40210}
+        s = self.sess
+        if not s or path != f"/stok={s['stok']}/ds":
+            return {"error_code": -40401}
+        assert headers["Tapo_tag"] == tc.sha256(s["tag"] + body + headers["Seq"]), "bad tapo_tag"
+        assert int(headers["Seq"]) == s["seq"], "bad seq"
+        s["seq"] += 1
+        inner = json.loads(tc._aes(s["key"], s["iv"], base64.b64decode(req["params"]["request"]), False))
+        res = [self.method(r["method"], r.get("params") or {}) for r in inner["params"]["requests"]]
+        out = json.dumps({"method": "multipleRequest", "result": {"responses": res}, "error_code": 0})
+        return {"error_code": 0, "result": {"response": base64.b64encode(
+            tc._aes(s["key"], s["iv"], out.encode(), True)).decode()}}
+
+    def decrypt(self, b64):
+        from cryptography.hazmat.primitives.asymmetric import padding
+        return self.wifi_key.decrypt(base64.b64decode(b64), padding.PKCS1v15()).decode()
+
+    def method(self, m, p):
+        from unicli.drivers.tapo import client as tc
+        st = self.state
+        self.calls.append((m, p))
+        ok = lambda r=None: {"method": m, "result": r or {}, "error_code": 0}   # noqa: E731
+        if m == "getDeviceInfo":
+            return ok({"device_info": {"basic_info": {"device_model": "C125", "hw_version": "1.6", "sw_version":
+                                                      "1.2.3 Build x", "mac": "50-3D-D1-00-FA-01", "device_alias": "cam"}}})
+        if m == "getLedStatus":
+            return ok({"led": {"config": {"enabled": st["led"]}}})
+        if m == "setLedStatus":
+            st["led"] = p["led"]["config"]["enabled"]
+            return ok()
+        if m == "getLensMaskConfig":
+            return ok({"lens_mask": {"lens_mask_info": {"enabled": st["lens"]}}})
+        if m == "setLensMaskConfig":
+            st["lens"] = p["lens_mask"]["lens_mask_info"]["enabled"]
+            return ok()
+        if m == "getDetectionConfig":
+            return ok({"motion_detection": {"motion_det": {"enabled": st["motion"]}}})
+        if m == "setDetectionConfig":
+            st["motion"] = p["motion_detection"]["motion_det"]["enabled"]
+            return ok()
+        if m == "getTimezone":
+            return ok({"system": {"basic": {"zone_id": st["zone"], "timezone": "UTC+00:00"}}})
+        if m == "setTimezone":
+            st["zone"] = p["system"]["basic"]["zone_id"]
+            return ok()
+        if m == "getClockStatus":
+            return ok({"system": {"clock_status": {"seconds_from_1970": 1}}})
+        if m == "getConnectionType":
+            return ok({"link_type": "wifi", "ssid": "x", "rssiValue": -50})
+        if m == "getThirdAccount":
+            return ok({"user_management": {"third_account": {"username": (st["third"] or {}).get("user") or "",
+                                                             "enabled": st["third_enabled"]}}})
+        if m == "setAccountEnabled":
+            st["third_enabled"] = p["user_management"]["set_account_enabled"]["enabled"]
+            return ok()
+        if m == "changeThirdAccount":
+            a = p["user_management"]["change_third_account"]
+            st["third"] = {"user": a["username"], "md5": a["passwd"]}
+            return ok()
+        if m == "changeAdminPassword":
+            a = p["user_management"]["change_admin_password"]
+            assert a["old_passwd"] == tc.sha256(self.password)
+            new = self.decrypt(a["ciphertext"])
+            assert tc.sha256(new) == a["passwd"]
+            self.password = new
+            return ok()
+        if m == "scanApList":
+            return ok({"onboarding": {"ap_list": [{"ssid": "iot", "bssid": "02:00:00:00:fa:99", "rssi": -40,
+                                                   "auth": 3, "encryption": 2}], "public_key": self.pub_b64}})
+        if m == "connectAp":
+            c = p["onboarding"]["connect"]
+            st["connected"] = {"ssid": c["ssid"], "psk": self.decrypt(c["password"]), "unique_key": c["unique_key"]}
+            return ok()
+        if m == "rebootDevice":
+            st["rebooted"] += 1
+            return ok()
+        return {"method": m, "error_code": -40210}
+
+
+class TapoTest(unittest.TestCase):
+    def setUp(self):
+        from unicli.drivers.tapo import client as tc
+        self.tc = tc
+        self.cam = FakeTapoCamera(tc.FACTORY_PASSWORD)
+        self.addCleanup(self.cam.close)
+
+    def tapo(self, pw, **kw):
+        return self.tc.Tapo("127.0.0.1", pw, port=self.cam.port, **kw)
+
+    def test_client_login_and_requests(self):
+        tc = self.tc
+        t = self.tapo("wrong")
+        self.assertFalse(t.password_ok())
+        with self.assertRaises(tc.TapoAuthError):
+            t.login()
+        self.assertNotIn(("bad-login",), self.cam.calls)                 # a wrong password is never sent
+        t = self.tapo(tc.FACTORY_PASSWORD)
+        self.assertTrue(t.password_ok())
+        raw = t.read()
+        self.assertEqual(raw["errors"], {})
+        self.assertEqual(raw["led"]["led"]["config"]["enabled"], "on")
+        self.assertEqual(t.call("setLedStatus", {"led": {"config": {"enabled": "off"}}}), {})
+        self.assertEqual(self.cam.state["led"], "off")
+        with self.assertRaises(tc.TapoError):
+            t.call("noSuchMethod", {})
+        # certificate pinning
+        pinned = self.tapo(tc.FACTORY_PASSWORD, pin=t.cert)
+        pinned.read()
+        with self.assertRaises(tc.TapoError) as e:
+            self.tapo(tc.FACTORY_PASSWORD, pin="0" * 64).read()
+        self.assertIn("certificate changed", str(e.exception))
+
+    def test_onboarding_steps(self):
+        from unicli.drivers.tapo import onboard
+        plan = {"host": "127.0.0.1", "admin_password": "Admin-pw-123456", "rtsp_user": "tapoadmin",
+                "rtsp_password": "rtsp-pw-1", "ssid": "iot", "psk": "wifi-secret-1"}
+        port = self.cam.port
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            r = onboard.run(plan, tapo_cls=lambda host, pw: self.tc.Tapo(host, pw, port=port))
+        self.assertTrue(r["done"])
+        self.assertEqual(r["device"]["mac"], "50-3D-D1-00-FA-01")
+        st = self.cam.state
+        self.assertEqual(self.cam.password, "Admin-pw-123456")
+        self.assertEqual(st["third"], {"user": "tapoadmin", "md5": self.tc.md5("rtsp-pw-1")})
+        self.assertEqual(st["third_enabled"], "on")
+        self.assertEqual(st["connected"], {"ssid": "iot", "psk": "wifi-secret-1", "unique_key": 1})
+        self.assertNotIn("wifi-secret-1", out.getvalue())                # secrets never printed
+        self.assertNotIn("Admin-pw", out.getvalue())
+        self.assertFalse(any(c[0] == "bindToCloud" for c in self.cam.calls))
+        # a camera that is not factory-fresh
+        with self.assertRaises(self.tc.TapoError) as e, contextlib.redirect_stdout(io.StringIO()):
+            onboard.run(plan, tapo_cls=lambda host, pw: self.tc.Tapo(host, pw, port=port))
+        self.assertIn("not factory-fresh", str(e.exception))
+        # an SSID the camera does not see
+        self.cam.password = self.tc.FACTORY_PASSWORD
+        with self.assertRaises(self.tc.TapoError), contextlib.redirect_stdout(io.StringIO()):
+            onboard.run({**plan, "ssid": "elsewhere"}, tapo_cls=lambda host, pw: self.tc.Tapo(host, pw, port=port))
+
+    def test_driver_adopt_apply_drift_rtsp(self):
+        import tempfile
+        from unicli import controller
+        from unicli.errors import APIError
+        from unicli.settings import Settings
+        from unicli.store import Store
+        tmp = tempfile.mkdtemp()
+        ctl = controller.Controller(Settings(state_dir=tmp, inform_host="127.0.0.1", drivers=["unifi", "tapo"]),
+                                    Store(os.path.join(tmp, "s.db")))
+        drv = ctl.drivers["tapo"]
+        port = self.cam.port
+        drv.connect = lambda host, pw, pin=None: self.tc.Tapo(host, pw, port=port, pin=pin)
+        jobs = []
+        drv.changed = lambda mac: jobs.append(mac)
+        self.cam.password = "cam-admin-pw-1"
+        with self.assertRaises(APIError):
+            drv.adopt(None, "127.0.0.1", "admin", "not-it")
+        self.assertNotIn(("bad-login",), self.cam.calls)
+        r = drv.adopt(None, "127.0.0.1", "admin", "cam-admin-pw-1")
+        mac = r["mac"]
+        self.assertEqual(mac, "50:3d:d1:00:fa:01")
+        d = ctl.store.get_device(mac)
+        self.assertEqual((d["driver"], d["model"], d["adopt_pass"]), ("tapo", "C125", "cam-admin-pw-1"))
+        self.assertTrue(drv.vault(mac)["cert"])
+        self.assertEqual(ctl.api_devices()[0]["kind"], "camera")
+        self.assertIsNone(ctl.api_devices()[0]["role"])               # not part of the site networks
+        # desired settings -> applied
+        cfg = ctl.cfg(d)
+        cfg.update(led=False, privacy=True, timezone="America/Chicago")
+        ctl.store.upsert_device(mac, desired_cfg=json.dumps(drv.validate(cfg, d)))
+        d = ctl.store.get_device(mac)
+        drv.apply(d)
+        st = self.cam.state
+        self.assertEqual((st["led"], st["lens"], st["zone"], st["third_enabled"]), ("off", "on", "America/Chicago", "on"))
+        self.assertEqual(st["third"]["user"], "tapoadmin")
+        self.assertEqual(st["third"]["md5"], self.tc.md5(drv.vault(mac)["rtsp_password"]))
+        calls = len(self.cam.calls)
+        raw, _ = drv.poll(d)
+        ctl.store.upsert_device(mac, last_inform=json.dumps(raw))
+        d = ctl.store.get_device(mac)
+        self.assertEqual(drv.drift(d), [])
+        drv.apply(d)                                                   # nothing to change: no set calls
+        self.assertFalse(any(c[0].startswith(("set", "change")) for c in self.cam.calls[calls:]))
+        st["led"] = "on"                                               # changed on the camera
+        raw, _ = drv.poll(d)
+        ctl.store.upsert_device(mac, last_inform=json.dumps(raw))
+        self.assertEqual(drv.drift(ctl.store.get_device(mac)), ["status LED on (UniCLI: off)"])
+        with self.assertRaises(APIError):
+            drv.validate({"led": "maybe"}, d)
+        with self.assertRaises(APIError):
+            drv.validate({"timezone": "Mars/Base"}, d)
+        # RTSP URLs (root only), rotation
+        u = ctl.api_camera_rtsp(mac)
+        self.assertTrue(u["urls"]["high"].startswith("rtsp://tapoadmin:"))
+        self.assertTrue(u["urls"]["high"].endswith("@127.0.0.1:554/stream1"))
+        old = u["password"]
+        self.assertNotEqual(ctl.api_camera_rtsp(mac, rotate=True)["password"], old)
+        with unittest.mock.patch.object(ctl, "_caller_is_root", lambda: False):
+            with self.assertRaises(APIError):
+                ctl.api_camera_rtsp(mac)
+        # reboot
+        drv.expand(ctl.store.get_device(mac), {"action": "reboot"})
+        self.assertEqual(st["rebooted"], 1)
 
 
 class TuiApTest(unittest.TestCase):

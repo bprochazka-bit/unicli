@@ -2217,6 +2217,41 @@ def cmd_metrics(app: App):
     sys.stdout.write(app.be.call("metrics"))
 
 
+def cmd_camera(app: App):
+    """unicli camera onboard --ssid SSID | rtsp DEVICE [--user U] [--rotate] | adopt-onboarded MAC [--ip IP]"""
+    a, rest = app.a, app.a.rest
+    if a.action == "onboard":
+        if not a.ssid:
+            sys.exit("usage: unicli camera onboard --ssid SSID [--netns unicli-wifi] [--camera Tapo_Cam_XXXX] "
+                     "[--name NAME]")
+        app.note("cloud-free camera setup: joining its setup Wi-Fi, setting it up, waiting for it on "
+                 f"{a.ssid} (a few minutes)...")
+        r = app.be.call("camera_onboard", ssid=a.ssid, netns=a.netns, camera=a.camera, iface=a.iface,
+                        name=" ".join(rest) or None, rtsp_user=a.user or "tapoadmin")
+        if app.out(r):
+            return
+        for st in r["steps"]:
+            print(st)
+        print(f"\ncamera {r['mac']} adopted at {r['ip']}; stream URLs: unicli camera rtsp {r['mac']}")
+    elif a.action == "rtsp":
+        if len(rest) != 1:
+            sys.exit("usage: unicli camera rtsp DEVICE [--user NAME] [--rotate]")
+        r = app.be.call("camera_rtsp", device=rest[0], user=a.user, rotate=a.rotate)
+        if app.out(r):
+            return
+        print(f"high quality  {r['urls']['high']}\nlow quality   {r['urls']['low']}\nONVIF         {r['onvif']}")
+        print(f"user {r['username']}  password {r['password']}" + ("" if r["enabled"] else
+                                                                  "   (RTSP is OFF: unicli config set DEVICE rtsp=on)"))
+        if a.user or a.rotate:
+            app.note("the camera gets the new account at its next provisioning (seconds)")
+    elif a.action == "adopt-onboarded":
+        if len(rest) != 1:
+            sys.exit("usage: unicli camera adopt-onboarded MAC [--ip ADDR]")
+        r = app.be.call("camera_adopt_onboarded", mac=rest[0], ip=a.ip)
+        if not app.out(r):
+            print(f"adopted {r['mac']}")
+
+
 def cmd_ssh_creds(app: App):
     r = app.be.call("ssh_creds", username=app.a.username, password=app.a.password)
     if app.out(r):
@@ -2523,6 +2558,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="enable config-drift: re-send UniCLI's configuration when a device drifts (default off)")
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
                    "instead of JSON")
+    p = add("camera", cmd_camera, "Tapo cameras without the cloud: set one up, its RTSP/ONVIF stream", dev=False)
+    p.add_argument("action", choices=("onboard", "rtsp", "adopt-onboarded"))
+    p.add_argument("rest", nargs="*", help="onboard: [NAME]; rtsp: DEVICE; adopt-onboarded: MAC")
+    p.add_argument("--ssid", help="onboard: the site network SSID the camera joins (2.4 GHz, WPA2)")
+    p.add_argument("--netns", default="unicli-wifi", help="onboard: the network namespace with the Wi-Fi card "
+                   "(default unicli-wifi)")
+    p.add_argument("--iface", help="onboard: the Wi-Fi interface there (default: its only one)")
+    p.add_argument("--camera", metavar="Tapo_Cam_XXXX", help="onboard: which camera, if several are in setup mode")
+    p.add_argument("--user", help="onboard / rtsp: the RTSP/ONVIF user name (default tapoadmin)")
+    p.add_argument("--rotate", action="store_true", help="rtsp: give the account a new random password")
+    p.add_argument("--ip", help="adopt-onboarded: the camera's address")
     p = add("metrics", cmd_metrics, "metrics in the Prometheus format: print them, or serve them (config)",
             dev=False)
     p.add_argument("action", nargs="?", default="show", choices=("show", "config"))

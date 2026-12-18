@@ -105,6 +105,7 @@ class Driver:
     template_keys: tuple[str, ...] | None = None
     template_port_keys: tuple[str, ...] | None = None
     site_role: str | None = None  # "router", "switch" or "ap": its part of the site networks
+    kind: str | None = None       # what to call a device without a site role (e.g. "camera")
     capabilities: frozenset[str] = frozenset()
     poe_modes: tuple[str, ...] = devcfg.POE_MODES
     max_lags = devcfg.MAX_LAGS
@@ -121,6 +122,10 @@ class Driver:
         """The device's part of the site networks (drivers covering several
         kinds of device decide per device)."""
         return self.site_role
+
+    def device_kind(self, dev: dict) -> str | None:
+        """What the device is, for people: its site role, or the driver's kind."""
+        return self.role(dev) or self.kind
 
     def caps(self, dev: dict) -> frozenset[str]:
         """What the device supports (see capabilities)."""
