@@ -3433,6 +3433,61 @@ class TuiApTest(unittest.TestCase):
         self.assertIn("Format SD card", items)
         self.assertNotIn("Spanning tree", items)
         self.assertNotIn("Locate", items)                              # not a camera capability
+        # Recordings: the clip list, newest first; download one into a directory
+        import tempfile
+        from unicli.tui.forms import Form
+        from unicli.tui.views import Recordings
+        now = int(time.time())
+        calls = []
+        clips = [{"start": now - 3600, "end": now - 3534, "seconds": 66, "kind": "motion"},
+                 {"start": now - 600, "end": now - 420, "seconds": 180, "kind": "motion"}]
+
+        def call(m, **k):
+            calls.append((m, k))
+            if m == "camera_clips":
+                return {"clips": clips, "days": ["20261217"], "sd_card": dev["sd_card"]}
+            if m == "camera_download":
+                if k["start"] == now - 3600:
+                    raise RuntimeError("the camera is busy")
+                return {"file": os.path.join(k["dir"], "cam-x.ts"), "bytes": 3_400_000, "complete": True}
+        t.call = call
+        t.s.popup = lambda bh, bw, title, attr=None: (0, 0, bh, bw)
+        t.view.act_clips()
+        rec = t.overlay
+        self.assertIsInstance(rec, Recordings)
+        for _ in range(100):
+            if not rec.loading:
+                break
+            time.sleep(0.01)
+        drawn.clear()
+        rec.draw(t.s)
+        self.assertTrue(any("180 s" in x for x in drawn) and any("2 recording(s)" in x for x in drawn))
+        self.assertEqual(rec.clips[0]["seconds"], 180)                 # newest first
+        out = tempfile.mkdtemp()
+        rec.key("d")
+        self.assertIsInstance(t.overlay, Form)
+        t.overlay.values["dir"] = out
+        t.overlay.key(10)                                              # Enter: download
+        self.assertIs(t.overlay, rec)
+        rec.worker.join(5)
+        self.assertEqual(calls[-1], ("camera_download", {"device": dev["mac"], "start": now - 600,
+                                                         "end": now - 420, "dir": out}))
+        self.assertEqual(rec.marks[now - 600][0], "saved 3.4 MB")
+        rec.key(258)                                                   # KEY_DOWN; the other clip fails
+        rec.key("d")
+        t.overlay.key(10)
+        rec.worker.join(5)
+        self.assertEqual(rec.marks[now - 3600][0], "failed")
+        self.assertIn("busy", t.status[0])
+        rec.key("p")                                                   # a longer period: asks again
+        for _ in range(100):
+            if not rec.loading:
+                break
+            time.sleep(0.01)
+        self.assertAlmostEqual(calls[-1][1]["start"], time.time() - 3 * 86400, delta=60)
+        rec.key(27)
+        self.assertTrue(rec.closed)
+        t.overlay = None
         t.tab = 0
         t.select_device = lambda mac: None
         t.views[0].key(10)

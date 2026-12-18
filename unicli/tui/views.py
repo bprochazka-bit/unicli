@@ -9,7 +9,7 @@ import time
 
 from ..cli import _acl_rule_text, fmt_bytes, fmt_dur
 from .common import C, fmt_rate, parse_ports, ports_text, vlan_color
-from .forms import BACKSPACE, ENTER, Confirm, Field, Form, Message, heading, info
+from .forms import BACKSPACE, ENTER, ESC, Confirm, Field, Form, Message, heading, info
 from .ports import draw_event, port_membership
 
 
@@ -487,28 +487,7 @@ class SwitchView(ListView):
             apply)
 
     def act_clips(self) -> None:
-        name = self.m.device.get("name") or "camera"
-
-        def work():
-            try:
-                r = self.app.call("camera_clips", device=self.m.mac)
-            except Exception as e:  # noqa: BLE001
-                self.app.say(str(e), C.err)
-                return
-            fmt = lambda t: time.strftime("%m-%d %H:%M:%S", time.localtime(t))  # noqa: E731
-            lines = [(self._sd_text({"sd_card": r.get("sd_card")}).split(" · ")[0], C.text), "",
-                     (f"last 24 hours: {len(r['clips'])} recording(s)", C.accent)]
-            lines += [(f"  {fmt(c['start'])}  {c['seconds']:>5d} s  {c['kind']}", C.text)
-                      for c in r["clips"][-14:]]
-            if len(r["clips"]) > 14:
-                lines.append((f"  ... and {len(r['clips']) - 14} earlier: unicli camera clips", C.dim))
-            days = r.get("days") or []
-            if days:
-                lines += ["", (f"{len(days)} day(s) with recordings, from {days[0][:4]}-{days[0][4:6]}-{days[0][6:]}",
-                               C.dim)]
-            self.app.overlay = Message(f"recordings: {name}", lines, width=70)
-        self.app.say("asking the camera...", C.dim)
-        threading.Thread(target=work, daemon=True).start()
+        self.app.overlay = Recordings(self.app, self.m.mac, self.m.device.get("name") or "camera", self)
 
     def act_format_sd(self) -> None:
         name = self.m.device.get("name") or "the camera"
@@ -1366,3 +1345,126 @@ class SiteView(EventsView):
 
 __all__ = ["VlansView", "SwitchView", "SecurityView", "DevicesView", "StatsView", "EventsView", "SiteView",
            "summarize_port_stats", "BACKSPACE"]
+
+
+PERIODS = [(86400, "last 24 hours"), (3 * 86400, "last 3 days"), (7 * 86400, "last 7 days")]
+
+
+class Recordings:
+    """The recordings on a camera's SD card: ↑↓ pick, ⏎/d download, a all, p period, esc close.
+    Downloads run one after another (the camera serves one download at a time)."""
+
+    def __init__(self, app, mac: str, name: str, view):
+        self.app, self.mac, self.name, self.view = app, mac, name, view
+        self.period, self.clips, self.sd, self.days = 0, [], None, []
+        self.sel, self.closed, self.loading, self.error = 0, False, True, ""
+        self.marks: dict = {}          # clip start -> (text, attr)
+        self.queue: list = []
+        self.lock = threading.Lock()
+        self.worker = None
+        self.load()
+
+    # -- data -------------------------------------------------------------
+    def load(self) -> None:
+        self.loading, self.error = True, ""
+
+        def work():
+            try:
+                r = self.app.call("camera_clips", device=self.mac, start=time.time() - PERIODS[self.period][0])
+                self.clips = list(reversed(r["clips"]))     # newest first
+                self.sd, self.days = r.get("sd_card"), r.get("days") or []
+                self.sel = min(self.sel, max(0, len(self.clips) - 1))
+            except Exception as e:  # noqa: BLE001
+                self.error = str(e)
+            self.loading = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def download(self, clips: list) -> None:
+        last = getattr(self.view, "clip_dir", None) or os.getcwd()
+
+        def submit(v):
+            d = os.path.abspath(os.path.expanduser(v["dir"].strip() or "."))
+            if not os.path.isdir(d):
+                return f"{d}: not a directory"
+            self.view.clip_dir = d
+            with self.lock:
+                for c in clips:
+                    if c["start"] not in [q[0]["start"] for q in self.queue]:
+                        self.queue.append((c, d))
+                        self.marks[c["start"]] = ("queued", C.dim)
+                if self.worker is None or not self.worker.is_alive():
+                    self.worker = threading.Thread(target=self.run, daemon=True)
+                    self.worker.start()
+            self.app.overlay = self          # back to the list
+            return None
+        what = "1 recording" if len(clips) == 1 else f"{len(clips)} recordings"
+        self.app.overlay = Form(f"download {what}", [
+            Field("dir", "save to", last, help="a directory; files NAME-YYYYMMDD-HHMMSS.ts and .wav"),
+            info("The .ts holds the video; its sound is in the .wav beside it "
+                 "(mpv FILE.ts --audio-file=FILE.wav).", C.dim)], submit, width=76, submit_label="download")
+
+    def run(self) -> None:
+        while True:
+            with self.lock:
+                if not self.queue:
+                    return
+                c, d = self.queue.pop(0)
+            self.marks[c["start"]] = ("downloading...", C.warn)
+            try:
+                r = self.app.call("camera_download", device=self.mac, start=c["start"], end=c["end"], dir=d)
+                self.marks[c["start"]] = (f"saved {r['bytes'] / 1e6:.1f} MB" + ("" if r["complete"] else
+                                                                               " (cut short)"), C.ok)
+                self.app.say(f"saved {r['file']}", C.ok)
+            except Exception as e:  # noqa: BLE001
+                self.marks[c["start"]] = ("failed", C.err)
+                self.app.say(f"download: {e}", C.err)
+
+    # -- keys and drawing -----------------------------------------------------
+    def key(self, ch) -> None:
+        if ch == ESC:
+            self.closed = True
+        elif ch in (curses.KEY_DOWN, "j"):
+            self.sel = min(len(self.clips) - 1, self.sel + 1)
+        elif ch in (curses.KEY_UP, "k"):
+            self.sel = max(0, self.sel - 1)
+        elif ch in ("p", "P"):
+            self.period = (self.period + 1) % len(PERIODS)
+            self.load()
+        elif ch in ("r", "R"):
+            self.load()
+        elif self.clips and not self.loading and (ch in ENTER or ch in ("d", "D")):
+            self.download([self.clips[self.sel]])
+        elif self.clips and not self.loading and ch in ("a", "A"):
+            self.download(list(reversed(self.clips)))    # oldest first
+
+    def draw(self, s) -> None:
+        h, _ = s.size
+        rows = max(3, min(max(len(self.clips), 1), h - 12))
+        y, x, bh, bw = s.popup(rows + 7, 78, f"recordings: {self.name}")
+        sd = "" if self.loading else SwitchView._sd_text({"sd_card": self.sd}).split(" · ")[0]
+        head = f"{PERIODS[self.period][1]}: " + ("asking the camera..." if self.loading else
+                                                f"{len(self.clips)} recording(s)")
+        s.put(y + 1, x + 2, head, C.accent, maxw=bw - 4)
+        if sd:
+            s.put(y + 1, x + bw - len(sd) - 3, sd, C.dim)
+        fmt = lambda t: time.strftime("%m-%d %H:%M:%S", time.localtime(t))  # noqa: E731
+        if self.error:
+            s.put(y + 3, x + 2, "✕ " + self.error, C.err, maxw=bw - 4)
+        elif not self.clips and not self.loading:
+            s.put(y + 3, x + 2, "none (p: a longer period)", C.dim)
+        top = max(0, min(self.sel - rows // 2, len(self.clips) - rows))
+        for i, c in enumerate(self.clips[top:top + rows]):
+            sel = top + i == self.sel
+            line = f"{' ▸ ' if sel else '   '}{fmt(c['start'])}  {c['seconds']:>5d} s  {c['kind']:<10}"
+            s.put(y + 3 + i, x + 1, line.ljust(42), C.sel if sel else C.text, maxw=bw - 2)
+            mark = self.marks.get(c["start"])
+            if mark:
+                s.put(y + 3 + i, x + 44, mark[0], mark[1], maxw=bw - 46)
+        if self.days:
+            d0 = self.days[0]
+            s.put(y + bh - 3, x + 2, f"{len(self.days)} day(s) with recordings, from {d0[:4]}-{d0[4:6]}-{d0[6:]}",
+                  C.dim, maxw=bw - 4)
+        if os.geteuid() != 0:
+            s.put(y + bh - 2, x + 2, "downloads need root: sudo unicli tui", C.warn, maxw=bw - 4)
+        keys = " ⏎/d download  a all  p period  esc close "
+        s.put(y + bh - 1, x + bw - len(keys) - 2, keys, C.accent)

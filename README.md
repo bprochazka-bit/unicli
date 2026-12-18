@@ -856,6 +856,8 @@ from the camera's media port (8800) as `NAME-YYYYMMDD-HHMMSS.ts` (MPEG-TS
 as the camera sends it, H.264) and `.wav` (the G.711 audio, which the
 camera puts in the `.ts` under a stream type players skip): `mpv FILE.ts
 --audio-file=FILE.wav`. A download runs at about 15x real time over Wi-Fi.
+In the TUI: Device tab, Recordings (↑↓ pick, ⏎ download, `a` all, `p`
+period: 24 hours, 3 or 7 days); downloads run one after another.
 
 A schedule gives periods per day (`all` or `monday`..`sunday`; a day with
 `[]` records nothing). Recording on motion needs motion detection on.
