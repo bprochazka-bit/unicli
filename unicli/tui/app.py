@@ -20,7 +20,7 @@ from .views import DevicesView, EventsView, SecurityView, SiteView, StatsView, S
 MIN_W, MIN_H = 80, 24
 GLOBAL_HELP = [("Tab / Shift-Tab", "next / previous tab"), ("F1-F12", "jump to a tab: F1-F7 the whole "
                "network (Devices Map Clients Networks Templates Events Backups), F8-F12 the selected device (Ports "
-               "VLANs Switch Security Stats)"),
+               "VLANs Device Security Stats)"),
                ("[ ]", "previous / next device"),
                ("A", "the open alerts (counted in the top bar as '! N alerts · A'), from any tab: x acknowledges "
                      "the selected one, X all, ! back to the event log"), ("r", "refresh now"), ("?", "this help"),
@@ -219,7 +219,7 @@ class TUI:
                 self.draw_tabs(w)
                 self.draw_devline(1, w)
                 if self.not_here():
-                    role = self.roles.get(self.m.device.get("driver"), "")
+                    role = {"ap": "access point"}.get(self.device_role() or "", self.device_role() or "")
                     self.s.put(3, 2, f"{self.view.name}: switch settings; this device is a"
                                      f"{'n' if role[:1] in 'aeiou' else ''} {role or 'device'} "
                                      f"({self.m.device.get('model_display') or ''}).", C.dim, maxw=w - 4)
@@ -235,8 +235,15 @@ class TUI:
 
     def not_here(self) -> bool:
         """The current tab is for switches and the selected device is not one."""
-        drv = (self.m.device or {}).get("driver")
-        return bool(getattr(self.view, "switch_only", False) and drv and self.roles.get(drv, "switch") != "switch")
+        return bool(getattr(self.view, "switch_only", False) and self.device_role() not in (None, "switch"))
+
+    def device_role(self) -> str | None:
+        """switch, ap, router... of the selected device: per device, since one
+        driver (UniFi) runs both switches and access points."""
+        d = self.m.device or {}
+        if not d.get("driver") and not d.get("role"):
+            return None
+        return d.get("role") or self.roles.get(d.get("driver"), "switch")
 
     def draw_tabs(self, w: int) -> None:
         self.s.put(0, 0, " " * w, C.tab)

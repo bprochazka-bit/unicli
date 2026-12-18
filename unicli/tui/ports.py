@@ -116,6 +116,9 @@ class PortsView:
             self.app.say("adopt the device before changing its ports", C.warn)
             return
         n = p["port"]
+        if "ports" not in cfg:
+            self.app.say("this device's ports follow the site networks; they are not set per port", C.warn)
+            return
         pc = cfg["ports"].get(str(n))
         if pc is None:
             self.app.say(f"port {n} is not in the configuration yet", C.warn)
@@ -176,7 +179,11 @@ class PortsView:
     def draw(self, y: int, h: int, w: int) -> None:
         d = self.m.device
         if not self.m.ports:
-            self.s.put(y + 1, 2, "no port data yet" if d else "no device selected", C.dim)
+            if d and d.get("role") not in (None, "switch") and d.get("last_seen"):
+                self.s.put(y + 1, 2, "this device reports no wired ports to manage", C.dim)
+                self.s.put(y + 2, 2, "reboot, upgrade and its other actions are on the Device tab", C.dim)
+            else:
+                self.s.put(y + 1, 2, "no port data yet" if d else "no device selected", C.dim)
             return
         bottom = y + h
         y = self.draw_chassis(y, w, d) + 1

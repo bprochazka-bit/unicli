@@ -2123,7 +2123,8 @@ class Controller:
         want = self.desired_version(d) if drv else None
         return {
             "mac": d["mac"], "name": d["name"], "model": d["model"], "model_display": d["model_display"],
-            "driver": d.get("driver") or drivers.DEFAULT,
+            "driver": d.get("driver") or drivers.DEFAULT, "role": drv.role(d) if drv else None,
+            "ports": len(drv.ports(d)) if drv else 0,
             "ip": d["ip"], "version": d["version"], "state": d["state"], "online": self.is_online(d),
             "last_seen": d["last_seen"], "last_discovered": d["last_discovered"],
             "uptime": inf.get("uptime"), "in_sync": (want == d["cfgversion"]) if want else None,
@@ -2144,7 +2145,7 @@ class Controller:
             "serial": d["serial"], "first_seen": d["first_seen"], "adopted_at": d["adopted_at"],
             "provisioned_at": d["provisioned_at"], "cfgversion": d["cfgversion"],
             "desired_cfgversion": self.desired_version(d),
-            "ports": len(drv.ports(d)), "capabilities": sorted(drv.caps(d)), "role": drv.role(d),
+            "capabilities": sorted(drv.caps(d)),
         })
         return res
 

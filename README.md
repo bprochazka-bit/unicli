@@ -230,13 +230,13 @@ port, and recent events.
 Everything the CLI can change can also be done from the TUI. It is
 organised in tabs (Tab / Shift-Tab, or F1-F12): first the whole network
 (F1-F7: Devices, Map, Clients, Networks, Templates, Events, Backups), then,
-after a `│` in the tab bar, the selected device (F8-F12: Ports, VLANs, Switch,
+after a `│` in the tab bar, the selected device (F8-F12: Ports, VLANs, Device,
 Security, Stats). It opens on Devices, or on Ports with `unicli tui
 DEVICE`.
 
 | Tab | Shows | Does |
 |---|---|---|
-| Devices | every device the controller knows, adopted or not | Enter manages an adopted device or adopts a new one (optionally with a template); `n` renames it; `s` scans the network |
+| Devices | every device the controller knows, adopted or not | Enter manages an adopted device (its Ports tab, or the Device tab for one without ports, such as most access points) or adopts a new one (optionally with a template); `n` renames it; `s` scans the network |
 | Map | the topology map, as `unicli topology --map` (reloaded every 30 s) | arrows / PgUp / PgDn / Home / End scroll, `t` layout (auto / across / down), `f` fits the window width or shows full size, `r` reloads |
 | Clients | every host on the site networks, as `unicli clients` (reloaded every 15 s) | `s` / `S` sort column / reverse, `/` filter, `o` online only, `w` all / Wi-Fi / wired, `u` unmanaged only, `a` only hosts at one access point or switch (port), picked from a list (again to clear), `n` only hosts new this week, `!` only hosts with an open alert (marked `!`); Enter shows a host's details and recent changes, `h` its history, `e` sets its friendly name, `x` acknowledges its alerts; `d` reserves its address, `D` removes the reservation, `m` allows it by MAC authentication (or changes its VLAN), `M` removes that |
 | Networks | every site VLAN and each router, switch and access point's part of it | read-only; change site VLANs with `unicli site` |
@@ -245,12 +245,14 @@ DEVICE`.
 | Backups | the schedule and the backups kept, with what each holds | `b` backs up now, `u` restores a device's configuration from the selected backup (picked from a list, then confirmed), `c` sets the schedule, how many to keep, which devices and whether UniCLI's database is included |
 | Ports | front panel, port table, details, events | Enter edits the port: name, enabled, PoE, speed, isolation, 802.1X mode, and VLANs (per VLAN untagged / tagged / not a member, or "tag all"). `L` locate, `p` PoE power-cycle, `c` clear counters, `i` details on small screens |
 | VLANs | VLAN list and a VLAN × port membership grid | `a` add, Enter rename, `x` delete, `m` move management to the VLAN |
-| Switch | each setting with its current value | edit name/LEDs, management address (DHCP/static), STP, LLDP/jumbo, SNMP, syslog/NTP, LAGs, mirroring; actions: locate, re-send configuration, reboot, firmware upgrade (file or URL), show the SSH login, forget |
+| Device | the device's actions, and a switch's settings with their current values | switches: edit name/LEDs, management address (DHCP/static), STP, LLDP/jumbo, SNMP, syslog/NTP, LAGs, mirroring; every device: the actions it supports (locate, re-send configuration, reboot, firmware upgrade (file or URL), show the SSH login, forget) |
 | Security | 802.1X and the ACL rules | edit 802.1X and its RADIUS profile or servers; `a` add an IP or MAC rule, Enter edit, `x` delete, `+`/`-` reorder |
 | Stats | stored history for 1h/6h/24h/7d (←→) | CPU, memory, PoE, and per-port uptime, average/peak rates, errors |
 
-VLANs, Switch and Security are switch settings: with a router or an access
-point selected they point to the Networks tab instead.
+VLANs and Security are switch settings: with a router or an access point
+selected they point to the Networks tab instead. The Device tab shows only
+the actions for them. An access point or router with ports still shows them
+on the Ports tab; their VLANs follow the site networks.
 
 **Several devices.** The TUI shows one device at a time; its name is on the
 second line, with `(2/3 [ ])` when more are adopted. Press `[` and `]` on
@@ -813,7 +815,7 @@ unicli alerts enable firmware-available   # check daily and alert
 ```
 
 In the TUI a `↑` after the version on the Devices tab marks newer
-firmware, the Switch tab's "Upgrade firmware" shows the version, and its
+firmware, the Device tab's "Upgrade firmware" shows the version, and its
 form comes with the download URL and SHA-256 filled in. A device
 upgraded since the last check counts as up to date (and its alert is
 acknowledged). It lists each device's running and latest firmware, and for each device

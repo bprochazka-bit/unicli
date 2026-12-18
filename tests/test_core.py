@@ -276,7 +276,7 @@ class TuiTabsTest(unittest.TestCase):
         with unittest.mock.patch.object(appmod, "Screen", lambda win: None):
             t = TUI(None, be, None, m, None)
             self.assertEqual([v.name for v in t.views], ["Devices", "Map", "Clients", "Networks", "Templates",
-                                                         "Events", "Backups", "Ports", "VLANs", "Switch", "Security",
+                                                         "Events", "Backups", "Ports", "VLANs", "Device", "Security",
                                                          "Stats"])
             self.assertEqual(t.view.name, "Devices")                   # the whole network first
             self.assertEqual(t.views[t.device_tabs].name, "Ports")
@@ -2429,6 +2429,65 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(acks[-1], {"all": True})
         v.key("!")
         self.assertFalse(v.alerts_mode)
+
+
+class TuiApTest(unittest.TestCase):
+    """An access point run by the UniFi driver (a "switch" driver) on the device tabs."""
+
+    def make(self, dev, cfg, ports):
+        import unicli.tui.app as appmod
+        from unicli.tui.app import TUI
+        from unicli.tui.model import Model
+        drivers = [{"name": "unifi", "role": "switch"}]
+        be = SimpleNamespace(mode="service", call=lambda m, **k: drivers if m == "drivers" else [])
+        m = Model()
+        m.mac, m.device, m.cfg, m.ports = dev["mac"], dev, cfg, ports
+        m.all_devices = m.devices = [dev]
+        drawn = []
+        with unittest.mock.patch.object(appmod, "Screen", lambda win: None):
+            t = TUI(None, be, None, m, None)
+        t.s = SimpleNamespace(put=lambda y, x, txt, a=0, maxw=None: drawn.append(txt) or x + len(txt),
+                              hbar=lambda *a, **k: None, size=(30, 100))
+        return t, drawn
+
+    def test_ap_tabs(self):
+        dev = {"mac": "02:00:00:00:fa:01", "name": "ap1", "driver": "unifi", "role": "ap", "state": "adopted",
+               "version": "6.6.73", "capabilities": ["locate", "reboot", "reset", "upgrade", "ssh_login"],
+               "ports": 0}
+        t, drawn = self.make(dev, {"name": "ap1", "vlans": {}}, [])
+        for v in t.views[t.device_tabs:]:
+            t.tab = t.views.index(v)
+            drawn.clear()
+            if t.not_here():
+                self.assertNotEqual(v.name, "Device")
+                continue
+            v.draw(2, 25, 100)                                        # no KeyError on a config without ports
+        t.goto("Device")
+        labels = [i[0] for i in t.view.items()]
+        self.assertIn("Upgrade firmware", labels)
+        self.assertNotIn("Spanning tree", labels)                     # switch settings are not offered
+        self.assertTrue(t.not_here() is False)
+        t.goto("VLANs")
+        self.assertTrue(t.not_here())
+        # Enter on the Devices tab: an AP without ports opens the Device tab, one with ports opens Ports
+        t.tab = 0
+        t.select_device = lambda mac: None
+        t.views[0].key(10)
+        self.assertEqual(t.view.name, "Device")
+        dev["ports"] = 2
+        t.tab = 0
+        t.views[0].key(10)
+        self.assertEqual(t.view.name, "Ports")
+
+    def test_router_actions_follow_caps(self):
+        dev = {"mac": "02:00:00:00:fa:02", "name": "gw", "driver": "opnsense", "role": "router",
+               "state": "adopted", "capabilities": ["vlans"], "ports": 4}
+        t, _ = self.make(dev, {"name": "gw"}, [])
+        t.goto("Device")
+        labels = [i[0] for i in t.view.items()]
+        self.assertNotIn("Upgrade firmware", labels)
+        self.assertNotIn("Reboot", labels)
+        self.assertIn("remove it from UniCLI (the device is not reset)", [i[1] for i in t.view.items()])
 
 
 class FirmwareTest(unittest.TestCase):

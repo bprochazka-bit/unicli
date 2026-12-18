@@ -1,4 +1,4 @@
-"""VLANs, Switch, Security, Devices, Stats and Events tabs."""
+"""VLANs, Device, Security, Devices, Stats and Events tabs."""
 
 from __future__ import annotations
 
@@ -197,8 +197,7 @@ STP_PRIORITIES = [(p, str(p)) for p in range(0, 61441, 4096)]
 
 
 class SwitchView(ListView):
-    switch_only = True
-    name = "Switch"
+    name = "Device"
     hints = [("↑↓", "item"), ("⏎", "edit / run")]
     help = [("↑↓", "select a setting or action"), ("Enter / e", "edit the setting, or run the action")]
 
@@ -211,7 +210,7 @@ class SwitchView(ListView):
         sl = cfg.get("syslog") or {}
         lags = cfg.get("lags") or {}
         mirror = cfg.get("mirror")
-        return [
+        settings = [
             ("Settings", "", None, "heading"),
             ("General", f"name {cfg.get('name')} · LEDs {'on' if cfg.get('led', True) else 'off'}",
              self.form_general, "setting"),
@@ -229,17 +228,26 @@ class SwitchView(ListView):
              or "none", self.form_lags, "setting"),
             ("Port mirroring", f"port {mirror['source']} → port {mirror['destination']}" if mirror else "off",
              self.form_mirror, "setting"),
+        ]
+        caps = set(d.get("capabilities") or ())
+        what = {"ap": "access point", "router": "router"}.get(self.app.device_role() or "switch", "switch")
+        actions = [
             ("Actions", "", None, "heading"),
-            ("Locate", "flashing" if d.get("locating") else "flash the LEDs to find the switch",
+            ("Locate", "flashing" if d.get("locating") else f"flash the LEDs to find the {what}",
              self.app.toggle_locate, "action"),
             ("Re-send configuration", "force a full provision", self.act_provision, "action"),
-            ("Reboot", "restart the switch (a few minutes)", self.act_reboot, "action"),
+            ("Reboot", f"restart the {what} (a few minutes)", self.act_reboot, "action"),
             ("Upgrade firmware", f"running {d.get('version') or '?'}" + (
                 f" · {self.app.firmware[d['mac']]['latest']} available"
                 if self.app.firmware.get(d["mac"], {}).get("available") else ""), self.form_upgrade, "action"),
             ("SSH login", "show the login pushed to devices", self.act_ssh, "action"),
-            ("Forget", "factory-reset the switch and remove it", self.act_forget, "danger"),
+            ("Forget", f"factory-reset the {what} and remove it" if "reset" in caps
+             else "remove it from UniCLI (the device is not reset)", self.act_forget, "danger"),
         ]
+        need = {self.app.toggle_locate: "locate", self.act_reboot: "reboot", self.form_upgrade: "upgrade",
+                self.act_ssh: "ssh_login"}
+        actions = [a for a in actions if need.get(a[2]) is None or need[a[2]] in caps]
+        return (settings if self.app.device_role() in (None, "switch") else []) + actions
 
     def count(self) -> int:
         return len(self.items()) if self.m.cfg else 0
@@ -414,7 +422,7 @@ class SwitchView(ListView):
         self.app.command("provision", "provision")
 
     def act_reboot(self) -> None:
-        self.app.overlay = Confirm("reboot", ["Reboot the switch?",
+        self.app.overlay = Confirm("reboot", [f"Reboot {self.m.device.get('name') or 'the device'}?",
                                               "Traffic stops until it is back, usually a few minutes."],
                                    lambda: self.app.command("reboot", "reboot", follow=False), danger=True)
 
@@ -464,7 +472,7 @@ class SwitchView(ListView):
                 params["url"] = src
             self.app.overlay = Confirm("upgrade firmware", [
                 f"Flash {os.path.basename(src)} to {d.get('name')} (running {d.get('version')})?",
-                "The switch downloads the image, verifies it, flashes it and reboots. "
+                "The device downloads the image, verifies it, flashes it and reboots. "
                 "Expect several minutes without traffic."],
                 lambda: self.app.command("upgrade", "upgrade", follow=False, **params), danger=True)
             return None
@@ -475,10 +483,10 @@ class SwitchView(ListView):
                     "filled in. The device must reach the internet; otherwise download it here and pick the file.")]
               if new else []),
             Field("kind", "source", "url" if new else "file", "choice",
-                  [("file", "local file (served by the controller)"), ("url", "URL the switch can reach")]),
+                  [("file", "local file (served by the controller)"), ("url", "URL the device can reach")]),
             Field("source", "path / URL", new.get("url") or ""),
             Field("sha256", "SHA-256 (optional)", new.get("sha256") or "",
-                  help="checked before sending (file) or by the switch (URL)"),
+                  help="checked before sending (file) or by the device (URL)"),
         ], submit, width=72, submit_label="next")
 
 
@@ -713,7 +721,7 @@ class DevicesView(ListView):
                 return True
             if d["state"] == "adopted":
                 self.app.select_device(d["mac"])
-                self.app.goto("Ports")
+                self.app.goto("Ports" if d.get("ports") or d.get("role") in (None, "switch") else "Device")
             else:
                 self.form_adopt(d)
         elif ch == "s":
@@ -722,7 +730,7 @@ class DevicesView(ListView):
             self.form_rename(d)
         elif ch in ("x", curses.KEY_DC) and d:
             if d["state"] == "adopted":
-                self.app.say("use Switch → Forget to remove an adopted device", C.warn)
+                self.app.say("use Device → Forget to remove an adopted device", C.warn)
             else:
                 self.app.overlay = Confirm("remove device", [f"Remove {d['mac']} from the list?"],
                                            lambda: self._remove(d["mac"]))
@@ -847,7 +855,7 @@ class DevicesView(ListView):
         if ny < y + h:
             msg = ("scanning..." if self.scanning else
                    "▶ = the device the other tabs show.  Enter manages an adopted device or adopts a new one."
-                   + ("  ↑ = newer firmware is out (Switch tab: Upgrade firmware)"
+                   + ("  ↑ = newer firmware is out (Device tab: Upgrade firmware)"
                       if any(f.get("available") for f in self.app.firmware.values()) else ""))
             self.s.put(ny, 4, msg, C.dim, maxw=w - 6)
 
