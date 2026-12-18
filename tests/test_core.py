@@ -3408,6 +3408,45 @@ class TapoTest(unittest.TestCase):
         self.assertEqual(st["rebooted"], 1)
 
 
+class CameraCliTest(unittest.TestCase):
+    def test_delete_downloads(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from unicli import cli
+        calls = []
+        clips = [{"start": 1000, "end": 1066, "seconds": 66, "kind": "motion", "downloaded": None},
+                 {"start": 2000, "end": 2180, "seconds": 180, "kind": "motion", "downloaded": "/d/cam-2.ts"},
+                 {"start": 3000, "end": 3060, "seconds": 60, "kind": "motion", "downloaded": "/d/cam-3.ts"}]
+
+        class Be:
+            mode = "service"
+
+            def call(self, method, **kw):
+                calls.append((method, kw))
+                if method == "camera_clips":
+                    return {"clips": clips, "start": 0, "end": 4000, "days": [], "sd_card": None}
+                if method == "camera_delete_download":
+                    f = {2000: "/d/cam-2", 3000: "/d/cam-3"}[kw["start"]]
+                    return {"removed": [f + ".ts", f + ".wav"]}
+                raise AssertionError(method)
+
+        def run(*args):
+            app = cli.App(cli.build_parser().parse_args(["camera", "delete", "cam", *args]), Be(), None)
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                cli.cmd_camera(app)
+            return out.getvalue()
+        deleted = lambda: [kw["start"] for m, kw in calls if m == "camera_delete_download"]  # noqa: E731
+        for bad in ((), ("--clip", "1"), ("--clip", "4")):          # say which; not saved; no such clip
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                run(*bad)
+        self.assertEqual(deleted(), [])
+        self.assertIn("deleted /d/cam-2.ts, /d/cam-2.wav", run("--clip", "2"))
+        self.assertEqual(deleted(), [2000])
+        calls.clear()
+        run("--all")                                                 # only the clips with a copy
+        self.assertEqual(deleted(), [2000, 3000])
+
+
 class TuiApTest(unittest.TestCase):
     """An access point run by the UniFi driver (a "switch" driver) on the device tabs."""
 

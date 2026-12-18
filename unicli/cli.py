@@ -2259,6 +2259,35 @@ def _camera_download(app: App, device: str, clips: list, fmt) -> None:
                  "(both together: mpv FILE.ts --audio-file=FILE.wav)")
 
 
+def _camera_delete(app: App, device: str, clips: list, fmt) -> None:
+    """Delete the downloaded copies (.ts and .wav) of --clip N or --all; the camera keeps its recordings."""
+    a = app.a
+    if a.clip:
+        bad = [n for n in a.clip if not 1 <= n <= len(clips)]
+        if bad:
+            sys.exit(f"--clip: 1 .. {len(clips)} (unicli camera clips lists them)" if clips else
+                     "no recordings in that time (see: unicli camera clips DEVICE --since 3d)")
+        pick = [clips[n - 1] for n in a.clip]
+        unsaved = [n for n, c in zip(a.clip, pick) if not c.get("downloaded")]
+        if unsaved:
+            sys.exit(f"--clip {', '.join(map(str, unsaved))}: no downloaded copy to delete "
+                     "(the camera's own recordings go only all at once: unicli camera sd DEVICE --format)")
+    else:
+        pick = [c for c in clips if c.get("downloaded")]
+        if not pick:
+            sys.exit("no downloaded copies in that time")
+    out = []
+    for c in pick:
+        r = app.be.call("camera_delete_download", device=device, start=c["start"])
+        out.append(r)
+        if not a.json:
+            print(f"{fmt(c['start'])}: deleted " + ", ".join(r["removed"]), flush=True)
+    if a.json:
+        app.out({"deleted": out})
+    else:
+        app.note("the recordings on the camera stay (download them again: unicli camera download)")
+
+
 def cmd_camera(app: App):
     """unicli camera onboard --ssid SSID | rtsp DEVICE [--user U] [--rotate] | adopt-onboarded MAC [--ip IP]"""
     a, rest = app.a, app.a.rest
@@ -2286,10 +2315,13 @@ def cmd_camera(app: App):
                                                                   "   (RTSP is OFF: unicli config set DEVICE rtsp=on)"))
         if a.user or a.rotate:
             app.note("the camera gets the new account at its next provisioning (seconds)")
-    elif a.action in ("clips", "download"):
+    elif a.action in ("clips", "download", "delete"):
         if len(rest) != 1:
             sys.exit(f"usage: unicli camera {a.action} DEVICE [--date YYYY-MM-DD | --since 2h]"
-                     + (" [--clip N]... [--all] [--dir DIR]" if a.action == "download" else ""))
+                     + {"download": " [--clip N]... [--all] [--dir DIR]",
+                        "delete": " --clip N... | --all"}.get(a.action, ""))
+        if a.action == "delete" and not (a.clip or a.all):
+            sys.exit("delete: say which: --clip N (numbers as camera clips lists them) or --all")
         if a.date:
             try:
                 t0 = time.mktime(time.strptime(a.date, "%Y-%m-%d"))
@@ -2302,6 +2334,9 @@ def cmd_camera(app: App):
         fmt = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))  # noqa: E731
         if a.action == "download":
             _camera_download(app, rest[0], r["clips"], fmt)
+            return
+        if a.action == "delete":
+            _camera_delete(app, rest[0], r["clips"], fmt)
             return
         if app.out(r):
             return
@@ -2641,14 +2676,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--text", action="store_true", help="notify add webhook: send plain text (e.g. ntfy) "
                    "instead of JSON")
     p = add("camera", cmd_camera, "Tapo cameras without the cloud: set one up, its RTSP/ONVIF stream", dev=False)
-    p.add_argument("action", choices=("onboard", "rtsp", "clips", "download", "sd", "adopt-onboarded"))
-    p.add_argument("rest", nargs="*", help="onboard: [NAME]; rtsp / clips / download / sd: DEVICE; "
+    p.add_argument("action", choices=("onboard", "rtsp", "clips", "download", "delete", "sd", "adopt-onboarded"))
+    p.add_argument("rest", nargs="*", help="onboard: [NAME]; rtsp / clips / download / delete / sd: DEVICE; "
                    "adopt-onboarded: MAC")
-    p.add_argument("--date", help="clips / download: one day, YYYY-MM-DD (default: the last 24 hours)")
-    p.add_argument("--since", help="clips / download: from this long ago (e.g. 2h, 3d)")
+    p.add_argument("--date", help="clips / download / delete: one day, YYYY-MM-DD (default: the last 24 hours)")
+    p.add_argument("--since", help="clips / download / delete: from this long ago (e.g. 2h, 3d)")
     p.add_argument("--clip", type=int, action="append", metavar="N",
-                   help="download: clip N as camera clips numbers it (repeatable; default: the latest)")
-    p.add_argument("--all", action="store_true", help="download: every clip in that time")
+                   help="download / delete: clip N as camera clips numbers it (repeatable; download "
+                        "default: the latest)")
+    p.add_argument("--all", action="store_true", help="download: every clip in that time; delete: every "
+                   "downloaded copy in that time (delete removes UniCLI's .ts/.wav, not the camera's recording)")
     p.add_argument("--dir", help="download: where to save (default: here); NAME-YYYYMMDD-HHMMSS.ts and .wav")
     p.add_argument("--format", action="store_true", help="sd: erase and format the card (with --yes)")
     p.add_argument("--yes", action="store_true", help="sd --format: yes, erase the recordings")

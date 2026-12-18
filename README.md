@@ -848,6 +848,7 @@ unicli config set CAM recording=schedule \
     record_schedule='{"all": ["0000-0700 continuous", "0700-2400 motion"], "sunday": []}'
 unicli camera clips CAM [--date 2026-12-17 | --since 3h]   # the recordings on the card
 unicli camera download CAM [--since 3d] [--clip N]... [--all] [--dir DIR]   # default: the latest clip
+unicli camera delete CAM [--since 3d] --clip N... | --all  # delete downloaded copies (.ts + .wav)
 unicli camera sd CAM [--format --yes]                       # card status; format it (erases it)
 ```
 
