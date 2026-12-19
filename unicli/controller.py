@@ -1929,6 +1929,47 @@ class Controller:
                 best[r["mac"]] = (rank, label)
         return {m: v[1] for m, v in best.items()}
 
+    def addresses_of(self, mac: str) -> list[str]:
+        """Where a MAC is now, by its layer-2 address: this host's ARP table,
+        the routers' ARP tables and DHCP leases, then recent sightings by the
+        devices, most trustworthy first. Used to follow a device whose address
+        changed (moved to another network, a new DHCP lease)."""
+        mac = mac.lower()
+        out = []
+        try:
+            with open("/proc/net/arp") as f:
+                for ln in f.readlines()[1:]:
+                    w = ln.split()
+                    if len(w) >= 4 and w[3].lower() == mac and w[2] != "0x0":
+                        out.append(w[0])
+        except OSError:
+            pass
+        for d in self.store.devices():
+            if d["state"] != "adopted" or not d.get("last_inform"):
+                continue
+            try:
+                raw = json.loads(d["last_inform"])
+            except ValueError:
+                continue
+            out += [a["ip"] for a in raw.get("arp", []) if isinstance(a, dict)
+                    and str(a.get("mac", "")).lower() == mac and a.get("ip")]
+        for d, drv in self._dhcp_servers():
+            try:
+                out += [le["ip"] for le in drv.dhcp_leases(d) if str(le.get("mac", "")).lower() == mac]
+            except Exception:  # noqa: BLE001 -- a router that does not answer
+                pass
+        out += [r["ip"] for r in self.store.query("SELECT ip FROM clients WHERE mac=? AND ip IS NOT NULL "
+                                                  "AND last_seen>=? ORDER BY last_seen DESC",
+                                                  (mac, time.time() - 86400))]
+        good = []
+        for ip in out:
+            try:
+                if ipaddress.IPv4Address(ip) and ip not in good:
+                    good.append(ip)
+            except ValueError:
+                pass
+        return good
+
     def _dhcp_servers(self) -> list[tuple[dict, Driver]]:
         out = []
         for d in self.store.devices():
@@ -2729,6 +2770,8 @@ class Controller:
         for m, h in hosts.items():
             dev = devs.get(m)
             h["managed"] = (dev.get("name") or m) if dev and dev.get("state") == "adopted" else own.get(m)
+            if dev and dev.get("state") == "adopted" and dev.get("ip") and self.is_online(dev):
+                h["ip"] = dev["ip"]      # where UniCLI reaches it now beats older sightings
             if not h["managed"]:   # a radio or BSSID of a managed AP (seen on another AP over mesh)
                 h["managed"] = next((n for b, n in bases if sibling_mac(m, b)), None)
             h["hostname"] = (h["managed"] or h.pop("_res_name", None) or h.pop("_auth_name", None)

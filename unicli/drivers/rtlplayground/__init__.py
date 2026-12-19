@@ -208,6 +208,9 @@ class RTLPlaygroundDriver(PushDriver):
         raw["startup"] = [ln for ln in c.config().split("\n") if ln.strip() and not ln.startswith("passwd")]
         return raw
 
+    def reported_mac(self, raw: dict) -> str | None:
+        return str((raw.get("info") or {}).get("mac_address") or "").lower() or None
+
     @staticmethod
     def port_numbers(raw: dict) -> list[int]:
         return sorted(int(p["port"]) for p in raw.get("ports", []))
@@ -235,7 +238,11 @@ class RTLPlaygroundDriver(PushDriver):
                         leases.append((int(w[0]) if w[0].isdigit() else 0, w[2]))
         except OSError:
             pass
-        return list(dict.fromkeys(arp + [ip for _, ip in sorted(leases, reverse=True)]))
+        try:
+            known = self.ctl.addresses_of(mac)       # the routers' ARP tables and leases, sightings
+        except Exception:  # noqa: BLE001
+            known = []
+        return list(dict.fromkeys(arp + known + [ip for _, ip in sorted(leases, reverse=True)]))
 
     def _read(self, dev: dict) -> tuple[RTLPlayground, dict]:
         c = self._login(dev)

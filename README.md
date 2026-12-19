@@ -1120,8 +1120,9 @@ unicli clients unname 02:00:00:00:fa:01
 ```
 
 A host without internet (an OPNsense router) may still ask the router for
-DNS, DHCP and the time, and reach everything on its own network (that
-traffic does not pass the router); the rest is blocked. Its time queries
+DNS, DHCP and the time, and reach its own network and multicast (service
+announcements such as mDNS, which HomeKit uses; on a bridged LAN the
+router filters between its ports too); the rest is blocked. Its time queries
 to any server are redirected to the router's ntpd, so a camera that only
 sets its clock from internet time servers keeps the right time. The rules
 go by the host's reserved address (`unicli clients reserve` first; a new

@@ -105,12 +105,17 @@ def blocked_hosts(net: dict) -> list[dict]:
     return [r for r in net.get("reservations") or [] if r.get("internet") is False]
 
 
+HOST_RULE_KEYS = ("sequence", "action", "source_net", "destination_net", "destination_port")
+
+
 def host_rules(net: dict, ifname: str) -> tuple[dict[str, dict], dict[str, dict]]:
     """Hosts without internet (reservations with internet False): (filter rules,
     destination NAT rules) by description. Each host may ask the router for DNS,
-    DHCP and the time, and is blocked from everything else beyond its own
-    network (traffic inside the network does not pass the router). Its time
-    queries to any server are answered by the router's ntpd."""
+    DHCP and the time, and reach its own network and multicast (service
+    announcements such as mDNS, which HomeKit uses); the rest is blocked. A
+    bridged LAN filters traffic between its ports too, so the local rules
+    matter there. Its time queries to any server are answered by the
+    router's ntpd."""
     rules, nat = {}, {}
     router = str(ipaddress.IPv4Interface(net["subnet"]).ip) if net.get("subnet") else None
     for r in blocked_hosts(net):
@@ -124,7 +129,10 @@ def host_rules(net: dict, ifname: str) -> tuple[dict[str, dict], dict[str, dict]
         rule("dns", "pass", 10, "TCP/UDP", "(self)", "53")
         rule("dhcp", "pass", 11, "UDP", "(self)", "67")
         rule("ntp", "pass", 12, "UDP", "(self)", "123")
-        rule("block", "block", 13)
+        if net.get("subnet"):
+            rule("local", "pass", 13, dest=str(ipaddress.IPv4Interface(net["subnet"]).network))
+        rule("multicast", "pass", 14, dest="224.0.0.0/4")
+        rule("block", "block", 15)
         if router:
             desc = f"{MARK} no-internet ntp {m} {ip}"
             nat[desc] = {"interface": ifname, "ipprotocol": "inet", "protocol": "udp",
@@ -675,14 +683,17 @@ class OPNsenseDriver(PushDriver):
             if r["descr"] not in want_nat:
                 api.change(f"firewall/d_nat/delRule/{r['uuid']}")
                 fdirty = nat_dirty = True
-        have = {r["description"] for r in rules}
+        # a host rule whose settings changed (its place, what it lets through) is replaced
+        stale = {r["uuid"] for r in rules if r["description"] in want and " no-internet " in r["description"]
+                 and any(str(r.get(k, "")) != want[r["description"]][k] for k in HOST_RULE_KEYS)}
+        have = {r["description"] for r in rules if r["uuid"] not in stale}
+        for r in rules:
+            if r["description"] not in want or r["uuid"] in stale:
+                api.change(f"firewall/filter/delRule/{r['uuid']}")
+                fdirty = True
         for desc, rule in want.items():
             if desc not in have:
                 api.change("firewall/filter/addRule", {"rule": rule})
-                fdirty = True
-        for r in rules:
-            if r["description"] not in want:
-                api.change(f"firewall/filter/delRule/{r['uuid']}")
                 fdirty = True
         if nat_dirty:
             api.change("firewall/d_nat/apply")

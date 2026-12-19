@@ -441,9 +441,51 @@ class PushDriver(Driver):
             raw, fields = self.poll(store.get_device(mac))
         except Exception as e:  # noqa: BLE001
             log.warning("%s: status poll failed: %s", mac, e)
-            return
+            found = self._relocate(store.get_device(mac))
+            if not found:
+                return
+            raw, fields = found
         with ctl.lock:
             ctl.observe(mac, raw, **fields)
+
+    RELOCATE_EVERY = 120     # seconds between two searches for a device that stopped answering
+
+    def reported_mac(self, raw: dict) -> str | None:
+        """The MAC the device's own status names (None: it does not say)."""
+        return None
+
+    def _relocate(self, dev: dict):
+        """The device stopped answering at its address: look for its MAC
+        elsewhere (ARP tables, DHCP leases) and poll it there. Returns (raw,
+        fields) with the new address recorded, or None."""
+        import logging
+        import time
+        if not dev or not dev.get("mac"):
+            return None
+        mac = dev["mac"]
+        tried = getattr(self, "_relocated", None)
+        if tried is None:
+            tried = self._relocated = {}
+        if time.time() - tried.get(mac, 0) < self.RELOCATE_EVERY:
+            return None
+        tried[mac] = time.time()
+        for ip in self.ctl.addresses_of(mac):
+            if ip == dev.get("ip"):
+                continue
+            try:
+                raw, fields = self.poll({**dev, "ip": ip})
+            except Exception:  # noqa: BLE001
+                continue
+            said = self.reported_mac(raw)
+            if said and said.lower() != mac:
+                continue
+            with self.ctl.lock:
+                self.store.upsert_device(mac, ip=ip)
+                self.store.event(mac, "moved", f"found at {ip} by its MAC (was {dev.get('ip')})")
+            logging.getLogger("unicli").warning("%s: found at %s (was %s)", mac, ip, dev.get("ip"))
+            tried.pop(mac, None)
+            return raw, {**fields, "ip": ip}
+        return None
 
     def changed(self, mac: str) -> None:
         self._queued.add(mac)

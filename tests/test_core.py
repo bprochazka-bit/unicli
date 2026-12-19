@@ -1808,6 +1808,9 @@ class SiteNetworkTest(unittest.TestCase):
         seen("02:00:00:00:aa:31", self.SW, port=4, vlan=0)                       # too far off: a host
         hs = {h["mac"]: h for h in ctl.api_hosts()["hosts"]}
         self.assertEqual((hs["02:00:00:00:aa:03"]["managed"], hs["02:00:00:00:aa:31"]["managed"]), ("hall-ap", None))
+        st.execute("UPDATE clients SET ip=? WHERE mac=?", ("192.168.1.77", ap))       # an old sighting of another address
+        st.upsert_device(ap, ip="192.168.1.88", last_seen=time.time())          # where UniCLI polls it now
+        self.assertEqual(next(h for h in ctl.api_hosts()["hosts"] if h["mac"] == ap)["ip"], "192.168.1.88")
         from unicli.controller import sibling_mac
         self.assertTrue(sibling_mac("ba:00:00:00:0e:83", "a8:00:00:00:0e:81"))    # first byte made local
         self.assertFalse(sibling_mac("5c:00:00:00:0e:83", "a8:00:00:00:0e:81"))   # other vendor
@@ -2091,9 +2094,11 @@ class SiteNetworkTest(unittest.TestCase):
         self.assertIs(ctl.networks()["0"]["reservations"][0]["internet"], False)
         by = {x["description"]: x for x in opn.rules}
         self.assertEqual(sorted(by), [f"unicli no-internet {w} {cam} 192.168.1.181"
-                                   for w in ("block", "dhcp", "dns", "ntp")])
-        self.assertEqual([by[f"unicli no-internet {w} {cam} 192.168.1.181"]["sequence"] for w in ("dns", "dhcp", "ntp", "block")],
-                         ["10", "11", "12", "13"])
+                                   for w in ("block", "dhcp", "dns", "local", "multicast", "ntp")])
+        self.assertEqual([by[f"unicli no-internet {w} {cam} 192.168.1.181"]["sequence"] for w in ("dns", "dhcp", "ntp", "local", "multicast",
+                                                                                    "block")],
+                         ["10", "11", "12", "13", "14", "15"])
+        self.assertEqual(by[f"unicli no-internet local {cam} 192.168.1.181"]["destination_net"], "192.168.1.0/24")
         blk = by[f"unicli no-internet block {cam} 192.168.1.181"]
         self.assertEqual((blk["action"], blk["interface"], blk["source_net"], blk["destination_net"]),
                          ("block", "lan", "192.168.1.181", "any"))
@@ -2103,6 +2108,15 @@ class SiteNetworkTest(unittest.TestCase):
         self.assertIn("apply", opn.calls)
         self.assertEqual([h for h in ctl.api_hosts()["hosts"] if h["mac"] == cam][0]["internet"], False)
         self.assertFalse(ctl.api_host_internet(cam, False)["changed"])           # already
+        old = next(x for x in opn.rules if " block " in x["description"])        # an older place: replaced
+        old["sequence"] = "13"
+        opn.calls.clear()
+        ctl.drivers["opnsense"].apply(self.store.get_device(self.fw))
+        self.assertEqual(next(x for x in opn.rules if " block " in x["description"])["sequence"], "15")
+        self.assertEqual(len(opn.rules), 6)
+        opn.calls.clear()
+        ctl.drivers["opnsense"].apply(self.store.get_device(self.fw))
+        self.assertNotIn("addRule", opn.calls)                                   # nothing left to change
         ctl.drivers["opnsense"]._run(self.fw, False)
         st = self.status(0)["router"]
         self.assertEqual(st[0], "ok", st)
@@ -4020,6 +4034,57 @@ class BackOnlineTest(unittest.TestCase):
         self.assertEqual([a["kind"] for a in ctl.api_alerts()], ["device-offline"])
         with self.assertRaises(controller.APIError):
             ctl.api_alert_rule("new-host", recovery=True)
+
+
+class RelocateTest(unittest.TestCase):
+    def test_device_found_by_mac(self):
+        import tempfile
+        from unicli import controller
+        from unicli.drivers.base import PushDriver
+        from unicli.settings import Settings
+        from unicli.store import Store
+        tmp = tempfile.mkdtemp()
+        ctl = controller.Controller(Settings(state_dir=tmp), Store(os.path.join(tmp, "s.db")))
+        mac, other = "02:00:00:00:fa:61", "02:00:00:00:fa:62"
+        at = {"10.0.0.9": mac, "10.0.0.8": other}      # who answers where now
+
+        class D(PushDriver):
+            name = "fake"
+            polled = []
+
+            def desired_version(self, dev):
+                return None
+
+            def poll(self, dev):
+                self.polled.append(dev["ip"])
+                if dev["ip"] not in at:
+                    raise OSError("timed out")
+                return {"mac": at[dev["ip"]]}, {}
+
+            def reported_mac(self, raw):
+                return raw["mac"]
+        drv = D(ctl)
+        ctl.drivers["fake"] = drv
+        ctl.store.upsert_device(mac, name="sw", ip="10.0.0.5", state="adopted", driver="fake", last_seen=time.time())
+        leases = [{"mac": other, "ip": "10.0.0.8"}, {"mac": mac, "ip": "10.0.0.9"}]
+
+        class R:
+            def dhcp_leases(self, d):
+                return leases
+        with unittest.mock.patch.object(ctl, "_dhcp_servers", lambda: [({"mac": "r"}, R())]):
+            self.assertEqual(ctl.addresses_of(mac), ["10.0.0.9"])
+            at["10.0.0.9"] = other                         # someone else answers there: not it
+            drv._run(mac, False)
+            self.assertEqual(ctl.store.get_device(mac)["ip"], "10.0.0.5")
+            drv._run(mac, False)                           # not again at once
+            self.assertEqual(drv.polled, ["10.0.0.5", "10.0.0.9", "10.0.0.5"])
+            at["10.0.0.9"] = mac
+            drv._relocated.clear()
+            drv._run(mac, False)
+        d = ctl.store.get_device(mac)
+        self.assertEqual(d["ip"], "10.0.0.9")
+        self.assertTrue(any("found at 10.0.0.9 by its MAC (was 10.0.0.5)" in e["message"]
+                            for e in ctl.store.events(limit=10)))
 
 
 class AlertImageTest(unittest.TestCase):
