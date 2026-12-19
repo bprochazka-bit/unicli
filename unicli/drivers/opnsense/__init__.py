@@ -482,6 +482,12 @@ class OPNsenseDriver(PushDriver):
         """dnsmasq, and Kea where the router has it."""
         return ["dnsmasq"] + (["kea"] if (self.raw(dev).get("dhcp") or {}).get("kea") is not None else [])
 
+    def identity(self, raw: dict) -> set[str] | None:
+        """Its NICs' hardware MACs (a bridge's MAC is made up, and changes)."""
+        out = {str(r.get("macaddr")).lower() for r in raw.get("interfaces", [])
+               if r.get("is_physical") and r.get("macaddr") and str(r.get("macaddr")) != "00:00:00:00:00:00"}
+        return out or None
+
     def leases_seen(self, dev: dict) -> list[dict]:
         return self.raw(dev).get("leases", [])
 

@@ -412,6 +412,15 @@ class TapoDriver(PushDriver):
         return s
 
     # -- SD card and recordings -----------------------------------------------------
+    def identity(self, raw: dict) -> set[str] | None:
+        bi = (((raw.get("info") or {}).get("device_info") or {}).get("basic_info")) or {}
+        out = set()
+        if bi.get("mac"):
+            out.add(str(bi["mac"]).lower().replace("-", ":"))
+        if bi.get("hw_id"):
+            out.add("hw_id:" + str(bi["hw_id"]).lower())
+        return out or None
+
     def clips(self, dev: dict, start: int, end: int) -> list[dict]:
         try:
             out = self.client(dev).recordings(start, end)

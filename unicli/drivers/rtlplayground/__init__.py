@@ -208,8 +208,9 @@ class RTLPlaygroundDriver(PushDriver):
         raw["startup"] = [ln for ln in c.config().split("\n") if ln.strip() and not ln.startswith("passwd")]
         return raw
 
-    def reported_mac(self, raw: dict) -> str | None:
-        return str((raw.get("info") or {}).get("mac_address") or "").lower() or None
+    def identity(self, raw: dict) -> set[str] | None:
+        m = str((raw.get("info") or {}).get("mac_address") or "").lower()
+        return {m} if m else None
 
     @staticmethod
     def port_numbers(raw: dict) -> list[int]:

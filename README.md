@@ -1462,6 +1462,15 @@ sudo unicli status                        # site_key fingerprint: must match on 
 
 ## How it works
 
+Devices are known by their MAC, not their address. Each status a polled
+device sends must name an identifier it named before (its MAC, its NICs'
+hardware MACs for a router, whose bridge MAC is made up and can change, a
+camera's hardware ID); an answer from another device at the address is not
+taken as the device's (event "another device answers at …"). A device that
+stopped reporting is followed by its MAC: when a sighting with an address
+(a device's client list, the router's ARP table or DHCP leases) shows it
+somewhere new, it is polled there and taken only if it proves the same.
+
 * **Inform protocol**: HTTP POST of a `TNBU` packet (40-byte header, then
   AES-128-CBC or AES-GCM encrypted JSON, zlib- or snappy-compressed).
   Factory devices use the key `md5("ubnt")`. The controller replies with

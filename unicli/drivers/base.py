@@ -304,8 +304,11 @@ class Driver:
         """DHCP leases ({mac, ip}) in the device's last status (routers)."""
         return []
 
-    def reported_mac(self, raw: dict) -> str | None:
-        """The MAC the device's own status names (None: it does not say)."""
+    def identity(self, raw: dict) -> set[str] | None:
+        """Stable identifiers the device's own status names (lower-case MACs
+        of its hardware, serials as "kind:value"); None: it names none. Every
+        poll must share one with what the device named before (or name the
+        MAC UniCLI keeps it under), or the answer is another device's."""
         return None
 
     def macs(self, dev: dict) -> dict[str, int | None]:
@@ -445,13 +448,45 @@ class PushDriver(Driver):
                         store.upsert_device(mac, cfgversion=want, provisioned_at=time.time(), provision_error=None)
                         store.event(mac, "provisioned", f"configuration {want} in place")
         self._last_poll[mac] = time.time()
+        dev = store.get_device(mac)
         try:
-            raw, fields = self.poll(store.get_device(mac))
+            raw, fields = self.poll(dev)
         except Exception as e:  # noqa: BLE001
             log.warning("%s: status poll failed: %s", mac, e)
             return
+        if not self.same_device(dev, raw, dev["ip"]):
+            return
         with ctl.lock:
+            now = store.get_device(mac)
+            if now and now.get("ip") != dev.get("ip") and fields.get("ip") != now.get("ip"):
+                return       # it was followed to another address while this poll ran: this answer is stale
             ctl.observe(mac, raw, **fields)
+
+    IDENTITY_NOTE = 3600     # seconds between two "another device answers there" events per device
+
+    def same_device(self, dev: dict, raw: dict, ip: str | None, anchor: bool = True) -> bool:
+        """Is the answer at ip the device UniCLI keeps as dev? (identity()) What a
+        device names the first time is remembered (anchor: only at the address
+        UniCLI already knows it at; a new address must prove it)."""
+        import time
+        ids = self.identity(raw)
+        if not ids:
+            return True
+        ids = {str(i).lower() for i in ids}
+        mac = dev["mac"]
+        key = f"identity:{mac}"
+        known = set(self.store.get_setting(key) or [])
+        if mac in ids or (anchor and not known) or known & ids:
+            if not ids <= known:
+                self.store.set_setting(key, sorted(known | ids)[-64:])
+            return True
+        notes = self.__dict__.setdefault("_identity_notes", {})
+        if time.time() - notes.get(mac, 0) >= self.IDENTITY_NOTE:
+            notes[mac] = time.time()
+            with self.ctl.lock:
+                self.store.event(mac, "identity", f"another device answers at {ip} (it names "
+                                 f"{', '.join(sorted(ids)[:3])}); its status is not taken as {dev.get('name') or mac}'s")
+        return False
 
     def try_address(self, dev: dict, ip: str) -> bool:
         """The device's MAC was seen at another address while it is missing:
@@ -463,8 +498,7 @@ class PushDriver(Driver):
             raw, fields = self.poll({**dev, "ip": ip})
         except Exception:  # noqa: BLE001
             return False
-        said = self.reported_mac(raw)
-        if said and said.lower() != mac:
+        if not self.same_device(dev, raw, ip, anchor=False):
             return False
         with self.ctl.lock:
             self.store.upsert_device(mac, ip=ip)
@@ -472,30 +506,6 @@ class PushDriver(Driver):
             self.ctl.observe(mac, raw, **{**fields, "ip": ip})
         logging.getLogger("unicli").warning("%s: found at %s (was %s)", mac, ip, dev.get("ip"))
         return True
-        mac = dev["mac"]
-        tried = getattr(self, "_relocated", None)
-        if tried is None:
-            tried = self._relocated = {}
-        if time.time() - tried.get(mac, 0) < self.RELOCATE_EVERY:
-            return None
-        tried[mac] = time.time()
-        for ip in self.ctl.addresses_of(mac):
-            if ip == dev.get("ip"):
-                continue
-            try:
-                raw, fields = self.poll({**dev, "ip": ip})
-            except Exception:  # noqa: BLE001
-                continue
-            said = self.reported_mac(raw)
-            if said and said.lower() != mac:
-                continue
-            with self.ctl.lock:
-                self.store.upsert_device(mac, ip=ip)
-                self.store.event(mac, "moved", f"found at {ip} by its MAC (was {dev.get('ip')})")
-            logging.getLogger("unicli").warning("%s: found at %s (was %s)", mac, ip, dev.get("ip"))
-            tried.pop(mac, None)
-            return raw, {**fields, "ip": ip}
-        return None
 
     def changed(self, mac: str) -> None:
         self._queued.add(mac)

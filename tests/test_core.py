@@ -4063,8 +4063,8 @@ class RelocateTest(unittest.TestCase):
                     raise OSError("timed out")
                 return {"mac": at[dev["ip"]]}, {}
 
-            def reported_mac(self, raw):
-                return raw.get("mac")
+            def identity(self, raw):
+                return {raw["mac"]} if raw.get("mac") else None
 
             def clients(self, dev, ports):
                 return self.sightings if dev["mac"] == rtr else []
@@ -4103,6 +4103,42 @@ class RelocateTest(unittest.TestCase):
         self.assertTrue(any("found at 10.0.0.9 by its MAC (was 10.0.0.5)" in e["message"]
                             for e in ctl.store.events(limit=20)))
         self.assertEqual(ctl.addresses_of(mac), ["10.0.0.5"])  # (the router's sighting in the clients table)
+
+        # every poll: the answer must be the same device
+        ctl._online[mac] = True
+        n = len(ctl.store.events(limit=500))
+        at["10.0.0.9"] = other                              # another device took its address
+        drv.__dict__.pop("_identity_notes", None)
+        seen = ctl.store.get_device(mac)["last_seen"]
+        drv._run(mac, False)
+        drv._run(mac, False)
+        self.assertEqual(ctl.store.get_device(mac)["last_seen"], seen)          # its status not taken
+        ev = [e["message"] for e in ctl.store.events(limit=500)[:len(ctl.store.events(limit=500)) - n]]
+        self.assertEqual(sum("another device answers at 10.0.0.9" in m for m in ev), 1)   # said once
+        # a device whose status does not name the MAC it is kept under (a router's bridge MAC):
+        # what it names at the first poll is remembered, and later polls must share some of it
+        at["10.0.0.9"] = "02:00:00:00:fa:71"
+        ids = {"10.0.0.9": {"02:00:00:00:fa:71", "02:00:00:00:fa:72"}}
+        drv.identity = lambda raw: ids.get("10.0.0.9")
+        ctl.store.set_setting(f"identity:{mac}", None)
+        drv._run(mac, False)
+        self.assertGreater(ctl.store.get_device(mac)["last_seen"], seen)
+        ids["10.0.0.9"] = {"02:00:00:00:fa:72", "02:00:00:00:fa:73"}            # a NIC replaced: still it
+        self.assertTrue(drv.same_device(ctl.store.get_device(mac), {}, "10.0.0.9"))
+        ids["10.0.0.9"] = {"02:00:00:00:fa:99"}
+        self.assertFalse(drv.same_device(ctl.store.get_device(mac), {}, "10.0.0.9"))
+        # an answer from the old address after the device was followed elsewhere is dropped
+        drv.identity = lambda raw: None
+        seen = ctl.store.get_device(mac)["last_seen"]
+        real_poll = drv.poll
+
+        def slow_poll(dev):
+            ctl.store.upsert_device(mac, ip="10.0.0.20")       # followed while this poll ran
+            return real_poll(dev)
+        drv.poll = slow_poll
+        drv._run(mac, False)
+        self.assertEqual((ctl.store.get_device(mac)["ip"], ctl.store.get_device(mac)["last_seen"]),
+                         ("10.0.0.20", seen))
 
 
 class AlertImageTest(unittest.TestCase):
