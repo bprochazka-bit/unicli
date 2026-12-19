@@ -300,6 +300,14 @@ class Driver:
         return {vid: n for vid, n in self.ctl.networks().items() if self.serves(dev, vid)}
 
     # -- physical topology (unicli/topology.py) ----------------------------
+    def leases_seen(self, dev: dict) -> list[dict]:
+        """DHCP leases ({mac, ip}) in the device's last status (routers)."""
+        return []
+
+    def reported_mac(self, raw: dict) -> str | None:
+        """The MAC the device's own status names (None: it does not say)."""
+        return None
+
     def macs(self, dev: dict) -> dict[str, int | None]:
         """The device's own MAC addresses -> the port each belongs to (None:
         the device as a whole).  Used to recognise the device in other
@@ -441,27 +449,29 @@ class PushDriver(Driver):
             raw, fields = self.poll(store.get_device(mac))
         except Exception as e:  # noqa: BLE001
             log.warning("%s: status poll failed: %s", mac, e)
-            found = self._relocate(store.get_device(mac))
-            if not found:
-                return
-            raw, fields = found
+            return
         with ctl.lock:
             ctl.observe(mac, raw, **fields)
 
-    RELOCATE_EVERY = 120     # seconds between two searches for a device that stopped answering
-
-    def reported_mac(self, raw: dict) -> str | None:
-        """The MAC the device's own status names (None: it does not say)."""
-        return None
-
-    def _relocate(self, dev: dict):
-        """The device stopped answering at its address: look for its MAC
-        elsewhere (ARP tables, DHCP leases) and poll it there. Returns (raw,
-        fields) with the new address recorded, or None."""
+    def try_address(self, dev: dict, ip: str) -> bool:
+        """The device's MAC was seen at another address while it is missing:
+        poll it there, and if it answers (naming the same MAC, for drivers
+        whose status says), record the address and its status."""
         import logging
-        import time
-        if not dev or not dev.get("mac"):
-            return None
+        mac = dev["mac"]
+        try:
+            raw, fields = self.poll({**dev, "ip": ip})
+        except Exception:  # noqa: BLE001
+            return False
+        said = self.reported_mac(raw)
+        if said and said.lower() != mac:
+            return False
+        with self.ctl.lock:
+            self.store.upsert_device(mac, ip=ip)
+            self.store.event(mac, "moved", f"found at {ip} by its MAC (was {dev.get('ip')})")
+            self.ctl.observe(mac, raw, **{**fields, "ip": ip})
+        logging.getLogger("unicli").warning("%s: found at %s (was %s)", mac, ip, dev.get("ip"))
+        return True
         mac = dev["mac"]
         tried = getattr(self, "_relocated", None)
         if tried is None:

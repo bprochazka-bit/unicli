@@ -261,6 +261,13 @@ class OPNsenseDriver(PushDriver):
                        if isinstance(x, dict) and str(x.get("mac", "")).lower() in blocked]
             except OPNsenseError:
                 pass
+        leases = []
+        for b in self._backends(dev):     # who has which address: followed for devices that went missing
+            try:
+                leases += [{"mac": x["mac"], "ip": x["ip"]} for x in dhcp.lease_rows(b, api.rows(dhcp.LEASES[b]))
+                           if x.get("mac") and x.get("active")]
+            except OPNsenseError:
+                pass
         arp = api.call("diagnostics/interface/getArp")
         by_dev = {t.get("device"): t for t in traffic.values()}
         # per-NIC counters: 26.7's traffic API lists only assigned, enabled
@@ -308,6 +315,7 @@ class OPNsenseDriver(PushDriver):
             "rules": [{k: r.get(k) for k in ("uuid", "description", "enabled", "interface")} for r in rules],
             "nat": [{k: r.get(k) for k in ("uuid", "descr", "disabled")} for r in nat],
             "ndp": [{k: x.get(k) for k in ("mac", "ip", "intf")} for x in ndp],
+            "leases": leases[:2000],
             "arp": [{k: a.get(k) for k in ("mac", "ip", "intf", "manufacturer", "permanent")} for a in arp][:2000],
         }
         version = next((v for v in raw["system"]["versions"] or [] if v.startswith("OPNsense")), "")
@@ -473,6 +481,9 @@ class OPNsenseDriver(PushDriver):
     def _backends(self, dev: dict) -> list[str]:
         """dnsmasq, and Kea where the router has it."""
         return ["dnsmasq"] + (["kea"] if (self.raw(dev).get("dhcp") or {}).get("kea") is not None else [])
+
+    def leases_seen(self, dev: dict) -> list[dict]:
+        return self.raw(dev).get("leases", [])
 
     def dhcp_leases(self, dev: dict) -> list[dict]:
         api = self.api(dev["ip"])

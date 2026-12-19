@@ -149,7 +149,9 @@ class Controller:
         self.cond = threading.Condition(self.lock)
         self.started = time.time()
         self._online: dict[str, bool] = {}
-        self._came_back: set[str] = set()   # reported again after being seen offline: maintenance tells
+        self._came_back: set[str] = set()
+        self._addr_tried: dict[tuple, float] = {}   # (mac, ip) -> when a missing device was tried there
+        self._addr_busy: set[str] = set()   # reported again after being seen offline: maintenance tells
         self._expect_down: dict[str, float] = {}   # mac -> until: restarts UniCLI started
         self._fw_locks: dict[str, threading.Lock] = {}   # one download per image at a time
         self._clip_lock = threading.Lock()                  # the record of downloaded recordings
@@ -481,6 +483,36 @@ class Controller:
                                                     f"(fw {info.get('version') or '?'}, default={info.get('default')})")
             self.cond.notify_all()
 
+    RETRY_ADDRESS = 300      # seconds before the same address is tried again for a missing device
+
+    def _address_seen(self, mac: str | None, ip: str | None, wait: bool = False) -> None:
+        """A sighting with an address (a device's client list, a router's ARP
+        table or DHCP leases): if it is a managed device that stopped reporting,
+        at an address other than its own, try it there (in the background)."""
+        if not mac or not ip or self._online.get(mac) is not False:
+            return
+        dev = self.store.get_device(mac)
+        if not dev or dev["state"] != "adopted" or dev.get("ip") == ip:
+            return
+        drv = self.drivers.get(dev.get("driver") or drivers.DEFAULT)
+        if not drv or not getattr(drv, "poll_interval", 0) or not hasattr(drv, "try_address"):
+            return               # devices that report on their own say where they are
+        now = time.time()
+        if now - self._addr_tried.get((mac, ip), 0) < self.RETRY_ADDRESS or mac in self._addr_busy:
+            return
+        self._addr_tried[(mac, ip)] = now
+        self._addr_busy.add(mac)
+
+        def run():
+            try:
+                drv.try_address(dev, ip)
+            finally:
+                self._addr_busy.discard(mac)
+        if wait:
+            run()
+        else:
+            threading.Thread(target=run, name="relocate", daemon=True).start()
+
     def _port_events(self, mac: str, prev: list[dict], cur: list[dict]) -> None:
         old = {p["port"]: p for p in prev}
         for p in cur:
@@ -503,6 +535,9 @@ class Controller:
                 "vendor=COALESCE(excluded.vendor, clients.vendor)",
                 (c.get("mac"), mac, c.get("port"), c.get("vlan"), _ipv4(c.get("ip")), now, now, c.get("ssid"),
                  c.get("band"), c.get("signal"), c.get("hostname"), c.get("vendor")))
+            self._address_seen(c.get("mac"), _ipv4(c.get("ip")))
+        for le in drv.leases_seen(dev):          # a router's DHCP leases, from this status
+            self._address_seen(le.get("mac"), _ipv4(le.get("ip")))
         if now - (dev.get("last_stats") or 0) < self.s.stats_interval:
             return
         rows = [(now, mac, p["port"], int(bool(p["up"])), p["speed"],
@@ -1931,9 +1966,8 @@ class Controller:
 
     def addresses_of(self, mac: str) -> list[str]:
         """Where a MAC is now, by its layer-2 address: this host's ARP table,
-        the routers' ARP tables and DHCP leases, then recent sightings by the
-        devices, most trustworthy first. Used to follow a device whose address
-        changed (moved to another network, a new DHCP lease)."""
+        the routers' ARP tables and DHCP leases (from their last status), then
+        recent sightings by the devices. No device is asked anything."""
         mac = mac.lower()
         out = []
         try:
@@ -1951,13 +1985,8 @@ class Controller:
                 raw = json.loads(d["last_inform"])
             except ValueError:
                 continue
-            out += [a["ip"] for a in raw.get("arp", []) if isinstance(a, dict)
+            out += [a["ip"] for a in raw.get("arp", []) + raw.get("leases", []) if isinstance(a, dict)
                     and str(a.get("mac", "")).lower() == mac and a.get("ip")]
-        for d, drv in self._dhcp_servers():
-            try:
-                out += [le["ip"] for le in drv.dhcp_leases(d) if str(le.get("mac", "")).lower() == mac]
-            except Exception:  # noqa: BLE001 -- a router that does not answer
-                pass
         out += [r["ip"] for r in self.store.query("SELECT ip FROM clients WHERE mac=? AND ip IS NOT NULL "
                                                   "AND last_seen>=? ORDER BY last_seen DESC",
                                                   (mac, time.time() - 86400))]

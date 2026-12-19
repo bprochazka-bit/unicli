@@ -4037,7 +4037,7 @@ class BackOnlineTest(unittest.TestCase):
 
 
 class RelocateTest(unittest.TestCase):
-    def test_device_found_by_mac(self):
+    def test_missing_device_followed_by_its_mac(self):
         import tempfile
         from unicli import controller
         from unicli.drivers.base import PushDriver
@@ -4045,12 +4045,14 @@ class RelocateTest(unittest.TestCase):
         from unicli.store import Store
         tmp = tempfile.mkdtemp()
         ctl = controller.Controller(Settings(state_dir=tmp), Store(os.path.join(tmp, "s.db")))
-        mac, other = "02:00:00:00:fa:61", "02:00:00:00:fa:62"
+        mac, other, rtr = "02:00:00:00:fa:61", "02:00:00:00:fa:62", "02:00:00:00:fa:60"
         at = {"10.0.0.9": mac, "10.0.0.8": other}      # who answers where now
 
         class D(PushDriver):
             name = "fake"
             polled = []
+            sightings = []
+            leases = []
 
             def desired_version(self, dev):
                 return None
@@ -4062,29 +4064,45 @@ class RelocateTest(unittest.TestCase):
                 return {"mac": at[dev["ip"]]}, {}
 
             def reported_mac(self, raw):
-                return raw["mac"]
+                return raw.get("mac")
+
+            def clients(self, dev, ports):
+                return self.sightings if dev["mac"] == rtr else []
+
+            def leases_seen(self, dev):
+                return self.leases if dev["mac"] == rtr else []
         drv = D(ctl)
         ctl.drivers["fake"] = drv
         ctl.store.upsert_device(mac, name="sw", ip="10.0.0.5", state="adopted", driver="fake", last_seen=time.time())
-        leases = [{"mac": other, "ip": "10.0.0.8"}, {"mac": mac, "ip": "10.0.0.9"}]
+        ctl.store.upsert_device(rtr, name="rtr", ip="10.0.0.1", state="adopted", driver="fake", last_seen=time.time())
 
-        class R:
-            def dhcp_leases(self, d):
-                return leases
-        with unittest.mock.patch.object(ctl, "_dhcp_servers", lambda: [({"mac": "r"}, R())]):
-            self.assertEqual(ctl.addresses_of(mac), ["10.0.0.9"])
-            at["10.0.0.9"] = other                         # someone else answers there: not it
-            drv._run(mac, False)
-            self.assertEqual(ctl.store.get_device(mac)["ip"], "10.0.0.5")
-            drv._run(mac, False)                           # not again at once
-            self.assertEqual(drv.polled, ["10.0.0.5", "10.0.0.9", "10.0.0.5"])
-            at["10.0.0.9"] = mac
-            drv._relocated.clear()
-            drv._run(mac, False)
-        d = ctl.store.get_device(mac)
-        self.assertEqual(d["ip"], "10.0.0.9")
+        def router_status():                                # the router reports: its ARP table and leases
+            with unittest.mock.patch("threading.Thread", lambda target, **kw: types.SimpleNamespace(
+                    start=target)):
+                ctl.observe(rtr, {"mac": rtr})
+        import types
+        drv.leases = [{"mac": mac, "ip": "10.0.0.9"}]
+        router_status()
+        self.assertEqual(drv.polled, [])                    # online: nothing to follow
+        ctl._online[mac] = False                            # stopped reporting
+        drv.sightings = [{"mac": mac, "ip": "10.0.0.5"}]    # its own address: nothing new
+        drv.leases = []
+        router_status()
+        self.assertEqual(drv.polled, [])
+        at["10.0.0.9"] = other                              # its MAC leased there, but another answers
+        drv.leases = [{"mac": mac, "ip": "10.0.0.9"}]
+        router_status()
+        self.assertEqual((drv.polled, ctl.store.get_device(mac)["ip"]), (["10.0.0.9"], "10.0.0.5"))
+        router_status()
+        self.assertEqual(drv.polled, ["10.0.0.9"])          # that address is not tried again at once
+        at["10.0.0.9"] = mac
+        ctl._addr_tried.clear()
+        router_status()
+        self.assertEqual(ctl.store.get_device(mac)["ip"], "10.0.0.9")
+        self.assertTrue(ctl._online[mac])
         self.assertTrue(any("found at 10.0.0.9 by its MAC (was 10.0.0.5)" in e["message"]
-                            for e in ctl.store.events(limit=10)))
+                            for e in ctl.store.events(limit=20)))
+        self.assertEqual(ctl.addresses_of(mac), ["10.0.0.5"])  # (the router's sighting in the clients table)
 
 
 class AlertImageTest(unittest.TestCase):
