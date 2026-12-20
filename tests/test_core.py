@@ -6841,3 +6841,55 @@ class ReadOnlySocketTest(unittest.TestCase):
         self.assertFalse({m for m in server.READ_ONLY if re.search(
             r"(^|_)(set|add|remove|ack|adopt|forget|reboot|upgrade|apply|creds|config|raw|probe|discover|kick)(_|$)",
             m)})
+
+
+class RouterKeyTest(unittest.TestCase):
+    """A router is kept under a MAC of its own hardware, not its bridge's."""
+
+    def test_router_moves_to_a_hardware_mac(self):
+        import tempfile
+        from unicli import backup, controller
+        from unicli.drivers.opnsense import _hardware_mac
+        from unicli.settings import Settings
+        from unicli.store import Store
+        nics = [{"device": "igc0", "is_physical": True, "macaddr": "02:00:00:00:fa:b2"},
+                {"device": "igc1", "is_physical": True, "macaddr": "02:00:00:00:fa:b1"},
+                {"device": "lo0", "is_physical": False, "macaddr": "00:00:00:00:00:00"},
+                {"device": "bridge0", "is_physical": False, "macaddr": "02:00:00:00:fa:bb"}]
+        self.assertEqual(_hardware_mac(nics, "02:00:00:00:fa:bb"), "02:00:00:00:fa:b1")   # the lowest NIC
+        self.assertEqual(_hardware_mac(nics, "02:00:00:00:fa:b2"), "02:00:00:00:fa:b2")   # a NIC: kept
+        self.assertEqual(_hardware_mac([], "02:00:00:00:fa:bb"), "02:00:00:00:fa:bb")     # nothing known
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        st = Store(os.path.join(tmp, "s.db"))
+        ctl = controller.Controller(Settings(state_dir=tmp, inform_host="127.0.0.1", drivers=["unifi", "opnsense"]), st)
+        old, new, sw = "02:00:00:00:fa:bb", "02:00:00:00:fa:b1", "02:00:00:00:fa:c1"
+        st.upsert_device(old, driver="opnsense", state="adopted", name="gw", ip="192.0.2.1",
+                         last_inform=json.dumps({"interfaces": nics}))
+        st.upsert_device(sw, driver="unifi", state="adopted", name="sw")
+        st.event(old, "adopted", "router")
+        st.execute("INSERT INTO port_stats(ts, mac, port, up) VALUES (?,?,?,?)", (time.time(), old, 1, 1))
+        st.execute("INSERT INTO clients(mac, device, port, first_seen, last_seen) VALUES (?,?,?,?,?)",
+                   ("02:00:00:00:fa:d1", old, None, time.time(), time.time()))
+        st.set_setting(f"identity:{old}", ["02:00:00:00:fa:b1", "02:00:00:00:fa:b2"])
+        st.set_setting("drift_last", {old: [], sw: []})
+        bdir = os.path.join(tmp, "backups")
+        st.set_setting("backup", {"dir": bdir})
+        run = os.path.join(bdir, "20261220-033001")
+        os.makedirs(run)
+        backup.write(os.path.join(run, "manifest.json"), json.dumps(
+            {"id": "20261220-033001", "devices": [{"mac": old, "files": ["gw.xml"]}, {"mac": sw, "files": []}]}).encode())
+        ctl._stable_keys()
+        self.assertIsNone(st.get_device(old))
+        d = st.get_device(new)
+        self.assertEqual((d["name"], d["driver"], d["ip"]), ("gw", "opnsense", "192.0.2.1"))
+        self.assertEqual(st.query("SELECT mac FROM port_stats")[0]["mac"], new)
+        self.assertEqual(st.query("SELECT device FROM clients")[0]["device"], new)
+        self.assertEqual({e["kind"] for e in st.events(limit=50) if e["mac"] == new}, {"adopted", "rekeyed"})
+        self.assertEqual(st.get_setting(f"identity:{new}"), ["02:00:00:00:fa:b1", "02:00:00:00:fa:b2"])
+        self.assertIsNone(st.get_setting(f"identity:{old}"))
+        self.assertEqual(st.get_setting("drift_last"), {new: [], sw: []})
+        with open(os.path.join(run, "manifest.json")) as f:
+            self.assertEqual([x["mac"] for x in json.load(f)["devices"]], [new, sw])
+        ctl._stable_keys()                                  # once: now it is fine
+        self.assertEqual(len([e for e in st.events(limit=50) if e["kind"] == "rekeyed"]), 1)

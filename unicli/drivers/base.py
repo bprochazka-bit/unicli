@@ -304,6 +304,11 @@ class Driver:
         """DHCP leases ({mac, ip}) in the device's last status (routers)."""
         return []
 
+    def stable_mac(self, dev: dict) -> str | None:
+        """The MAC this device should be kept under, when the one it was
+        adopted with is not its own hardware's (None: it is fine)."""
+        return None
+
     def identity(self, raw: dict) -> set[str] | None:
         """Stable identifiers the device's own status names (lower-case MACs
         of its hardware, serials as "kind:value"); None: it names none. Every

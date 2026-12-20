@@ -581,9 +581,38 @@ class Controller:
     # ------------------------------------------------------------------
     def start(self) -> list[str]:
         warnings = []
+        self._stable_keys()
         for d in self.drivers.values():
             warnings += d.start()
         return warnings
+
+    def _stable_keys(self) -> None:
+        """Devices adopted under a MAC that is not their hardware's (a
+        router's bridge) move to one that is, before their drivers run."""
+        for d in self.store.devices():
+            drv = self.drivers.get(d.get("driver") or "")
+            new = drv.stable_mac(d) if drv and d.get("state") == "adopted" else None
+            if new and not self.store.get_device(new):
+                self._rekey(d, new)
+
+    def _rekey(self, d: dict, new: str) -> None:
+        """Keep device d under the MAC new (before its driver runs)."""
+        old = d["mac"]
+        self.store.rekey_device(old, new)
+        c = backup.config(self.store)
+        for m in backup.runs(c):        # backups name devices by MAC: restore must still find them
+            p = os.path.join(c["dir"], m.get("id", ""), "manifest.json")
+            if m.get("incomplete") or not any(x.get("mac") == old for x in m.get("devices", [])):
+                continue
+            for x in m["devices"]:
+                if x.get("mac") == old:
+                    x["mac"] = new
+            try:
+                backup.write(p, json.dumps(m, indent=2).encode())
+            except OSError as e:
+                log.warning("%s: %s", p, e)
+        self.store.event(new, "rekeyed", f"now kept under {new}, a MAC of its own hardware (was {old})")
+        log.warning("%s (%s): now kept under %s", d.get("name") or old, old, new)
 
     def stop(self) -> None:
         for d in self.drivers.values():

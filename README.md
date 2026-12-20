@@ -1484,6 +1484,9 @@ taken as the device's (event "another device answers at …"). A device that
 stopped reporting is followed by its MAC: when a sighting with an address
 (a device's client list, the router's ARP table or DHCP leases) shows it
 somewhere new, it is polled there and taken only if it proves the same.
+A router is kept under one of its own NICs' MACs: a bridge's MAC (often
+the LAN's) is made up and can change. A router adopted under one is moved,
+with its history and backups, when the service starts.
 
 * **Inform protocol**: HTTP POST of a `TNBU` packet (40-byte header, then
   AES-128-CBC or AES-GCM encrypted JSON, zlib- or snappy-compressed).

@@ -111,6 +111,28 @@ class Store:
         with self.lock:
             return self.db.execute(sql, params)
 
+    def rekey_device(self, old: str, new: str) -> None:
+        """Keep a device under another MAC: everything recorded about it moves along."""
+        with self.lock:
+            if self.db.execute("SELECT 1 FROM devices WHERE mac=?", (new,)).fetchone():
+                raise ValueError(f"{new} is already a device")
+            self.db.execute("BEGIN")
+            try:
+                for table, col in (("devices", "mac"), ("commands", "mac"), ("port_stats", "mac"),
+                                   ("device_stats", "mac"), ("events", "mac"), ("alerts", "mac"),
+                                   ("clients", "device")):
+                    self.db.execute(f"UPDATE {table} SET {col}=? WHERE {col}=?", (new, old))
+                for key, value in self.db.execute("SELECT key, value FROM settings").fetchall():
+                    nkey = key.replace(old, new)
+                    nvalue = value.replace(old, new) if isinstance(value, str) else value
+                    if (nkey, nvalue) != (key, value):
+                        self.db.execute("DELETE FROM settings WHERE key=?", (key,))
+                        self.db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?,?)", (nkey, nvalue))
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+
     def query(self, sql: str, params=()) -> list[dict]:
         with self.lock:
             return [dict(r) for r in self.db.execute(sql, params).fetchall()]

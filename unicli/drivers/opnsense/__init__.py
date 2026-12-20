@@ -41,6 +41,15 @@ from .client import OPNsense, OPNsenseError
 MARK = "unicli"
 
 
+def _hardware_mac(ifaces: list[dict], mac: str) -> str:
+    """A router is kept under one of its NICs' MACs: a bridge's (the LAN's,
+    often) is made up and changes. The NIC's own, if mac is one; else the
+    lowest."""
+    hw = sorted(_mac(r["macaddr"]) for r in ifaces if r.get("is_physical") and r.get("macaddr")
+                and r["macaddr"] != "00:00:00:00:00:00")
+    return mac if not hw or mac in hw else hw[0]
+
+
 def _mac(s: str) -> str:
     return s.lower()
 
@@ -225,6 +234,7 @@ class OPNsenseDriver(PushDriver):
                 mac = _mac(r.get("macaddr", ""))
         if not mac:
             raise APIError(f"{host} is not an address of this router")
+        mac = _hardware_mac(ifaces, mac)
         version = next((v for v in sysinfo.get("versions", []) if v.startswith("OPNsense")), "")
         with self.ctl.lock:
             cur = self.store.get_device(mac)
@@ -481,6 +491,11 @@ class OPNsenseDriver(PushDriver):
     def _backends(self, dev: dict) -> list[str]:
         """dnsmasq, and Kea where the router has it."""
         return ["dnsmasq"] + (["kea"] if (self.raw(dev).get("dhcp") or {}).get("kea") is not None else [])
+
+    def stable_mac(self, dev: dict) -> str | None:
+        ifaces = self.raw(dev).get("interfaces", [])
+        mac = _hardware_mac(ifaces, dev["mac"])
+        return mac if mac != dev["mac"] else None
 
     def identity(self, raw: dict) -> set[str] | None:
         """Its NICs' hardware MACs (a bridge's MAC is made up, and changes)."""
