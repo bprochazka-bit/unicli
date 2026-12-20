@@ -4989,6 +4989,22 @@ class UniFiAPTest(unittest.TestCase):
         hops = topology.paths([sw, p, c], t, "sw")["c"]
         self.assertEqual([(h["node"], h["via"]) for h in hops], [("sw", None), ("p", "fdb"), ("c", "mesh")])
 
+    def test_topology_wifi_client_device(self):
+        """An adopted device that is an AP's Wi-Fi client (a camera) hangs off
+        that AP, not off the wired port where both are learned."""
+        from unicli import topology
+        rt = topology.Node("rt", "router", "router", [{"port": 2, "up": True}], {"rt": 2},
+                           {2: {"ap", "cam"}}, [], bridge=True, partial={2})
+        ap = topology.Node("ap", "ap", "ap", [], {"ap": None}, None, [], bridge=False)
+        cam = topology.Node("cam", "cam", "device", [], {"cam": None}, None, [], bridge=False,
+                            uplink="ap", uplink_via="wifi")
+        t = topology.infer([rt, ap, cam])
+        self.assertEqual(t["segments"], [])
+        self.assertEqual(sorted((lk["a"][0], lk["b"][0], lk["via"]) for lk in t["links"]),
+                         [("ap", "cam", "wifi"), ("rt", "ap", "fdb")])
+        hops = topology.paths([rt, ap, cam], t, "rt")["cam"]
+        self.assertEqual([(h["node"], h["via"]) for h in hops], [("rt", None), ("ap", "fdb"), ("cam", "wifi")])
+
     def test_mesh_api(self):
         r = self.ctl.api_mesh("status")
         self.assertEqual((r["enabled"], r["essid"]), (False, None))

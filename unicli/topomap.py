@@ -23,7 +23,7 @@ BOX_H = 6          # top, name, role, address, clients, bottom
 GAP = 1            # rows between sibling subtrees
 NAME_MAX = 22      # box text width at most
 NAME_MIN = 10
-TRUSTED = ("manual", "mesh", "lldp", "fdb", "counters")
+TRUSTED = ("manual", "mesh", "wifi", "lldp", "fdb", "counters")
 
 
 def _short_port(label: str | None, name: str) -> str:
@@ -63,7 +63,7 @@ def build(topo: dict, devices: list[dict] | None = None, hosts: list[dict] | Non
         node = {"name": n["name"], "role": role + (f" · {d['model']}" if d.get("model") else ""),
                 "ip": d.get("ip") or "", "info": ", ".join(info), "children": [],
                 "online": d.get("online") if d else None, "island": n["island"],
-                "style": "mesh" if n.get("via") == "mesh" else ("solid" if n.get("via") in TRUSTED or not
+                "style": "mesh" if n.get("via") in ("mesh", "wifi") else ("solid" if n.get("via") in TRUSTED or not
                                                                  n.get("via") else "guess"),
                 "via": n.get("via")}
         if n["depth"] == 0:

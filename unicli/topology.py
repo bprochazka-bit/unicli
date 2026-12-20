@@ -29,12 +29,13 @@ import os
 import statistics
 import time
 
-TRUSTED = ("manual", "mesh", "lldp", "fdb", "counters")  # good enough to configure from
+TRUSTED = ("manual", "mesh", "wifi", "lldp", "fdb", "counters")  # good enough to configure from
 
 
 class Node:
     def __init__(self, id: str, name: str, role: str, ports: list[dict], macs: dict, fdb, lldp,
-                 bridge: bool, managed: bool = True, partial=None, uplink: str | None = None):
+                 bridge: bool, managed: bool = True, partial=None, uplink: str | None = None,
+                 uplink_via: str = "mesh"):
         self.id, self.name, self.role = id, name, role
         self.ports = {p["port"]: p for p in ports}
         self.macs = macs            # mac -> port or None
@@ -46,7 +47,8 @@ class Node:
         self.lldp = lldp
         self.bridge = bridge        # forwards between its wired ports (a switch)
         self.managed = managed
-        self.uplink = uplink        # parent node id over a wireless (mesh) uplink
+        self.uplink = uplink        # parent node id over the air: a mesh AP's parent,
+        self.uplink_via = uplink_via  # "mesh", or "wifi" for a Wi-Fi client (a camera)
 
     def up_ports(self) -> list:
         return [i for i, p in self.ports.items() if p.get("up")]
@@ -198,9 +200,11 @@ def infer(nodes: list[Node], manual: list[dict] | None = None, samples: dict | N
             add(a, b, "manual")
 
     # 1b. wireless uplinks: no port at either end
+    wireless = set()
     for n in nodes:
         if n.uplink in by_id:
-            add((n.uplink, None), (n.id, None), "mesh")
+            add((n.uplink, None), (n.id, None), n.uplink_via)
+            wireless.add(n.id)
 
     # 2. LLDP
     for n in nodes:
@@ -247,7 +251,8 @@ def infer(nodes: list[Node], manual: list[dict] | None = None, samples: dict | N
         for port, learned in sorted(s.fdb.items(), key=lambda kv: kv[0]):
             if (s.id, port) in used:
                 continue
-            cand = {owner[m][0] for m in learned if m in owner} - {s.id}
+            # a node on the air is behind its uplink, never on a cable itself
+            cand = {owner[m][0] for m in learned if m in owner} - {s.id} - wireless
             direct = set()
             for nid in cand:
                 behind = False

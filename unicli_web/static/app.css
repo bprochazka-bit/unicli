@@ -175,7 +175,7 @@ svg.spark path.a { fill: var(--green); stroke: none; opacity: .12; }
 .topo .edge { stroke: var(--green); stroke-width: 1.8; opacity: .75; fill: none; }
 .topo .edge.e10g { stroke: var(--cyan); stroke-width: 3; }
 .topo .edge.lldp, .topo .edge.manual { stroke: var(--blue); }
-.topo .edge.segment, .topo .edge.wireless { stroke: var(--violet); stroke-dasharray: 5 4; }
+.topo .edge.segment, .topo .edge.wireless, .topo .edge.mesh, .topo .edge.wifi { stroke: var(--violet); stroke-dasharray: 5 4; }
 .topo .edge.down { stroke: var(--red); stroke-dasharray: 3 3; }
 .topo .elabel { fill: var(--muted); font-size: 10.5px; }
 .topo .node { cursor: pointer; }

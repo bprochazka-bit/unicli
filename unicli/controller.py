@@ -801,24 +801,47 @@ class Controller:
 
     def _topo_nodes(self) -> list:
         nodes = []
+        devs = []
         for d in self.store.devices():
             drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
             if d["state"] != "adopted" or not drv or not d.get("last_inform"):
                 continue
             try:
-                macs = {str(m).lower(): p for m, p in drv.macs(d).items()}
-                role = drv.role(d)
-                if role == "ap":
-                    # Wi-Fi clients are reached through the AP: where another
-                    # device learns them (e.g. the router's ARP on a VLAN of a
-                    # port), the AP is behind that port
-                    for c in drv.clients(d, []):
-                        if c.get("mac"):
-                            macs.setdefault(str(c["mac"]).lower(), None)
+                devs.append((d, drv, {str(m).lower(): p for m, p in drv.macs(d).items()}, drv.role(d)))
+            except Exception:  # noqa: BLE001 - a bad status document must not hide the rest
+                log.exception("topology: %s", d["mac"])
+        # which adopted device's MACs belong to whom: a Wi-Fi client of an AP
+        # that is itself adopted (a camera) hangs off that AP over the air
+        mine = {m: d["mac"] for d, _, macs, _ in devs for m in list(macs) + [d["mac"].lower()]}
+        air: dict[str, str] = {}
+        ap_clients: dict[str, set] = {}
+        for d, drv, _, role in devs:
+            if role != "ap":
+                continue
+            try:
+                cl = {str(c["mac"]).lower() for c in drv.clients(d, []) if c.get("mac")}
+            except Exception:  # noqa: BLE001
+                log.exception("topology: %s clients", d["mac"])
+                cl = set()
+            ap_clients[d["mac"]] = cl
+            for m in cl:
+                if m in mine and mine[m] != d["mac"]:
+                    air.setdefault(mine[m], d["mac"])
+        for d, drv, macs, role in devs:
+            try:
+                # Wi-Fi clients are reached through the AP: where another
+                # device learns them (e.g. the router's ARP on a VLAN of a
+                # port), the AP is behind that port
+                for m in ap_clients.get(d["mac"], ()):
+                    if m not in mine:
+                        macs.setdefault(m, None)
+                uplink, via = drv.wireless_uplink(d), "mesh"
+                if not uplink and d["mac"] in air:
+                    uplink, via = air[d["mac"]], "wifi"
                 nodes.append(topology.Node(d["mac"], d["name"] or d["mac"], role or "device",
                                            drv.ports(d), macs, drv.fdb(d), drv.lldp(d),
                                            bridge=role in ("switch", "router"), partial=drv.fdb_partial(d),
-                                           uplink=drv.wireless_uplink(d)))
+                                           uplink=uplink, uplink_via=via))
             except Exception:  # noqa: BLE001 - a bad status document must not hide the rest
                 log.exception("topology: %s", d["mac"])
         hp = topology.host_ports()
