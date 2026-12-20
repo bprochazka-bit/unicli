@@ -166,7 +166,7 @@ class Shell:
             except OSError:
                 pass
             try:
-                self.app.be = cli.ServiceBackend(self.settings.socket)
+                self.app.be = cli.ServiceBackend(getattr(self.be, "path", self.settings.socket))
                 self.cache.clear()
                 print("(reconnected to the service)", file=sys.stderr)
             except OSError as e:

@@ -30,6 +30,8 @@ class Settings:
     state_dir: str = "/var/lib/unicli"
     socket: str = "/run/unicli/control.sock"
     socket_group: str = "unicli"    # group allowed to use the control socket ("" = root only)
+    readonly_socket: str = "/run/unicli/readonly.sock"
+    readonly_group: str = "unicli-ro"   # group allowed to look but not change anything ("" = no such socket)
     inform_interval: int = 10       # seconds between device informs
     stats_interval: int = 60        # seconds between stored stat samples
     stats_retention_days: int = 30

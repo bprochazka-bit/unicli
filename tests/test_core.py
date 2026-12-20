@@ -6798,3 +6798,46 @@ class OmadaControllerModeTest(unittest.TestCase):
         self.ctl.api_omada_mode(self.mac, "standalone")
         self.assertEqual(ap.recv()["header"]["type"], 16384)
         self.assertFalse(self.drv.controlled.is_controlled(self.mac))
+
+
+class ReadOnlySocketTest(unittest.TestCase):
+    """The read-only socket serves only methods that change nothing."""
+
+    def test_readonly_socket(self):
+        import socket as so
+        import tempfile
+        from unicli import controller, server
+        from unicli.settings import Settings
+        from unicli.store import Store
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ctl = controller.Controller(Settings(state_dir=tmp, inform_host="127.0.0.1"), Store(os.path.join(tmp, "s.db")))
+        path = os.path.join(tmp, "ro.sock")
+        srv = server.ControlServer(path, ctl, "", readonly=True)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)       # no group given: root only
+
+        def call(method, **params):
+            s = so.socket(so.AF_UNIX)
+            s.connect(path)
+            with s, s.makefile("rwb") as f:
+                f.write(json.dumps({"method": method, "params": params}).encode() + b"\n")
+                f.flush()
+                return json.loads(f.readline())
+        self.assertTrue(call("status")["ok"])
+        self.assertTrue(call("alerts")["ok"])
+        self.assertTrue(call("mesh")["ok"])
+        for m, p in (("ssh_creds", {}), ("networks", {}), ("alert_config", {"show": True}),
+                     ("mesh", {"action": "on"}), ("rename", {"device": "x", "name": "y"}),
+                     ("alert_ack", {"all": True}), ("raw", {"device": "x"})):
+            r = call(m, **p)
+            self.assertFalse(r["ok"], m)
+            self.assertIn("read-only access", r["error"])
+        # every read-only method exists, and nothing that changes things is in the list
+        for m in server.READ_ONLY:
+            self.assertTrue(hasattr(ctl, "api_" + m), m)
+        self.assertFalse({m for m in server.READ_ONLY if re.search(
+            r"(^|_)(set|add|remove|ack|adopt|forget|reboot|upgrade|apply|creds|config|raw|probe|discover|kick)(_|$)",
+            m)})

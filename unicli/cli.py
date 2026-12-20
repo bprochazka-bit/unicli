@@ -39,6 +39,7 @@ class ServiceBackend:
     mode = "service"
 
     def __init__(self, path: str):
+        self.path = path
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.connect(path)
         self.f = self.sock.makefile("rwb")
@@ -87,6 +88,11 @@ def connect(settings, mode: str):
             if mode == "service":
                 raise APIError("service is not running (stale socket)") from None
         except PermissionError:
+            if settings.readonly_socket:
+                try:
+                    return ServiceBackend(settings.readonly_socket)   # look, but not change
+                except OSError:
+                    pass
             g = settings.socket_group
             raise APIError(f"permission denied on {settings.socket}: use sudo" + (
                 f", or join the {g} group (sudo usermod -aG {g} $USER, then log in again)" if g else "")) from None

@@ -22,6 +22,7 @@ W
 done
 install -d /etc/unicli
 getent group unicli >/dev/null || groupadd --system unicli   # socket_group: who may use unicli without sudo
+getent group unicli-ro >/dev/null || groupadd --system unicli-ro   # readonly_group: who may look, not change
 [ -e /etc/unicli/config.toml ] || install -m 644 packaging/config.toml /etc/unicli/config.toml
 install -m 644 packaging/unicli.service packaging/unicli-dhcp.service packaging/unicli-radius.service \
     /etc/systemd/system/

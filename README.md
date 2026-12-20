@@ -67,6 +67,20 @@ Camera recordings are saved (and deleted) only in directories the member
 owns; the service opens the directory without following links and the files
 belong to its owner. On-demand mode (no service) still needs root.
 
+For people who should only look, there is the `unicli-ro` group
+(`readonly_group`; a second socket, `readonly_socket`):
+
+```sh
+sudo usermod -aG unicli-ro USER
+```
+
+Its members can see status, devices, ports, statistics, clients and their
+history, alerts, events, the topology, DHCP leases and log, drift and
+firmware status, the backup list and camera clip lists, from the CLI and
+the TUI. They change nothing and see no secrets: no passphrases, keys,
+device configs, notifier addresses or SSH logins. Anything else is refused
+with "read-only access".
+
 ### Management network
 
 Devices must reach `http://<inform_host>:<inform_port>/inform`. If the

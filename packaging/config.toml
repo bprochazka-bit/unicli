@@ -19,6 +19,12 @@ history_retention_days = 365   # client history: unicli clients history / new
 #   sudo usermod -aG unicli USER   (then log in again)
 socket_group = "unicli"
 
+# Group that may look but not change anything (status, devices, ports,
+# clients, alerts, events, topology, DHCP leases, camera clip lists; no
+# passphrases, keys or device configs), over a second socket ("" = none):
+#   sudo usermod -aG unicli-ro USER
+readonly_group = "unicli-ro"
+
 # Optional shared site key. Controllers with the same key file can manage
 # each other's devices (e.g. identical pods whose switches get swapped).
 # Create it with `uniclid site-key generate`, copy it (mode 600) to every

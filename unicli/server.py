@@ -151,7 +151,23 @@ class Runtime:
 # ----------------------------------------------------------------------
 # control socket
 # ----------------------------------------------------------------------
-def dispatch(ctl: Controller, method: str, params: dict):
+# what the read-only socket serves: methods that change nothing, start no
+# network activity beyond polling, and return no secrets (passphrases, keys,
+# notifier addresses, device configs). Anything else needs the full socket.
+READ_ONLY = frozenset({
+    "status", "devices", "device", "ports", "stats", "events", "topology", "drivers",
+    "clients", "hosts", "host_history", "hosts_new", "alerts", "network_status",
+    "dhcp", "dhcp_leases", "dhcp_log", "drift_status", "firmware_status", "backup_list",
+    "camera_clips", "mesh", "metrics",
+})
+
+
+def dispatch(ctl: Controller, method: str, params: dict, readonly: bool = False):
+    if readonly:
+        name = method.replace("-", "_")
+        if name not in READ_ONLY or (name == "mesh" and params.get("action", "status") != "status"):
+            raise APIError(f"read-only access: {method} needs the full control socket "
+                           "(root or the socket_group)")
     fn = getattr(ctl, "api_" + method.replace("-", "_"), None)
     if fn is None:
         raise APIError(f"unknown method {method}")
@@ -168,7 +184,8 @@ class _ControlHandler(socketserver.StreamRequestHandler):
         for line in self.rfile:
             try:
                 req = json.loads(line)
-                result = dispatch(self.server.controller, req["method"], req.get("params") or {})
+                result = dispatch(self.server.controller, req["method"], req.get("params") or {},
+                                  readonly=self.server.readonly)
                 resp = {"ok": True, "result": result}
             except (APIError, TypeError, ValueError, KeyError) as e:
                 resp = {"ok": False, "error": str(e)}
@@ -182,8 +199,9 @@ class _ControlHandler(socketserver.StreamRequestHandler):
 class ControlServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, path: str, controller: Controller, group: str = ""):
+    def __init__(self, path: str, controller: Controller, group: str = "", readonly: bool = False):
         self.controller = controller
+        self.readonly = readonly
         os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
         if os.path.exists(path):
             os.unlink(path)
@@ -193,7 +211,8 @@ class ControlServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             try:
                 gid = grp.getgrnam(group).gr_gid
             except KeyError:
-                log.warning("socket_group %r does not exist: the control socket is for root only", group)
+                log.warning("%s %r does not exist: %s is for root only",
+                            "readonly_group" if readonly else "socket_group", group, path)
         if gid is not None:
             os.chown(path, -1, gid)
             os.chmod(path, 0o660)
@@ -219,6 +238,10 @@ def run_service(settings: Settings) -> int:
     ctl = rt.controller
     ctrl = ControlServer(settings.socket, ctl, settings.socket_group)
     threading.Thread(target=ctrl.serve_forever, name="control", daemon=True).start()
+    ro = None
+    if settings.readonly_group and settings.readonly_socket:
+        ro = ControlServer(settings.readonly_socket, ctl, settings.readonly_group, readonly=True)
+        threading.Thread(target=ro.serve_forever, name="control-ro", daemon=True).start()
     dnsmasq = dhcp.DnsmasqSupervisor(settings) if settings.dhcp.enabled else None
     if dnsmasq:
         dnsmasq.start()
@@ -243,12 +266,15 @@ def run_service(settings: Settings) -> int:
     ctl.store.event(None, "controller", "service stopped")
     if dnsmasq:
         dnsmasq.stop()
-    ctrl.shutdown()
-    ctrl.server_close()
-    try:
-        os.unlink(settings.socket)
-    except OSError:
-        pass
+    for srv, path in ((ctrl, settings.socket), (ro, settings.readonly_socket)):
+        if srv is None:
+            continue
+        srv.shutdown()
+        srv.server_close()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
     rt.close()
     return 0
 

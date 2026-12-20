@@ -107,11 +107,15 @@ class Poller(threading.Thread):
         clients = self.be.call("clients", device=mac, max_age=600)
         cfg, cfg_error = {}, ""
         if dev.get("state") == "adopted":
-            raw = self.be.call("get_config", device=mac)
             try:
-                cfg = devcfg.validate(raw)
-            except devcfg.ConfigError as e:
-                cfg, cfg_error = raw, str(e)
+                raw = self.be.call("get_config", device=mac)
+            except APIError as e:          # read-only access: no configs (they hold secrets)
+                raw, cfg_error = None, str(e)
+            if raw is not None:
+                try:
+                    cfg = devcfg.validate(raw)
+                except devcfg.ConfigError as e:
+                    cfg, cfg_error = raw, str(e)
         with self.m.lock:
             if self.m.mac != mac:  # the user switched devices meanwhile
                 return
