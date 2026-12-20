@@ -124,6 +124,23 @@ def sibling_mac(mac: str, base: str) -> bool:
     return 0 < int.from_bytes(a[1:], "big") - int.from_bytes(b[1:], "big") <= 16
 
 
+def _local_macs() -> set[str]:
+    """The MACs of this host's own network interfaces."""
+    out = set()
+    try:
+        for n in os.listdir("/sys/class/net"):
+            try:
+                with open(f"/sys/class/net/{n}/address") as f:
+                    m = f.read().strip().lower()
+            except OSError:
+                continue
+            if m and m != "00:00:00:00:00:00":
+                out.add(m)
+    except OSError:
+        pass
+    return out
+
+
 def _dur(s: float) -> str:
     """A rough length of time: 45 s, 12 min, 3 h 5 min, 2 d 4 h."""
     s = int(max(0, s))
@@ -2735,6 +2752,15 @@ class Controller:
                 hosts[mac] = {k: None for k in self.HOST_FIELDS} | {"mac": mac, "dhcp": None, "seen_by": []}
             return hosts[mac]
         rows = self.store.query("SELECT * FROM clients WHERE last_seen>=? ORDER BY last_seen", (now - max_age,))
+        for m in _local_macs():          # this controller's own interfaces are no clients
+            own.setdefault(m, "controller")
+        # a switch port that sees another managed device (or the controller) links to it: what is
+        # learned there is behind it, so it tells nothing about where a host is (an uplink)
+        for r in rows:
+            if r["port"] is not None and role.get(r["device"]) == "switch" and r["mac"] != r["device"] and (
+                    (r["mac"] in devs and devs[r["mac"]].get("state") == "adopted"
+                     and role.get(r["mac"]) in ("switch", "router", "ap")) or r["mac"] in own):
+                uplinks.setdefault(r["device"], set()).add(r["port"])
         for r in rows:  # oldest first: later sightings win
             if not r["mac"]:
                 continue

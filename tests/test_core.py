@@ -1811,6 +1811,16 @@ class SiteNetworkTest(unittest.TestCase):
         st.execute("UPDATE clients SET ip=? WHERE mac=?", ("192.168.1.77", ap))       # an old sighting of another address
         st.upsert_device(ap, ip="192.168.1.88", last_seen=time.time())          # where UniCLI polls it now
         self.assertEqual(next(h for h in ctl.api_hosts()["hosts"] if h["mac"] == ap)["ip"], "192.168.1.88")
+        # a port that sees the router links to it: hosts learned there are behind it, not "at" it
+        seen(self.fw, self.SW, port=7, vlan=0)
+        seen("02:00:00:00:fa:77", self.SW, port=7, vlan=0)
+        seen("02:00:00:00:fa:78", self.SW, port=6, vlan=0)                      # this controller's own NIC
+        with unittest.mock.patch("unicli.controller._local_macs", lambda: {"02:00:00:00:fa:78"}):
+            hs = {h["mac"]: h for h in ctl.api_hosts()["hosts"]}
+        self.assertIsNone(hs["02:00:00:00:fa:77"]["where"] if hs["02:00:00:00:fa:77"]["link"] == "wired"
+                          and "port 7" in (hs["02:00:00:00:fa:77"]["where"] or "") else None)
+        self.assertNotIn("port 7", hs["02:00:00:00:fa:77"]["where"] or "")
+        self.assertEqual(hs["02:00:00:00:fa:78"]["managed"], "controller")
         from unicli.controller import sibling_mac
         self.assertTrue(sibling_mac("ba:00:00:00:0e:83", "a8:00:00:00:0e:81"))    # first byte made local
         self.assertFalse(sibling_mac("5c:00:00:00:0e:83", "a8:00:00:00:0e:81"))   # other vendor
