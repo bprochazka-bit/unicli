@@ -75,7 +75,8 @@ class Settings:
             return self.inform_host
         addrs = interface_addresses(self.interface or None)
         if not addrs:
-            raise RuntimeError("cannot determine inform_host; set it in the config file")
+            raise RuntimeError("cannot determine inform_host (no IPv4 address"
+                               + (f" on {self.interface}" if self.interface else "") + "); set it in the config file")
         return addrs[0]
 
     def inform_url(self) -> str:

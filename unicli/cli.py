@@ -2892,6 +2892,9 @@ def main(argv=None) -> int:
         return EXIT_ERROR
     try:
         return run(App(a, be, settings))
+    except RuntimeError as e:      # e.g. no address to tell devices: a setting to make, not a crash
+        print(f"unicli: {e}", file=sys.stderr)
+        return EXIT_ERROR
     except KeyboardInterrupt:
         print(file=sys.stderr)
         return 130

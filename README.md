@@ -38,6 +38,26 @@ to flash before it confirms.
 
 ## Install
 
+As a Debian package (Debian 13 / Ubuntu 24.04 or later; needs only `dpkg-deb`
+to build):
+
+```sh
+packaging/build-deb.sh                # writes dist/unicli_VERSION_all.deb
+sudo apt install ./dist/unicli_*_all.deb
+sudoedit /etc/unicli/config.toml
+sudo systemctl enable --now unicli    # service mode (skip for on-demand only)
+```
+
+The package installs the commands (`/usr/bin/unicli`, `uniclid`), the
+program (`/usr/lib/unicli`), the systemd units, an example configuration
+and the `unicli` and `unicli-ro` groups. It enables and starts no service:
+without one, every `unicli` command runs on demand. An upgrade restarts the
+units that are running. Removing the package stops and disables them; the
+state in `/var/lib/unicli` (adopted devices, keys, history) stays, also
+after a purge.
+
+Or from the source tree:
+
 ```sh
 sudo ./install.sh                     # installs to /opt/unicli, /usr/local/bin, systemd units
 sudoedit /etc/unicli/config.toml

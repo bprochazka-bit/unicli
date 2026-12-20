@@ -1,12 +1,13 @@
 # UniCLI controller configuration
 
 # Address devices use to reach this controller (default: first address of
-# `interface`).
-inform_host = "10.77.0.1"
+# `interface`, or of this host).
+#inform_host = "192.0.2.1"
 inform_port = 8080
 
-# Interface facing the UniFi devices (discovery probes, optional DHCP).
-interface = "enp1s0"
+# Interface facing the devices (discovery probes, optional DHCP; default:
+# all of them).
+#interface = "eth1"
 
 # Seconds between device informs, and between stored statistics samples.
 inform_interval = 10
