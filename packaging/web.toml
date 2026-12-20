@@ -1,0 +1,28 @@
+# unicli-web: the UniCLI web interface (systemctl enable --now unicli-web)
+#
+# Users: sudo unicli-web user add NAME --role admin|readonly
+#   admin    everything the unicli group may do (the control socket)
+#   readonly looks, changes nothing (the read-only socket)
+
+# Where it listens. The default is this host only: reach it through an SSH
+# tunnel (ssh -L 8443:127.0.0.1:8443 HOST), or listen on a LAN address,
+# e.g. "192.0.2.10:8443" or "0.0.0.0:8443" (every address).
+#listen = "127.0.0.1:8443"
+
+# TLS certificate and key (PEM, readable by the unicli-web user). Without
+# them a self-signed certificate is made in state_dir; check its fingerprint
+# against the browser's warning with: sudo unicli-web cert
+#cert = "/etc/unicli/web-cert.pem"
+#key = "/etc/unicli/web-key.pem"
+
+#users_file = "/etc/unicli/web-users.json"
+#state_dir = "/var/lib/unicli-web"
+
+# Sessions end after this many seconds idle, and after session_max in any case.
+#session_idle = 1800
+#session_max = 43200
+
+# The UniCLI sockets; by default taken from UniCLI's own configuration.
+#unicli_config = "/etc/unicli/config.toml"
+#control_socket = "/run/unicli/control.sock"
+#readonly_socket = "/run/unicli/readonly.sock"

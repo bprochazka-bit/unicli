@@ -3886,11 +3886,13 @@ class Controller:
                 self.store.set_setting(key, now)
         return now
 
-    def api_camera_download(self, device: str, start: float, end: float, dir: str) -> dict:
+    def api_camera_download(self, device: str, start: float, end: float, dir: str, track: bool = True) -> dict:
         """Download a recording from the camera's SD card into the directory dir
         (root only): NAME-YYYYMMDD-HHMMSS.ts (video and the camera's audio) and .wav
         (the audio, which players do not take from the .ts). A user who is not root
-        (the socket_group) may save only into a directory they own."""
+        (the socket_group) may save only into a directory they own. track=false:
+        a passing copy (the web interface's), not recorded as the recording's
+        downloaded copy."""
         owner = self._caller_owner()
         d, drv = self._camera(device)
         start, end = int(start), int(end)
@@ -3898,7 +3900,7 @@ class Controller:
             raise APIError("give a recording of up to 6 hours")
         if not os.path.isabs(dir) or not os.path.isdir(dir):
             raise APIError(f"{dir}: not a directory (give an absolute path)")
-        return {"mac": d["mac"], **self._camera_save(d, drv, start, end, dir, owner=owner)}
+        return {"mac": d["mac"], **self._camera_save(d, drv, start, end, dir, owner=owner, track=track)}
 
     def api_camera_picture(self, device: str, start: float, end: float) -> dict:
         """The picture a motion alert sends for a recording (base64 JPEG): its
@@ -3924,11 +3926,12 @@ class Controller:
         return uid
 
     def _camera_save(self, d: dict, drv, start: int, end: int, dir: str, why: str = "downloaded",
-                     owner: int | None = None) -> dict:
+                     owner: int | None = None, track: bool = True) -> dict:
         base = os.path.join(dir, f"{camwatch.safe_name(d)}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(start))}")
         with self._cam_locks.setdefault(d["mac"], threading.Lock()):
             r = drv.download(d, start, end, base, owner=owner)
-        self._clip_downloads(d["mac"], (start, r["file"]))
+        if track:
+            self._clip_downloads(d["mac"], (start, r["file"]))
         self.store.event(d["mac"], "camera", f"recording of {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(start))}"
                          f" ({end - start} s) {why} to {r['file']}")
         return r

@@ -56,6 +56,9 @@ units that are running. Removing the package stops and disables them; the
 state in `/var/lib/unicli` (adopted devices, keys, history) stays, also
 after a purge.
 
+The web interface is a second package, `unicli-web` (see
+[Web interface](#web-interface-unicli-web)).
+
 Or from the source tree:
 
 ```sh
@@ -326,6 +329,58 @@ devices keep informing it for as long as it is open.
 On adoption the controller creates a random SSH password for the devices
 (`unicli ssh-creds` shows it). After that the factory `ubnt/ubnt` login
 no longer works.
+
+### Web interface (unicli-web)
+
+`unicli-web` is a separate package: a web interface for everything the CLI
+does. It has these pages:
+
+* a dashboard: devices, clients, internet traffic and alerts, with the topology map
+* devices, with their ports, configuration and actions
+* clients and their history
+* site networks and Wi-Fi
+* DHCP and RADIUS
+* alerts, the event log and camera recordings
+* backups, firmware and drift, and templates
+* "All actions": a form for every API call
+
+It is self-contained. The server uses only Python's standard library and
+`python3-cryptography`. The page's JavaScript, CSS and icons ship in the
+package, with no third-party libraries and no requests to other sites.
+
+```sh
+packaging/build-deb.sh && packaging/build-web-deb.sh    # both from the same tree
+sudo apt install ./dist/unicli_*_all.deb ./dist/unicli-web_*_all.deb
+sudo unicli-web user add alice --role admin             # asks for a password
+sudo systemctl enable --now unicli unicli-web
+# then https://127.0.0.1:8443/ (or ssh -L 8443:127.0.0.1:8443 HOST)
+```
+
+* **Service mode.** It talks to the UniCLI service, so the service must run
+  (`systemctl enable --now unicli`).
+* **System user.** It runs as the `unicli-web` system user, in the `unicli`
+  and `unicli-ro` groups, under a hardened systemd unit.
+* **Web users** are kept in `/etc/unicli/web-users.json` as scrypt hashes.
+  Manage them with `unicli-web user list|add|passwd|role|remove NAME`.
+  There are two roles:
+  * `admin` uses the control socket, with the same rights as the `unicli`
+    group.
+  * `readonly` uses the read-only socket. Its pages hide every change and
+    secret, and the server refuses them as well.
+* **Listening.** By default it listens on 127.0.0.1:8443 only. Set `listen`
+  in `/etc/unicli/web.toml` to reach it from the network.
+* **Certificate.** Without `cert` and `key`, it makes a self-signed
+  certificate. `sudo unicli-web cert` prints its fingerprint, to check
+  against the browser's warning.
+* **Security.** Sessions use a `__Host-` cookie (Secure, HttpOnly,
+  SameSite=Strict) and end after 30 minutes idle or 12 hours. Every change
+  carries a CSRF token and must come from the page's own origin. The page
+  runs under a strict Content-Security-Policy. Failed logins slow down
+  exponentially. Every change is logged to the journal with the user's name
+  and secrets masked.
+* **Cameras.** The camera page shows the recordings by day. It shows a
+  recording's picture, plays it in the browser (remuxed to MP4 if `ffmpeg`
+  is installed) and downloads the camera's MPEG-TS.
 
 ## Configuration (`/etc/unicli/config.toml`)
 
@@ -1670,7 +1725,9 @@ unicli/dhcp.py        dnsmasq for the management network
 unicli/store.py       SQLite state (/var/lib/unicli/state.db)
 unicli/sshutil.py     SSH client, SHA-512 crypt
 unicli/sitekey.py     optional shared site key
-packaging/                  systemd units, example config
+unicli_web/           unicli-web: server.py (HTTPS, sessions, socket proxy), auth.py,
+                      static/ (the page: js/app.js, js/pages/*.js, js/ui.js, app.css)
+packaging/                  systemd units, example configs, build-deb.sh, build-web-deb.sh
 tools/ubntconf_dryrun.py    preview the switch commands for a config change (no apply)
 tests/                      unit tests: python3 -m unittest discover -s tests
 ```
