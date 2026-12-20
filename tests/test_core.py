@@ -2796,6 +2796,13 @@ class HostMovedTest(unittest.TestCase):
         t += 7200
         self.snap([h(b, "ap1", ssid="home", seen=t)], t)
         self.assertEqual([x["mac"] for x in ctl.api_alerts() if x["kind"] == "host-moved"], [b])
+        # a host back after days away elsewhere: recorded, but no "moved" alert against a stale place
+        ctl.api_alert_ack(all=True)
+        t += 7200
+        self.snap([h(e, "ap2", ssid="vwire-x", seen=t)], t)              # c is gone: marked offline
+        self.snap([h(c, "sw", 4, vlan="0", seen=t + 4 * 86400)], t + 4 * 86400)
+        self.assertEqual([x for x in ctl.api_alerts() if x["kind"] == "host-moved"], [])
+        self.assertIn((c, "network"), {(x["mac"], x["kind"]) for x in ctl.api_host_history()})
         r = ctl.api_alert_rule("host-moved", enabled=True, settle=5, wired=False)
         self.assertEqual((r["settle"], r["wired"], r["network"]), (5, False, True))
         from unicli.errors import APIError

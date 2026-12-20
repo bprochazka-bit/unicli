@@ -2963,6 +2963,7 @@ class Controller:
     # -- client history ------------------------------------------------------
     HISTORY_EVERY = 120       # seconds between snapshots (service mode; also on each full clients view)
     OFFLINE_AFTER = 900       # unseen this long -> "offline" (phones doze: no flapping at 5 minutes)
+    RETURN_AFTER = 3600       # a host back after this long offline was not "moved": it is just back
     _history_at = 0.0         # last recorded snapshot
     _history_try = 0.0        # last attempt (a failing router must not be asked every 5 s)
 
@@ -2994,6 +2995,7 @@ class Controller:
                 cur = {"ip": h.get("ip"), "at": h.get("at"), "port": h.get("port"), "ssid": h.get("ssid"),
                        "vlan": h.get("vlan"), "name": h.get("hostname")}
                 old = st.get(m)
+                returned = old is not None and not old["online"] and now - (old["last_seen"] or 0) > self.RETURN_AFTER
                 if old is None:
                     if not baseline:
                         add(m, "new", None, " ".join(x for x in (h.get("ip"), where, h.get("name")) if x) or None)
@@ -3013,7 +3015,7 @@ class Controller:
                         place(cur["at"], cur["port"], cur["ssid"]))
                     was_wired = old["port"] is not None and not old["ssid"]
                     now_wired = cur["port"] is not None and h.get("link") == "wired"
-                    if old["at"] and was_wired == now_wired:
+                    if old["at"] and was_wired == now_wired and not returned:
                         moves.append((h, "wired" if now_wired else "wifi",
                                       place(old["at"], old["port"], None if now_wired else old["ssid"]),
                                       place(cur["at"], cur["port"], None if now_wired else cur["ssid"])))
@@ -3022,7 +3024,8 @@ class Controller:
                 old_vlan = str(networks.UNTAGGED) if old["vlan"] == "1" else old["vlan"]
                 if cur["vlan"] is not None and old_vlan is not None and cur["vlan"] != old_vlan:
                     add(m, "network", old_vlan, cur["vlan"])
-                    moves.append((h, "network", old_vlan, cur["vlan"]))
+                    if not returned:
+                        moves.append((h, "network", old_vlan, cur["vlan"]))
                 if cur["name"] and old["name"] and cur["name"] != old["name"]:
                     add(m, "name", old["name"], cur["name"])
                 if online and not old["online"]:
