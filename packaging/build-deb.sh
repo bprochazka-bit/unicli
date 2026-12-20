@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 OUT=$(realpath -m "${1:-dist}")
 VERSION=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' unicli/__init__.py)
 if git rev-parse --git-dir >/dev/null 2>&1; then
-    VERSION="$VERSION+git$(git log -1 --format=%cd --date=format:%Y%m%d).$(git rev-parse --short HEAD)"
+    VERSION="$VERSION+git$(git log -1 --format=%cd --date=format:%Y%m%d%H%M%S).$(git rev-parse --short HEAD)"
     # the same version for unicli-web built from this tree (it depends on this exact one)
     [ -z "$(git status --porcelain -- unicli unicli_web packaging)" ] || VERSION="$VERSION.dirty"
 fi
