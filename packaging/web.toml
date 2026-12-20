@@ -18,6 +18,10 @@
 #users_file = "/etc/unicli/web-users.json"
 #state_dir = "/var/lib/unicli-web"
 
+# Password rules for unicli-web user add / passwd; 0 (the default) turns a rule off.
+#password_min_length = 12
+#password_min_classes = 3          # of: lower case, upper case, digits, symbols
+
 # Sessions end after this many seconds idle, and after session_max in any case.
 #session_idle = 1800
 #session_max = 43200

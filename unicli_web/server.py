@@ -53,6 +53,8 @@ class Config:
     unicli_config: str = "/etc/unicli/config.toml"
     session_idle: int = 1800
     session_max: int = 12 * 3600
+    password_min_length: int = 0      # 0: no rule (any non-empty password)
+    password_min_classes: int = 0     # how many of lower, upper, digits, symbols; 0: no rule
     control_socket: str = ""          # empty: from UniCLI's configuration
     readonly_socket: str = ""
     extra: dict = field(default_factory=dict)
@@ -71,6 +73,10 @@ def load_config(path: str) -> Config:
             setattr(c, k, v)
         else:
             raise ValueError(f"{path}: unknown setting {k}")
+    for k, hi in (("password_min_length", 1024), ("password_min_classes", 4)):
+        v = getattr(c, k)
+        if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= hi:
+            raise ValueError(f"{path}: {k} is a number from 0 to {hi}")
     if not (c.control_socket and c.readonly_socket):
         try:
             from unicli.settings import load as load_unicli
@@ -564,7 +570,8 @@ def cmd_user(cfg: Config, a) -> int:
     if a.action == "role":
         users.set(a.name, role=a.role or "admin")
     else:
-        users.set(a.name, password=_read_password(a), role=a.role or (None if exists else "admin"))
+        users.set(a.name, password=_read_password(a), role=a.role or (None if exists else "admin"),
+                  min_length=cfg.password_min_length, min_classes=cfg.password_min_classes)
     print(f"{a.action}: {a.name} ({users.get(a.name)['role']})")
     return 0
 

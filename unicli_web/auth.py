@@ -17,7 +17,20 @@ import time
 
 ROLES = ("admin", "readonly")
 SCRYPT = (2 ** 15, 8, 1)          # N, r, p: ~0.1 s and 32 MiB per check
-MIN_PASSWORD = 10
+CLASSES = (("lower-case letters", str.islower), ("upper-case letters", str.isupper),
+           ("digits", str.isdigit), ("symbols", lambda c: not c.isalnum()))
+
+
+def check_policy(password: str, min_length: int = 0, min_classes: int = 0) -> None:
+    """The password rules of web.toml; both 0 (the default): any non-empty password."""
+    if not password:
+        raise ValueError("give a password")
+    if len(password) < min_length:
+        raise ValueError(f"a password has at least {min_length} characters")
+    have = [name for name, test in CLASSES if any(test(c) for c in password)]
+    if len(have) < min_classes:
+        raise ValueError(f"a password mixes at least {min_classes} of: {', '.join(n for n, _ in CLASSES)}"
+                         f" (this one has {len(have)})")
 
 
 def hash_password(password: str) -> str:
@@ -100,7 +113,8 @@ class Users:
         except FileNotFoundError:
             return {}
 
-    def set(self, name: str, password: str | None = None, role: str | None = None) -> None:
+    def set(self, name: str, password: str | None = None, role: str | None = None,
+            min_length: int = 0, min_classes: int = 0) -> None:
         if not name or not all(c.isalnum() or c in "._-" for c in name) or len(name) > 64:
             raise ValueError("a user name is letters, digits, '.', '_' and '-'")
         users = self._raw()
@@ -110,8 +124,7 @@ class Users:
                 raise ValueError(f"role is {' or '.join(ROLES)}")
             cur["role"] = role
         if password is not None:
-            if len(password) < MIN_PASSWORD:
-                raise ValueError(f"a password has at least {MIN_PASSWORD} characters")
+            check_policy(password, min_length, min_classes)
             cur["password"] = hash_password(password)
         if not cur.get("password") or not cur.get("role"):
             raise ValueError("a new user needs a password and a role")

@@ -32,14 +32,45 @@ class PasswordTest(unittest.TestCase):
         u.set("alice", "a-long-password", "admin")
         self.assertEqual(os.stat(u.path).st_mode & 0o777, 0o640)
         self.assertEqual(u.get("alice")["role"], "admin")
-        with self.assertRaises(Exception):
-            u.set("bob", "short", "readonly")                      # too short
+        u.set("bob", "short", "readonly")                         # no password rules by default
+        with self.assertRaises(ValueError):
+            u.set("carol", "", "readonly")                         # but never an empty one
+        with self.assertRaises(ValueError):
+            u.set("bob", "short", min_length=12)
         with self.assertRaises(Exception):
             u.set("bob", "a-long-password", "root")                # no such role
         u.set("alice", role="readonly")
         self.assertEqual(u.get("alice")["role"], "readonly")
         self.assertTrue(u.remove("alice"))
         self.assertIsNone(u.get("alice"))
+
+
+class PolicyTest(unittest.TestCase):
+    def test_rules(self):
+        auth.check_policy("a")                                     # off by default
+        with self.assertRaises(ValueError):
+            auth.check_policy("")
+        with self.assertRaises(ValueError):
+            auth.check_policy("abcdefghijk", min_length=12)
+        auth.check_policy("abcdefghijkl", min_length=12)
+        with self.assertRaises(ValueError):
+            auth.check_policy("alllowercase", min_classes=2)
+        auth.check_policy("Mixed-case", min_classes=3)             # upper, lower, symbol
+        with self.assertRaises(ValueError):
+            auth.check_policy("Mixedcase", min_classes=3)
+
+    def test_config(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "web.toml")
+        with open(p, "w") as f:
+            f.write('control_socket = "/x"\nreadonly_socket = "/y"\n')
+        c = web.load_config(p)
+        self.assertEqual((c.password_min_length, c.password_min_classes), (0, 0))
+        with open(p, "a") as f:
+            f.write("password_min_classes = 5\n")
+        with self.assertRaises(ValueError):
+            web.load_config(p)
 
 
 class ThrottleTest(unittest.TestCase):

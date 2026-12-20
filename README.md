@@ -362,6 +362,10 @@ sudo systemctl enable --now unicli unicli-web
   and `unicli-ro` groups, under a hardened systemd unit.
 * **Web users** are kept in `/etc/unicli/web-users.json` as scrypt hashes.
   Manage them with `unicli-web user list|add|passwd|role|remove NAME`.
+  By default any non-empty password is accepted. To require more, set
+  `password_min_length` and `password_min_classes` in `/etc/unicli/web.toml`.
+  `password_min_classes` counts how many of these a password must mix:
+  lower case, upper case, digits and symbols.
   There are two roles:
   * `admin` uses the control socket, with the same rights as the `unicli`
     group.
