@@ -13,7 +13,7 @@ downward), so a map grows in height rather than width:
                             └─────────┤ EAP670             │
                                       ...
 
-Lines carry the port at each end; a wireless (mesh) uplink is drawn ┄┄, a
+Lines carry the port at each end; a wireless (mesh or Wi-Fi client) uplink is drawn ┄┄, a
 guessed link ╌╌.  render() returns plain lines plus, for colouring,
 the spans of each box (marks).
 """
@@ -205,7 +205,8 @@ def _edge(n: dict) -> str:
     a, b = n.get("from_port") or "", n.get("to_port") or ""
     sep = " ┄ " if n.get("style") == "mesh" else " → "
     if n.get("style") == "mesh":
-        return f"mesh{sep}{b}" if b else "mesh"
+        w = "wifi" if n.get("via") == "wifi" else "mesh"
+        return f"{w}{sep}{b}" if b else w
     return f"{a}{sep}{b}" if a and b else (a or b)
 
 
@@ -280,7 +281,7 @@ def _across(roots: list[dict], width: int | None) -> tuple[list[str], list[tuple
             put(row, trunk, hch * (xs[d + 1] - trunk))
             if c["from_port"]:
                 put(row - 1, trunk + 1, fit(c["from_port"], conn // 2 - 1))
-            tp = c["to_port"] or ("mesh" if c["style"] == "mesh" else "")
+            tp = c["to_port"] or (("wifi" if c.get("via") == "wifi" else "mesh") if c["style"] == "mesh" else "")
             if tp:
                 tp = fit(tp, conn // 2 - 1)
                 put(row - 1, xs[d + 1] - len(tp), tp)
