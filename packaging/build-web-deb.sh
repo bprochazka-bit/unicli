@@ -14,7 +14,12 @@ OUT=$(realpath -m "${1:-dist}")
 VERSION=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' unicli/__init__.py)
 if git rev-parse --git-dir >/dev/null 2>&1; then
     VERSION="$VERSION+git$(git log -1 --format=%cd --date=format:%Y%m%d%H%M%S).$(git rev-parse --short HEAD)"
-    [ -z "$(git status --porcelain -- unicli unicli_web packaging)" ] || VERSION="$VERSION.dirty"
+    # uncommitted changes: stamp the newest changed file, so each rebuild is a newer version
+    # (the same in both packages' builds) and apt installs it
+    DIRTY=$(git status --porcelain -- unicli unicli_web packaging | cut -c4- | sed 's/.* -> //')
+    [ -z "$DIRTY" ] || VERSION="$VERSION.dirty$(echo "$DIRTY" | while IFS= read -r f; do
+        find "$f" -type f -not -path '*/__pycache__/*' -printf '%TY%Tm%Td%TH%TM%TS\n' 2>/dev/null; done |
+        cut -d. -f1 | sort | tail -1)"
 fi
 PKG=unicli-web
 if [ -n "${DEBEMAIL:-}" ]; then

@@ -187,7 +187,8 @@ class GLKVMDriver(PushDriver):
         info = raw.get("info") or {}
         health = info.get("health") or {}
         system = info.get("system") or {}
-        st = (raw.get("streamer") or {}).get("streamer") or {}
+        doc = raw.get("streamer") or {}
+        st = doc.get("streamer") or {}
         src = st.get("source") or {}
         hdmi = st.get("hdmi") or {}
         res = src.get("real_resolution")
@@ -208,7 +209,10 @@ class GLKVMDriver(PushDriver):
             "kvmd": (system.get("kvmd") or {}).get("version"),
             "hdmi": {"signal": signal, "resolution": res if signal else None,
                      "watched": any((s or {}).get("has_clients") for s in sinks.values()) if sinks else None,
-                     "fps": src.get("captured_fps") if signal else None} if st else None,
+                     "fps": src.get("captured_fps") if signal else None} if st else
+                    # kvmd starts the capture for the first viewer: idle, the signal is unknown
+                    {"signal": None, "resolution": None, "watched": False, "fps": None, "idle": True}
+                    if "streamer" in doc else None,
             "usb": {"connected": hid.get("connected"), "keyboard": (hid.get("keyboard") or {}).get("online"),
                     "mouse": (hid.get("mouse") or {}).get("online"),
                     "jiggler": (hid.get("jiggler") or {}).get("active")} if "connected" in hid else None,

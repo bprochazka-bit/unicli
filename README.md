@@ -1049,6 +1049,8 @@ Comet (GL-RM1). Their firmware is PiKVM's kvmd with GL.iNet additions.
 sudo unicli adopt 192.168.1.50 --driver glkvm --password -     # its web password
 unicli kvm status glkvm-62e3        # HDMI signal, USB link, ATX power, virtual media, health
 unicli kvm snapshot glkvm-62e3 -o screen.jpg
+unicli kvm media glkvm-62e3 connect installer.iso [--flash]   # or: eject
+unicli kvm jiggler glkvm-62e3 on|off
 unicli kvm power glkvm-62e3 on|off|force-off|reset            # with the ATX board only
 unicli reboot glkvm-62e3
 unicli firmware check               # asks the KVM whether GL.iNet has newer firmware
@@ -1070,6 +1072,16 @@ unicli firmware check               # asks the KVM whether GL.iNet has newer fir
 * **Screenshots.** A screenshot needs an HDMI signal. With the computer
   off or asleep, the KVM has no picture to give.
 * **Firmware.** Upgrades are done on the KVM's own page.
+* **Virtual media and jiggler.** `unicli kvm media DEVICE connect IMAGE
+  [--flash] | eject` presents an image already stored on the KVM to the
+  computer, as a USB CD-ROM or a flash drive. `unicli kvm jiggler DEVICE
+  on|off` makes small mouse moves that keep the computer awake. Both have
+  buttons on the web page.
+* **Capture idle.** kvmd starts the HDMI capture for its first viewer, so
+  after the KVM restarts the signal shows as unknown until someone opens
+  the stream.
+* **Restarts.** The KVM reports no uptime, so only reboots done through
+  UniCLI appear in its events.
 
 #### Configuration drift
 

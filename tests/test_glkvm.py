@@ -194,6 +194,9 @@ class GLKVMTest(unittest.TestCase):
         self.assertIsNone(self.drv.state(raw)["hdmi"])
         nosig = {"streamer": {"streamer": {"source": {"real_resolution": "no_signal"}, "hdmi": {}}}}
         self.assertEqual(self.drv.state(nosig)["hdmi"]["signal"], False)
+        idle = {"streamer": {"features": {}, "streamer": None}}       # after a restart, before any viewer
+        self.assertEqual(self.drv.state(idle)["hdmi"], {"signal": None, "resolution": None, "watched": False,
+                                                         "fps": None, "idle": True})
 
 if __name__ == "__main__":
     unittest.main()

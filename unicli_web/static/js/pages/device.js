@@ -122,7 +122,7 @@ export async function render(root, ctx) {
       }
     }
     return card("KVM", [h("div", { class: "grid g2" }, dl([
-      ["HDMI", hd.signal ? [pill("signal", "ok"), ` ${hd.resolution || ""}`] : hd.signal === false ? pill("no signal", "warn") : "–"],
+      ["HDMI", hd.idle ? h("span", { class: "muted" }, "capture idle (no one is watching)") : hd.signal ? [pill("signal", "ok"), ` ${hd.resolution || ""}`] : hd.signal === false ? pill("no signal", "warn") : "–"],
       ["Being watched", yn(hd.watched)],
       ["USB to the computer", u ? (u.connected ? pill("connected", "ok") : pill("not connected", "warn")) : "–"],
       ["Keyboard / mouse", u ? [yn(u.keyboard), " ", yn(u.mouse)] : "–"],

@@ -2373,7 +2373,7 @@ def cmd_kvm(app: App):
               f"{'online' if r['online'] else 'OFFLINE'}")
         hd = r.get("hdmi")
         if hd:
-            print(f"HDMI      {'signal ' + (hd['resolution'] or '') if hd['signal'] else 'no signal'}"
+            print(f"HDMI      {'unknown: the capture is idle (no one is watching)' if hd.get('idle') else 'signal ' + (hd['resolution'] or '') if hd['signal'] else 'no signal'}"
                   + ("  (someone is watching)" if hd.get("watched") else ""))
         u = r.get("usb")
         if u:
