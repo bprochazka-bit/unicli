@@ -158,7 +158,7 @@ READ_ONLY = frozenset({
     "status", "devices", "device", "ports", "stats", "events", "topology", "drivers",
     "clients", "hosts", "host_history", "hosts_new", "alerts", "network_status",
     "dhcp", "dhcp_leases", "dhcp_log", "drift_status", "firmware_status", "backup_list",
-    "camera_clips", "mesh", "metrics",
+    "camera_clips", "mesh", "metrics", "kvm",
 })
 
 

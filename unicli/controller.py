@@ -3910,6 +3910,32 @@ class Controller:
                 raise APIError(f"{m} has no known address yet; give it: --ip ADDR")
         return self._tapo().adopt_onboarded(m, ip)
 
+    def _kvm(self, device: str):
+        d = self.resolve(device)
+        drv = self.driver_for(d)
+        if drv.name != "glkvm" or d["state"] != "adopted":
+            raise APIError(f"{d['name'] or d['mac']} is not an adopted KVM")
+        return d, drv
+
+    def api_kvm(self, device: str) -> dict:
+        """A KVM's status: HDMI capture, the USB link to the computer, ATX
+        power (with the board), virtual media, health."""
+        d, drv = self._kvm(device)
+        return {"mac": d["mac"], "name": d["name"], "ip": d["ip"], "online": self.is_online(d),
+                "model": d["model_display"], "version": d["version"], **drv.info(d)}
+
+    def api_kvm_snapshot(self, device: str) -> dict:
+        """A screenshot of the computer the KVM is connected to (base64 JPEG)."""
+        d, drv = self._kvm(device)
+        import base64
+        return {"mac": d["mac"], "ts": time.time(), "jpeg": base64.b64encode(drv.snapshot(d)).decode()}
+
+    def api_kvm_power(self, device: str, action: str) -> dict:
+        """ATX power of the computer through the KVM's ATX board: on, off,
+        force-off or reset."""
+        d, drv = self._kvm(device)
+        return {"mac": d["mac"], **drv.power(d, action)}
+
     def _camera(self, device: str):
         d = self.resolve(device)
         drv = self.driver_for(d)

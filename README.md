@@ -416,6 +416,8 @@ that has not been discovered yet with a driver other than the default one.
 | `omada-eap` | TP-Link Omada access points in standalone mode (tested EAP670, fw 1.0.9) | the web interface's JSON API | access point |
 | `easysmart` | TP-Link Easy Smart switches (TL-SG1024DE, TL-SG108E, ...) | the web interface (HTTP) | switch |
 | `rtlplayground` | Realtek RTL837x switches running the [RTLPlayground](https://github.com/RTLPlayground/firmware) firmware (tested SWTG018AS, 8×2.5G + SFP+, and Binardat 2G06-04210GSM, 4×2.5G + 2×SFP+, flashed from its stock firmware through the loader-mode web upload) | its JSON API and console commands (HTTP) | switch |
+| `tapo` | TP-Link Tapo cameras (tested C125) | the local API, no cloud | none (a client) |
+| `glkvm` | GL.iNet IP KVMs (tested Comet GL-RM1, fw V1.10.3) | kvmd's HTTPS API, login per request | none (a client) |
 
 **OPNsense.** Create an API key (System > Access > Users, a user with
 rights for Interfaces, VLANs, Firewall, Dnsmasq and Diagnostics) and put
@@ -1037,6 +1039,37 @@ admin password UniCLI cannot know: reset it first. Newer firmware with
 the SPAKE2+ login (error -40211) needs the TP-Link cloud and is not
 supported. Keep the camera off the internet with a router rule if it must
 never reach it.
+
+#### GL.iNet KVMs
+
+The `glkvm` driver (add it to `drivers`) manages GL.iNet IP KVMs such as the
+Comet (GL-RM1). Their firmware is PiKVM's kvmd with GL.iNet additions.
+
+```sh
+sudo unicli adopt 192.168.1.50 --driver glkvm --password -     # its web password
+unicli kvm status glkvm-62e3        # HDMI signal, USB link, ATX power, virtual media, health
+unicli kvm snapshot glkvm-62e3 -o screen.jpg
+unicli kvm power glkvm-62e3 on|off|force-off|reset            # with the ATX board only
+unicli reboot glkvm-62e3
+unicli firmware check               # asks the KVM whether GL.iNet has newer firmware
+```
+
+* **Login.** UniCLI sends the login with every request (kvmd's
+  `X-KVMD-User` / `X-KVMD-Passwd` headers) and never opens a session, so
+  someone using the KVM's own page is not disturbed.
+* **Certificate.** The KVM's self-signed certificate is pinned at adoption.
+* **Status.** It is polled every minute and shown in `unicli kvm status`
+  and on the device's page in the web interface. It covers:
+  * the HDMI capture: signal, resolution, and whether someone is watching
+  * the USB link to the computer: keyboard and mouse
+  * the ATX power board, if fitted
+  * the virtual media images
+  * CPU, memory and temperature
+* **The KVM's settings stay its own.** UniCLI changes none of them, so
+  there is no configuration drift to check.
+* **Screenshots.** A screenshot needs an HDMI signal. With the computer
+  off or asleep, the KVM has no picture to give.
+* **Firmware.** Upgrades are done on the KVM's own page.
 
 #### Configuration drift
 
@@ -1720,6 +1753,7 @@ unicli/drivers/       vendor drivers; base.py is the interface
   opnsense/           OPNsense driver: REST client, SSH assignment helper
   omada_eap/          Omada access point driver: web API client
   easysmart/          TP-Link Easy Smart switch driver: web interface client
+  glkvm/              GL.iNet KVM driver: kvmd HTTPS API client
 unicli/server.py      inform HTTP server, control socket, uniclid
 unicli/cli.py         unicli (service client / on-demand runtime)
 unicli/shell.py       interactive shell and tab completion

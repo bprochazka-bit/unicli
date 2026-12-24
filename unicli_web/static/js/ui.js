@@ -71,6 +71,7 @@ const ICONS = {
   ap: "M5 16h14M8 12a6 6 0 0 1 8 0M5 9a10 10 0 0 1 14 0M12 16v3",
   controller: "M4 4h16v11H4zM9 19h6M12 15v4",
   device: "M5 6h11v10H5zM16 9l4-2v8l-4-2",
+  monitor: "M3 4h18v12H3zM8 20h8M12 16v4",
 };
 export function icon(name, cls) {
   return s("svg", { viewBox: "0 0 24 24", class: cls || null, "aria-hidden": "true" },

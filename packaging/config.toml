@@ -36,7 +36,7 @@ readonly_group = "unicli-ro"
 # site_adopt = true
 
 # Vendor drivers to run (`unicli drivers` lists them).
-# drivers = ["unifi", "opnsense", "omada-eap", "easysmart", "rtlplayground"]
+# drivers = ["unifi", "opnsense", "omada-eap", "easysmart", "rtlplayground", "tapo", "glkvm"]
 
 # OPNsense: API key file (as downloaded) and SSH key for interface assignment.
 # opnsense_api_file = "/etc/unicli/opnsense-api.txt"

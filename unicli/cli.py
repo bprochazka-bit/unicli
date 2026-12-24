@@ -2359,6 +2359,56 @@ def _camera_delete(app: App, device: str, clips: list, fmt) -> None:
         app.note("the recordings on the camera stay (download them again: unicli camera download)")
 
 
+def cmd_kvm(app: App):
+    """unicli kvm DEVICE | snapshot DEVICE [-o FILE] | power DEVICE on|off|force-off|reset"""
+    a, rest = app.a, app.a.rest
+    if a.action == "status":
+        if len(rest) != 1:
+            sys.exit("usage: unicli kvm status DEVICE")
+        r = app.be.call("kvm", device=rest[0])
+        if app.out(r):
+            return
+        yn = {True: "yes", False: "no", None: "?"}
+        print(f"{r['name']}  {r['model'] or ''}  firmware {r['version'] or '?'}  {r['ip']}  "
+              f"{'online' if r['online'] else 'OFFLINE'}")
+        hd = r.get("hdmi")
+        if hd:
+            print(f"HDMI      {'signal ' + (hd['resolution'] or '') if hd['signal'] else 'no signal'}"
+                  + ("  (someone is watching)" if hd.get("watched") else ""))
+        u = r.get("usb")
+        if u:
+            print(f"USB       {'connected' if u['connected'] else 'not connected'} (keyboard {yn[u['keyboard']]}, "
+                  f"mouse {yn[u['mouse']]})" + ("  jiggler on" if u.get("jiggler") else ""))
+        x = r.get("atx")
+        print(f"ATX       {'power ' + x['power'] if x else 'no ATX board'}")
+        m = r.get("media")
+        if m:
+            print(f"media     {'connected: ' + str(m['image']) if m['connected'] else 'not connected'}; "
+                  f"{len(m['images'])} image(s): {', '.join(m['images']) or '-'}")
+        print(f"health    CPU {r.get('cpu')}%  memory {r.get('mem')}%  {r.get('temperature')} °C")
+    elif a.action == "snapshot":
+        if len(rest) != 1:
+            sys.exit("usage: unicli kvm snapshot DEVICE [-o FILE]")
+        import base64
+        r = app.be.call("kvm_snapshot", device=rest[0])
+        out = a.output or f"{rest[0].replace(':', '')}-{time.strftime('%Y%m%d-%H%M%S')}.jpg"
+        if os.path.exists(out):
+            raise APIError(f"{out} exists; give another file with -o")
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(base64.b64decode(r["jpeg"]))
+        if app.out({"file": out, "mac": r["mac"]}):
+            return
+        print(f"screenshot written to {out}")
+    elif a.action == "power":
+        if len(rest) != 2:
+            sys.exit("usage: unicli kvm power DEVICE on|off|force-off|reset")
+        r = app.be.call("kvm_power", device=rest[0], action=rest[1])
+        if app.out(r):
+            return
+        print(r.get("note") or f"pressed {r['pressed']}")
+
+
 def cmd_camera(app: App):
     """unicli camera onboard --ssid SSID | rtsp DEVICE [--user U] [--rotate] | adopt-onboarded MAC [--ip IP]"""
     a, rest = app.a, app.a.rest
@@ -2781,6 +2831,10 @@ def build_parser() -> argparse.ArgumentParser:
                    "instead of JSON")
     p.add_argument("--show", action="store_true", help="rules / notify list: the full notifier URLs (the ntfy "
                    "topic to subscribe to)")
+    p = add("kvm", cmd_kvm, "GL.iNet KVMs: status, a screenshot of the computer, ATX power", dev=False)
+    p.add_argument("action", choices=("status", "snapshot", "power"))
+    p.add_argument("rest", nargs="*", help="status / snapshot: DEVICE; power: DEVICE on|off|force-off|reset")
+    p.add_argument("-o", "--output", help="snapshot: the JPEG file (default DEVICE-YYYYMMDD-HHMMSS.jpg)")
     p = add("camera", cmd_camera, "Tapo cameras without the cloud: set one up, its RTSP/ONVIF stream", dev=False)
     p.add_argument("action", choices=("onboard", "rtsp", "clips", "download", "delete", "picture", "archive", "sd",
                                       "adopt-onboarded"))

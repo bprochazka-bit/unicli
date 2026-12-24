@@ -90,6 +90,39 @@ export async function render(root, ctx) {
       btn(label, () => { dd.close(); fn(); }, { kind: label.startsWith("Forget") ? "danger" : null }))));
   }
 
+  // ---- a GL.iNet KVM: what it captures and controls ----
+  function kvmCard() {
+    const yn = v => v === true ? pill("yes", "ok") : v === false ? pill("no", "dim") : "–";
+    const shot = h("div");
+    const hd = d.hdmi || {}, u = d.usb, x = d.atx, m = d.media;
+    const tools = [];
+    if (isAdmin()) {
+      tools.push(btn("Screenshot", () => act(async () => {
+        const r = await call("kvm_snapshot", { device: mac });
+        put(shot, h("img", { class: "screen", alt: `screen of the computer on ${d.name}`, src: `data:image/jpeg;base64,${r.jpeg}` }),
+          h("div", { class: "muted" }, `taken ${fmt.datetime(r.ts)}`));
+      }, "screenshot"), { small: true, icon: "monitor" }));
+      if (x) for (const [a, label, danger] of [["on", "Power on", false], ["off", "Power off", true], ["reset", "Reset", true], ["force-off", "Force off", true]]) {
+        tools.push(btn(label, async () => {
+          if (danger && !await confirm(`${label}: the computer on ${d.name}?`, { danger: true, ok: label })) return;
+          act(async () => { const r = await call("kvm_power", { device: mac, action: a }); toast(r.note || `pressed ${r.pressed}`, "ok"); }, "power");
+        }, { small: true, kind: danger ? "danger" : null }));
+      }
+    }
+    return card("KVM", [h("div", { class: "grid g2" }, dl([
+      ["HDMI", hd.signal ? [pill("signal", "ok"), ` ${hd.resolution || ""}`] : hd.signal === false ? pill("no signal", "warn") : "–"],
+      ["Being watched", yn(hd.watched)],
+      ["USB to the computer", u ? (u.connected ? pill("connected", "ok") : pill("not connected", "warn")) : "–"],
+      ["Keyboard / mouse", u ? [yn(u.keyboard), " ", yn(u.mouse)] : "–"],
+      ["Mouse jiggler", u ? yn(u.jiggler) : "–"],
+    ]), dl([
+      ["ATX power", x ? pill(x.power, x.power === "on" ? "ok" : "dim") : h("span", { class: "muted" }, "no ATX board")],
+      ["Virtual media", m ? (m.connected ? pill(`connected: ${m.image}`, "info") : pill("not connected", "dim")) : "–"],
+      ["Images", m ? (m.images.join(", ") || "none") : "–"],
+      ["kvmd", d.kvmd || "–"],
+    ])), shot], { tools });
+  }
+
   // ---- tabs ----
   const tabsRender = {
     async overview() {
@@ -105,6 +138,7 @@ export async function render(root, ctx) {
       ]));
       add(body, h("div", { class: "grid g2" }, info, card("Resources (last 6 h)", charts)));
       if (!adopted) return;
+      if (d.driver === "glkvm") add(body, kvmCard());
       const st = await call("stats", { device: mac, since: 6 * 3600 });
       const ser = k => st.device.filter(x => x[k] !== null && x[k] !== undefined).map(x => [x.ts, Number(x[k])]);
       const series = [["CPU %", ser("cpu")], ["memory %", ser("mem")], ["PoE W", ser("poe_budget_used")], ["°C", ser("temperature")]]
@@ -113,7 +147,7 @@ export async function render(root, ctx) {
       const byTs = {};
       for (const p of st.ports) { const b = byTs[Math.round(p.ts)] ||= { ts: p.ts, rx_bytes: 0, tx_bytes: 0 }; b.rx_bytes += p.rx_bytes || 0; b.tx_bytes += p.tx_bytes || 0; }
       const [rx, tx] = rates(Object.values(byTs).sort((a, b) => a.ts - b.ts));
-      add(body, card("Traffic through all ports (last 6 h)", lineChart([{ name: "received", points: rx }, { name: "sent", points: tx }], { yFmt: fmt.bps, legend: true })));
+      if (st.ports.length) add(body, card("Traffic through all ports (last 6 h)", lineChart([{ name: "received", points: rx }, { name: "sent", points: tx }], { yFmt: fmt.bps, legend: true })));
     },
 
     async ports() {
