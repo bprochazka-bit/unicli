@@ -32,6 +32,7 @@ STATE = {
     "/api/upgrade/compare": {"local_version": "V1.10.3 release1", "server_version": "V1.11.0 release1",
                              "release_note": "fixes", "error": None},
     "/api/system/get_config": {"keymap": "en-us"},
+    "/api/system/get_hostname": {"hostname": "kvm-lab", "success": True},
 }
 
 
@@ -129,6 +130,8 @@ class GLKVMTest(unittest.TestCase):
         self.assertEqual(r["mac"], MAC)
         d = self.ctl.store.get_device(MAC)
         self.assertEqual((d["model_display"], d["version"], d["state"]), ("GL.iNet Comet (GL-RM1)", "V1.10.3 release1", "adopted"))
+        self.assertEqual(d["name"], "kvm-lab")                     # its own host name
+        self.assertEqual(self.ctl.api_kvm(MAC)["model"], "GL.iNet Comet (GL-RM1)")
         self.assertTrue(self.drv.vault(MAC)["cert"])
         st = self.ctl.api_kvm(MAC)
         self.assertEqual(st["hdmi"], {"signal": True, "resolution": "1920x1080", "watched": True, "fps": 60})

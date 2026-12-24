@@ -3921,8 +3921,8 @@ class Controller:
         """A KVM's status: HDMI capture, the USB link to the computer, ATX
         power (with the board), virtual media, health."""
         d, drv = self._kvm(device)
-        return {"mac": d["mac"], "name": d["name"], "ip": d["ip"], "online": self.is_online(d),
-                "model": d["model_display"], "version": d["version"], **drv.info(d)}
+        return {**drv.info(d), "mac": d["mac"], "name": d["name"], "ip": d["ip"], "online": self.is_online(d),
+                "model": d["model_display"] or d["model"], "version": d["version"]}
 
     def api_kvm_snapshot(self, device: str) -> dict:
         """A screenshot of the computer the KVM is connected to (base64 JPEG)."""

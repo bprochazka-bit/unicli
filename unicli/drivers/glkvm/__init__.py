@@ -110,6 +110,7 @@ class KVM:
         out = {"info": self.get("/api/info"), "at": time.time()}
         for key, path in (("streamer", "/api/streamer"), ("hid", "/api/hid"), ("atx", "/api/atx"),
                           ("msd", "/api/msd"), ("network", "/api/system/get_network_config"),
+                          ("hostname", "/api/system/get_hostname"),
                           ("version", "/api/upgrade/version")):
             try:
                 out[key] = self.get(path)
@@ -331,7 +332,9 @@ class GLKVMDriver(PushDriver):
             cur = self.store.get_device(mac)
             if cur and cur["state"] == "adopted":
                 raise APIError(f"{mac} is already adopted")
-            name = (cur or {}).get("name") or f"glkvm-{mac[-5:].replace(':', '')}"
+            own = str((raw.get("hostname") or {}).get("hostname") or "").strip()
+            taken = {d["name"] for d in self.store.devices() if d["mac"] != mac}
+            name = (cur or {}).get("name") or (own if own and own not in taken else f"glkvm-{mac[-5:].replace(':', '')}")
             self.store.upsert_device(mac, driver=self.name, state="adopted", ip=host, adopted_at=time.time(),
                                      model=model, model_display=f"GL.iNet {MODELS.get(model, model)}",
                                      version=ver.get("version"), name=name, adopt_user=user, adopt_pass=password,
