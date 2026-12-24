@@ -271,6 +271,14 @@ class GLKVMDriver(PushDriver):
         return None
 
     # -- actions ------------------------------------------------------------------
+    def _refresh(self, dev: dict) -> None:
+        """Read the status again after an action, so it shows at once."""
+        try:
+            raw, fields = self.poll(self.store.get_device(dev["mac"]))
+        except APIError:
+            return          # the next poll catches up
+        with self.ctl.lock:
+            self.ctl.observe(dev["mac"], raw, **fields)
     def expand(self, dev: dict, cmd: dict) -> list[dict]:
         if cmd["action"] != "reboot":
             raise APIError(f"{self.title}s do not support {cmd['action']}")
@@ -305,7 +313,57 @@ class GLKVMDriver(PushDriver):
             return {"power": "off", "note": "it is off already"}
         self._call(dev, lambda c: c.post("/api/atx/click", {"button": ATX_BUTTONS[action]}))
         self.store.event(dev["mac"], "command", f"ATX power {action}")
+        self._refresh(dev)
         return {"pressed": ATX_BUTTONS[action]}
+
+    @staticmethod
+    def _settle(c: KVM, connected: bool, wait: float = 8) -> None:
+        """kvmd applies a media change a moment after answering: wait for it."""
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            if bool((c.get("/api/msd").get("drive") or {}).get("connected")) == connected:
+                return
+            time.sleep(0.3)
+
+    def media(self, dev: dict, image: str | None, cdrom: bool = True) -> dict:
+        """Virtual media: present IMAGE (one already on the KVM) to the computer
+        as a USB CD-ROM (or a flash drive with cdrom False), or eject with
+        image None."""
+        cur = self.client(dev)
+        try:
+            msd = cur.get("/api/msd")
+            if not msd.get("enabled"):
+                raise APIError("virtual media is off in the KVM")
+            drive = msd.get("drive") or {}
+            if image is None:
+                if not drive.get("connected"):
+                    return {"connected": False, "note": "nothing is connected"}
+                cur.post("/api/msd/set_connected", {"connected": 0})
+                self._settle(cur, False)
+                self.store.event(dev["mac"], "command", "virtual media ejected")
+                self._refresh(dev)
+                return {"connected": False}
+            images = (msd.get("storage") or {}).get("images") or {}
+            if image not in images:
+                raise APIError(f"no image {image!r} on the KVM; it has: {', '.join(sorted(images)) or 'none'}")
+            if drive.get("connected"):
+                cur.post("/api/msd/set_connected", {"connected": 0})
+                self._settle(cur, False)
+            cur.post("/api/msd/set_params", {"image": image, "cdrom": int(bool(cdrom))})
+            cur.post("/api/msd/set_connected", {"connected": 1})
+            self._settle(cur, True)
+        except KVMError as e:
+            raise APIError(str(e)) from None
+        self.store.event(dev["mac"], "command", f"virtual media: {image} as a {'CD-ROM' if cdrom else 'flash drive'}")
+        self._refresh(dev)
+        return {"connected": True, "image": image, "cdrom": bool(cdrom)}
+
+    def jiggler(self, dev: dict, on: bool) -> dict:
+        """The mouse jiggler: small mouse moves that keep the computer awake."""
+        self._call(dev, lambda c: c.post("/api/hid/set_params", {"jiggler": "true" if on else "false"}))
+        self.store.event(dev["mac"], "command", f"mouse jiggler {'on' if on else 'off'}")
+        self._refresh(dev)
+        return {"jiggler": bool(on)}
 
     # -- adoption -----------------------------------------------------------------
     def adopt(self, dev, host, username, password) -> dict:

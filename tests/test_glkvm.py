@@ -58,7 +58,8 @@ class FakeKVM(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             return self.wfile.write(body)
-        if method == "POST" and path in ("/api/atx/click", "/api/upgrade/reboot"):
+        if method == "POST" and path in ("/api/atx/click", "/api/upgrade/reboot", "/api/hid/set_params",
+                                         "/api/msd/set_params", "/api/msd/set_connected"):
             return self.send_json(200, {"ok": True, "result": {}})
         if path in STATE:
             return self.send_json(200, {"ok": True, "result": STATE[path]})
@@ -170,6 +171,22 @@ class GLKVMTest(unittest.TestCase):
         self.assertEqual((fw["latest"], fw["available"]), ("V1.11.0 release1", True))
         with self.assertRaises(Exception):
             self.drv.validate({"jiggler": True}, self.ctl.store.get_device(MAC))   # nothing but the name
+
+    def test_media_and_jiggler(self):
+        self.adopt()
+        unittest.mock.patch.object(glkvm.GLKVMDriver, "_settle", staticmethod(lambda c, on, wait=8: None)).start()
+        self.addCleanup(unittest.mock.patch.stopall)
+        FakeKVM.calls = []
+        with self.assertRaises(Exception) as e:
+            self.ctl.api_kvm_media(MAC, image="nope.iso")
+        self.assertIn("no image", str(e.exception))
+        self.assertEqual(self.ctl.api_kvm_media(MAC, image="installer.iso")["connected"], True)
+        posts = [(p, q) for m, p, q in FakeKVM.calls if m == "POST"]
+        self.assertEqual(posts, [("/api/msd/set_params", {"image": "installer.iso", "cdrom": "1"}),
+                                 ("/api/msd/set_connected", {"connected": "1"})])
+        self.assertEqual(self.ctl.api_kvm_media(MAC)["note"], "nothing is connected")   # the fake stays ejected
+        self.assertEqual(self.ctl.api_kvm_jiggler(MAC, True), {"mac": MAC, "jiggler": True})
+        self.assertIn(("POST", "/api/hid/set_params", {"jiggler": "true"}), FakeKVM.calls)
 
     def test_no_atx_board(self):
         raw = {"atx": {"enabled": False}, "info": {}}

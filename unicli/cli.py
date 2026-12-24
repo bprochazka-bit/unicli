@@ -2360,7 +2360,7 @@ def _camera_delete(app: App, device: str, clips: list, fmt) -> None:
 
 
 def cmd_kvm(app: App):
-    """unicli kvm DEVICE | snapshot DEVICE [-o FILE] | power DEVICE on|off|force-off|reset"""
+    """unicli kvm status|snapshot|media|jiggler|power DEVICE ..."""
     a, rest = app.a, app.a.rest
     if a.action == "status":
         if len(rest) != 1:
@@ -2400,6 +2400,22 @@ def cmd_kvm(app: App):
         if app.out({"file": out, "mac": r["mac"]}):
             return
         print(f"screenshot written to {out}")
+    elif a.action == "media":
+        if len(rest) < 2 or rest[1] not in ("connect", "eject") or (rest[1] == "connect") != (len(rest) == 3):
+            sys.exit("usage: unicli kvm media DEVICE connect IMAGE [--flash] | media DEVICE eject")
+        r = app.be.call("kvm_media", device=rest[0], image=rest[2] if rest[1] == "connect" else None,
+                        cdrom=not a.flash)
+        if app.out(r):
+            return
+        print(r.get("note") or (f"{r['image']} connected as a {'CD-ROM' if r['cdrom'] else 'flash drive'}"
+                                if r["connected"] else "ejected"))
+    elif a.action == "jiggler":
+        if len(rest) != 2 or rest[1] not in ("on", "off"):
+            sys.exit("usage: unicli kvm jiggler DEVICE on|off")
+        r = app.be.call("kvm_jiggler", device=rest[0], on=rest[1] == "on")
+        if app.out(r):
+            return
+        print(f"mouse jiggler {'on' if r['jiggler'] else 'off'}")
     elif a.action == "power":
         if len(rest) != 2:
             sys.exit("usage: unicli kvm power DEVICE on|off|force-off|reset")
@@ -2832,8 +2848,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--show", action="store_true", help="rules / notify list: the full notifier URLs (the ntfy "
                    "topic to subscribe to)")
     p = add("kvm", cmd_kvm, "GL.iNet KVMs: status, a screenshot of the computer, ATX power", dev=False)
-    p.add_argument("action", choices=("status", "snapshot", "power"))
-    p.add_argument("rest", nargs="*", help="status / snapshot: DEVICE; power: DEVICE on|off|force-off|reset")
+    p.add_argument("action", choices=("status", "snapshot", "media", "jiggler", "power"))
+    p.add_argument("rest", nargs="*", help="status / snapshot: DEVICE; media: DEVICE connect IMAGE | DEVICE eject; "
+                   "jiggler: DEVICE on|off; power: DEVICE on|off|force-off|reset")
+    p.add_argument("--flash", action="store_true", help="media connect: as a USB flash drive, not a CD-ROM")
     p.add_argument("-o", "--output", help="snapshot: the JPEG file (default DEVICE-YYYYMMDD-HHMMSS.jpg)")
     p = add("camera", cmd_camera, "Tapo cameras without the cloud: set one up, its RTSP/ONVIF stream", dev=False)
     p.add_argument("action", choices=("onboard", "rtsp", "clips", "download", "delete", "picture", "archive", "sd",

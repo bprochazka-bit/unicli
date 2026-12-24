@@ -3936,6 +3936,17 @@ class Controller:
         d, drv = self._kvm(device)
         return {"mac": d["mac"], **drv.power(d, action)}
 
+    def api_kvm_media(self, device: str, image: str | None = None, cdrom: bool = True) -> dict:
+        """Virtual media: connect an image on the KVM to the computer (as a
+        CD-ROM, or a flash drive with cdrom false), or eject with no image."""
+        d, drv = self._kvm(device)
+        return {"mac": d["mac"], **drv.media(d, image or None, bool(cdrom))}
+
+    def api_kvm_jiggler(self, device: str, on: bool) -> dict:
+        """Turn the KVM's mouse jiggler on or off."""
+        d, drv = self._kvm(device)
+        return {"mac": d["mac"], **drv.jiggler(d, bool(on))}
+
     def _camera(self, device: str):
         d = self.resolve(device)
         drv = self.driver_for(d)

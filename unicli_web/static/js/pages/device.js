@@ -102,6 +102,18 @@ export async function render(root, ctx) {
         put(shot, h("img", { class: "screen", alt: `screen of the computer on ${d.name}`, src: `data:image/jpeg;base64,${r.jpeg}` }),
           h("div", { class: "muted" }, `taken ${fmt.datetime(r.ts)}`));
       }, "screenshot"), { small: true, icon: "monitor" }));
+      if (u) tools.push(btn(u.jiggler ? "Jiggler off" : "Jiggler on", () => act(async () => {
+        await call("kvm_jiggler", { device: mac, on: !u.jiggler }); toast(`mouse jiggler ${u.jiggler ? "off" : "on"}`, "ok"); go(`device/${mac}`);
+      }, "jiggler"), { small: true }));
+      if (m && m.connected) tools.push(btn("Eject media", async () => {
+        if (!await confirm(`Eject ${m.image} from the computer on ${d.name}?`, { ok: "Eject" })) return;
+        act(async () => { await call("kvm_media", { device: mac }); toast("ejected", "ok"); go(`device/${mac}`); }, "eject");
+      }, { small: true }));
+      else if (m && m.images.length) tools.push(btn("Connect media…", () => formDialog(`Virtual media on ${d.name}`, [
+        { key: "image", label: "Image", type: "select", options: m.images },
+        { key: "cdrom", label: "As a CD-ROM (off: a flash drive)", type: "bool", value: true },
+      ], async v => { await call("kvm_media", { device: mac, image: v.image, cdrom: v.cdrom }); toast(`${v.image} connected`, "ok"); go(`device/${mac}`); },
+      { ok: "Connect" }), { small: true }));
       if (x) for (const [a, label, danger] of [["on", "Power on", false], ["off", "Power off", true], ["reset", "Reset", true], ["force-off", "Force off", true]]) {
         tools.push(btn(label, async () => {
           if (danger && !await confirm(`${label}: the computer on ${d.name}?`, { danger: true, ok: label })) return;
