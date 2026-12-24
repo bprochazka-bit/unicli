@@ -2810,6 +2810,33 @@ class HostMovedTest(unittest.TestCase):
             ctl.api_alert_rule("new-host", enabled=True, wired=True)
 
 
+    def test_blind_switch_and_link_ports(self):
+        """A host seen only on an uplink to a switch without a MAC table is on
+        that switch (port unknown); a "move" away from a link port is none."""
+        ctl, h = self.ctl, self.h
+        sw, big, host, other = "02:00:00:00:fb:21", "02:00:00:00:fb:22", "02:00:00:00:fa:30", "02:00:00:00:fa:31"
+        for mac, name in ((sw, "sw"), (big, "big")):
+            ctl.store.upsert_device(mac, name=name, state="adopted", driver="unifi", last_seen=time.time(),
+                                    last_inform=json.dumps({"port_table": [{"port_idx": 1}]}))
+        now = time.time()
+        for mac, port in ((big, 1), (host, 1)):          # big is learned on sw port 1: an uplink
+            ctl.store.execute("INSERT INTO clients(mac, device, port, vlan, first_seen, last_seen) VALUES (?,?,?,?,?,?)",
+                              (mac, sw, port, 0, now, now))
+        ctl._blind_neighbours = lambda: {(sw, 1): "big"}
+        x = next(x for x in ctl.api_hosts(leases=False)["hosts"] if x["mac"] == host)
+        self.assertEqual((x["at"], x["port"], x["link"], x["where"]), ("big", None, "wired", "big (port unknown)"))
+        self.assertIn(("sw", 1), ctl._link_places)
+        # history: from the blind switch to a real port alerts; from a link port does not
+        t0 = now - 86400
+        old = t0 - 30 * 86400
+        self.snap([h(host, "big", None, link="wired", seen=t0, first=old), h(other, "sw", 1, seen=t0, first=old)], t0)
+        t = t0 + 7200
+        self.snap([h(host, "sw", 6, seen=t), h(other, "sw", 6, seen=t)], t)
+        al = {a["mac"]: a for a in ctl.api_alerts() if a["kind"] == "host-moved"}
+        self.assertEqual(sorted(al), [host])
+        self.assertIn("moved from big to sw port 6", al[host]["message"])
+        self.assertIn((other, "moved"), {(e["mac"], e["kind"]) for e in ctl.api_host_history()})
+
 class DriftTest(unittest.TestCase):
     def setUp(self):
         import tempfile

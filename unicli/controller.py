@@ -2778,6 +2778,25 @@ class Controller:
             return str(networks.UNTAGGED)
         return str(v)
 
+    def _blind_neighbours(self) -> dict:
+        """{(switch mac, port): name} for switch ports cabled straight to a
+        switch that has no readable MAC table."""
+        try:
+            nodes, topo = self.topology()
+        except Exception:  # noqa: BLE001 -- hosts still work without topology
+            log.exception("topology for hosts")
+            return {}
+        by_id = {n.id: n for n in nodes}
+        out = {}
+        for lk in topo["links"]:
+            for here, there in ((lk["a"], lk["b"]), (lk["b"], lk["a"])):
+                n = by_id.get(there[0])
+                if here[1] is not None and n is not None and n.bridge and n.fdb is None and n.role == "switch":
+                    out[(here[0], here[1])] = n.name
+        return out
+
+    _link_places: set = set()
+
     def api_hosts(self, network=None, max_age: int = 86400, leases: bool = True) -> dict:
         """Every host on the site networks, managed by UniCLI or not, one per
         MAC: what the switches' MAC tables, the access points, the routers'
@@ -2813,6 +2832,11 @@ class Controller:
                     (r["mac"] in devs and devs[r["mac"]].get("state") == "adopted"
                      and role.get(r["mac"]) in ("switch", "router", "ap")) or r["mac"] in own):
                 uplinks.setdefault(r["device"], set()).add(r["port"])
+        # an uplink straight to a switch whose MAC table UniCLI cannot read (an
+        # Easy Smart switch): what is learned there and nowhere better is on it
+        blind = self._blind_neighbours()
+        # link ports are no place for a host: a move away from one is no move
+        self._link_places = {(devs[m].get("name") or m, p) for m, ps in uplinks.items() if m in devs for p in ps}
         for r in rows:  # oldest first: later sightings win
             if not r["mac"]:
                 continue
@@ -2838,6 +2862,8 @@ class Controller:
                 if h["link"] != "wifi" or r["last_seen"] > (h.get("_where_ts") or 0) + 300:
                     h.update(link="wired", where=f"{name} port {r['port']}", at=name, port=r["port"], ssid=None,
                              band=None, signal=None, _where_ts=r["last_seen"])
+            elif rl == "switch" and (r["device"], r["port"]) in blind and r["mac"] not in devs:
+                h["_blind"] = blind[(r["device"], r["port"])]
         warnings = []
         if leases:
             for d, drv in self._dhcp_servers():
@@ -2875,6 +2901,8 @@ class Controller:
         bases = [(d["mac"], d["name"] or d["mac"]) for d in devs.values() if d["state"] == "adopted"]
         out = []
         for m, h in hosts.items():
+            if h.get("_blind") and not h["at"]:
+                h.update(link="wired", where=f"{h['_blind']} (port unknown)", at=h["_blind"], port=None)
             dev = devs.get(m)
             h["managed"] = (dev.get("name") or m) if dev and dev.get("state") == "adopted" else own.get(m)
             if dev and dev.get("state") == "adopted" and dev.get("ip") and self.is_online(dev):
@@ -3029,6 +3057,11 @@ class Controller:
         with self.lock:
             st = {r["mac"]: r for r in self.store.query("SELECT * FROM host_state")}
             baseline = not st
+            wired_at = set()   # names of switches and routers: a place without a port is still wired
+            for d in self.store.devices():
+                drv = self.drivers.get(d.get("driver") or drivers.DEFAULT)
+                if drv and drv.role(d) in ("switch", "router"):
+                    wired_at.add(d["name"] or d["mac"])
             ev = []
             new_hosts = []
             moves = []      # (host, what, old, new): for the host-moved alert
@@ -3065,9 +3098,10 @@ class Controller:
                         return (f"{a} port {p}" if p is not None else a or "") + (f" {s}" if s else "")
                     add(m, "moved", place(old["at"], old["port"], old["ssid"]) or None,
                         place(cur["at"], cur["port"], cur["ssid"]))
-                    was_wired = old["port"] is not None and not old["ssid"]
-                    now_wired = cur["port"] is not None and h.get("link") == "wired"
-                    if old["at"] and was_wired == now_wired and not returned:
+                    was_wired = not old["ssid"] and (old["port"] is not None or old["at"] in wired_at)
+                    now_wired = h.get("link") == "wired"
+                    off_link = (old["at"], old["port"]) in self._link_places   # never a real place
+                    if old["at"] and was_wired == now_wired and not returned and not off_link:
                         moves.append((h, "wired" if now_wired else "wifi",
                                       place(old["at"], old["port"], None if now_wired else old["ssid"]),
                                       place(cur["at"], cur["port"], None if now_wired else cur["ssid"])))
